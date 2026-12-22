@@ -1,6 +1,7 @@
 # Build artifacts
 /target
 /crates/**/target
+/ProcessLens.exe
 ui/dist/
 ui/node_modules/
 
