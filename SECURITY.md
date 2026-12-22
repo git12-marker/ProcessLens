@@ -99,7 +99,7 @@ The following are outside ProcessLens v0.1.0's threat boundary:
 Please **do not** report security vulnerabilities through public GitHub issues.
 
 1. Use **GitHub Private Vulnerability Reporting** via this repository's **Security → Advisories → Report a vulnerability** page:
-   `https://github.com/ezzkill16/ProcessLens/security/advisories/new`
+   `https://github.com/git12-marker/ProcessLens/security/advisories/new`
 2. Include enough information to reproduce and assess the issue:
    - ProcessLens version and Windows build (`winver`)
    - Whether ProcessLens was running as a standard user or administrator
