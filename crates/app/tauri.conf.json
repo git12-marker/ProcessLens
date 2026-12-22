@@ -33,7 +33,7 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "shortDescription": "Privacy-first, read-only Windows process explorer and relationship roadmap.",
+    "shortDescription": "Privacy-first, read-only Windows process explorer and interactive process graph.",
     "longDescription": "ProcessLens shows running Windows processes and maps their parents, children, loaded modules, network endpoints, and hosted services with explicit evidence labels. Read-only, standard-user by default, no telemetry, no network requests."
   }
 }

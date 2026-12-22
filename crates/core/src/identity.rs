@@ -144,7 +144,10 @@ fn topology_differs(prev: &ProcessRecord, next: &ProcessRecord) -> bool {
 
 fn metrics_differ(prev: &ProcessRecord, next: &ProcessRecord) -> bool {
     cpu_changed(&prev.cpu_percent, &next.cpu_percent)
-        || bytes_changed(&prev.private_working_set_bytes, &next.private_working_set_bytes)
+        || bytes_changed(
+            &prev.private_working_set_bytes,
+            &next.private_working_set_bytes,
+        )
         || bytes_changed(&prev.working_set_bytes, &next.working_set_bytes)
         || prev.thread_count != next.thread_count
 }
@@ -159,8 +162,7 @@ fn metrics_differ(prev: &ProcessRecord, next: &ProcessRecord) -> bool {
 ///   changed), memory delta >= 4096 bytes (or availability changed), or
 ///   `thread_count` changed.
 pub fn diff_rows(prev: &[ProcessRecord], next: &[ProcessRecord]) -> SnapshotDiff {
-    let prev_map: HashMap<String, &ProcessRecord> =
-        prev.iter().map(|r| (r.key.id(), r)).collect();
+    let prev_map: HashMap<String, &ProcessRecord> = prev.iter().map(|r| (r.key.id(), r)).collect();
     let mut next_ids: HashMap<String, ()> = HashMap::with_capacity(next.len());
     let mut diff = SnapshotDiff::default();
 
@@ -171,8 +173,7 @@ pub fn diff_rows(prev: &[ProcessRecord], next: &[ProcessRecord]) -> SnapshotDiff
         match prev_map.get(&id) {
             None => diff.added.push(record.clone()),
             Some(old) => {
-                if !record.key.is_verified()
-                    && (old.name != record.name || old.ppid != record.ppid)
+                if !record.key.is_verified() && (old.name != record.name || old.ppid != record.ppid)
                 {
                     diff.removed.push(RemovedRow {
                         id,
@@ -257,7 +258,7 @@ impl CpuTracker {
             return Field::Unavailable(UnavailableReason::AccessDenied);
         }
 
-        let result = match self.last.get(&key) {
+        match self.last.get(&key) {
             None => {
                 self.last.insert(key, (cpu_time_100ns, wall_ms));
                 Field::Unavailable(UnavailableReason::AwaitingNextSample)
@@ -280,9 +281,7 @@ impl CpuTracker {
                     }
                 }
             }
-        };
-
-        result
+        }
     }
 
     /// Drops tracked state for processes no longer present in the live snapshot.

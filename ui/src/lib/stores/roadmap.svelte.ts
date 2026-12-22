@@ -164,7 +164,7 @@ class RoadmapStore {
       this.selectedNodeId = m.focus.id;
     } catch (err) {
       if (token !== this.loadToken) return;
-      this.error = extractErrorMessage(err, 'Could not load process roadmap.');
+      this.error = extractErrorMessage(err, 'Could not load process graph.');
     } finally {
       if (token === this.loadToken) {
         this.loading = false;

@@ -137,12 +137,17 @@ fn on_demand_collectors_work_on_self() {
     assert!(matches!(detail.user, Field::Available(ref u) if !u.is_empty()));
     assert!(matches!(detail.session_id, Field::Available(_)));
     assert!(matches!(detail.working_set_bytes, Field::Available(n) if n > 0));
-    assert!(matches!(detail.private_working_set_bytes, Field::Available(_)));
+    assert!(matches!(
+        detail.private_working_set_bytes,
+        Field::Available(_)
+    ));
     assert!(matches!(detail.commit_bytes, Field::Available(_)));
 
     let mods = inspector.modules(&self_key, false);
     match mods {
-        Field::Available(list) => assert!(!list.items.is_empty(), "self should have loaded modules"),
+        Field::Available(list) => {
+            assert!(!list.items.is_empty(), "self should have loaded modules")
+        }
         Field::Unavailable(reason) => panic!("expected self modules, got {reason:?}"),
     }
 
@@ -151,7 +156,8 @@ fn on_demand_collectors_work_on_self() {
     assert!(
         matches!(
             endpoints,
-            Field::Available(_) | Field::Unavailable(processlens_core::UnavailableReason::AccessDenied)
+            Field::Available(_)
+                | Field::Unavailable(processlens_core::UnavailableReason::AccessDenied)
         ),
         "unexpected network endpoint result on self: {endpoints:?}"
     );
@@ -161,7 +167,8 @@ fn on_demand_collectors_work_on_self() {
     assert!(
         matches!(
             services,
-            Field::Available(_) | Field::Unavailable(processlens_core::UnavailableReason::AccessDenied)
+            Field::Available(_)
+                | Field::Unavailable(processlens_core::UnavailableReason::AccessDenied)
         ),
         "unexpected services result on self: {services:?}"
     );

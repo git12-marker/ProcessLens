@@ -1,6 +1,6 @@
 # Contributing to ProcessLens
 
-Thank you for your interest in contributing to ProcessLens. This project is a privacy-first, read-only Windows process explorer and relationship roadmap built with Rust, Tauri 2, Svelte 5, TypeScript, and Cytoscape.js.
+Thank you for your interest in contributing to ProcessLens. This project is a privacy-first, read-only Windows process explorer and interactive process graph built with Rust, Tauri 2, Svelte 5, and TypeScript.
 
 ## Guiding Principles
 
@@ -22,7 +22,7 @@ ProcessLens enforces a strict three-crate Rust workspace ([ADR-023](docs/phase0.
 | `crates/core` | `processlens-core` | Pure domain types, `ProcessKey`, `Field<T>`, confidence/tree rules, semantic `RoadmapModel`, diffing, `serde`, `thiserror` | `windows` crate, `unsafe`, Tauri, threads, filesystem/network I/O |
 | `crates/windows` | `processlens-windows` | `windows` crate, `processlens-core`, read-only Win32 calls, bounded caches | `sysinfo`, Tauri, UI logic, settings |
 | `crates/app` | `processlens-app` | `processlens-core`, `processlens-windows`, `tauri`, `serde`, `serde_json` | Direct `windows` calls, Tauri shell/fs/http/updater plugins |
-| `ui` | `processlens-ui` | Svelte 5, TypeScript, Vite, Cytoscape.js (`preset` layout), `@tauri-apps/api`, Vitest | `withGlobalTauri`, raw HTML sinks for OS strings, remote URLs |
+| `ui` | `processlens-ui` | Svelte 5, TypeScript, Vite, `@tauri-apps/api`, Vitest | `withGlobalTauri`, raw HTML sinks for OS strings, remote URLs |
 
 ### Key Architecture Decisions to Follow
 

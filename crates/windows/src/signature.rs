@@ -8,7 +8,7 @@
 //! - `WTD_STATEACTION_CLOSE` is always executed by an RAII `Drop` guard.
 
 use crate::error::{map_win32_error, now_unix_ms};
-use processlens_core::{FileMetadata, Field, SignatureInfo, SignatureStatus, UnavailableReason};
+use processlens_core::{Field, FileMetadata, SignatureInfo, SignatureStatus, UnavailableReason};
 use std::ffi::c_void;
 use std::time::UNIX_EPOCH;
 use windows::Win32::Foundation::{
@@ -325,9 +325,7 @@ fn translation_prefixes(data: &[u8]) -> Vec<String> {
     if ok && !ptr.is_null() && len >= 4 {
         let pairs = (len as usize) / 4;
         let words = unsafe { std::slice::from_raw_parts(ptr as *const u16, pairs * 2) };
-        for pair in words.chunks_exact(2) {
-            let lang = pair[0];
-            let codepage = pair[1];
+        for &[lang, codepage] in words.as_chunks::<2>().0 {
             prefixes.push(format!("{lang:04x}{codepage:04x}"));
         }
     }

@@ -1,6 +1,4 @@
-use processlens_core::{
-    Capabilities, ProcessRecord, SnapshotDiff, TimestampMs,
-};
+use processlens_core::{Capabilities, ProcessRecord, SnapshotDiff, TimestampMs};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;

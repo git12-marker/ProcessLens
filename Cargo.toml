@@ -8,4 +8,4 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["ProcessLens Contributors"]
 repository = "https://github.com/git12-marker/ProcessLens"
-description = "Privacy-first, read-only Windows process explorer and relationship roadmap."
+description = "Privacy-first, read-only Windows process explorer and interactive process graph."

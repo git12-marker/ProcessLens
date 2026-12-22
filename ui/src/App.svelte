@@ -40,11 +40,14 @@
       );
       // Select first accessible interesting process in Explorer if nothing selected
       if (!selectionStore.selectedId && processStore.byId.size > 0) {
-        const preferred = Array.from(processStore.byId.values()).find(
-          (p) => p.name.toLowerCase() === 'git.exe'
-        );
-        const first = preferred ?? processStore.getDisplayRows().find((r) => r.process)?.process;
-        if (first) selectionStore.select(first);
+        const displayProcesses = processStore
+          .getDisplayRows()
+          .map((r) => r.process)
+          .filter((p): p is ProcessRecord => p !== undefined);
+        const preferred =
+          displayProcesses.find((p) => p.access === 'accessible' && p.key.pid > 4) ??
+          displayProcesses[0];
+        if (preferred) selectionStore.select(preferred);
       }
 
       unsubTicks = processStore.addTickListener((tick) => {

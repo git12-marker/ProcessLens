@@ -47,9 +47,7 @@ pub fn set_refresh_interval(
 }
 
 #[tauri::command]
-pub async fn trigger_manual_sample(
-    state: State<'_, AppState>,
-) -> Result<SnapshotDto, ApiError> {
+pub async fn trigger_manual_sample(state: State<'_, AppState>) -> Result<SnapshotDto, ApiError> {
     let inspector = Arc::clone(&state.inspector);
     let shared = Arc::clone(&state.shared);
     let control = Arc::clone(&state.control);
@@ -265,10 +263,8 @@ mod tests {
 
     #[test]
     fn sample_now_bumps_sequence_and_returns_snapshot() {
-        let tmp = std::env::temp_dir().join(format!(
-            "processlens_state_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("processlens_state_test_{}", std::process::id()));
         let state = AppState::new(tmp.join("settings.json"));
         let before = state.snapshot_dto();
         assert_eq!(before.seq, 1);

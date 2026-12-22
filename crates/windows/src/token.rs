@@ -96,10 +96,7 @@ fn query_token_user(token: &OwnedHandle) -> (Field<String>, bool) {
             &mut needed,
         )
     } {
-        return (
-            Field::Unavailable(map_win32_error(win32_code(&err))),
-            false,
-        );
+        return (Field::Unavailable(map_win32_error(win32_code(&err))), false);
     }
 
     let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
@@ -127,7 +124,10 @@ fn query_token_user(token: &OwnedHandle) -> (Field<String>, bool) {
         }
     }
     if name_len == 0 {
-        return (Field::Unavailable(UnavailableReason::AccessDenied), is_system);
+        return (
+            Field::Unavailable(UnavailableReason::AccessDenied),
+            is_system,
+        );
     }
 
     let mut name_buf = vec![0u16; name_len as usize];

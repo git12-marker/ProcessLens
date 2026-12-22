@@ -280,19 +280,31 @@ fn build_launch_facts(focus: &ProcessRecord, detail: QuickDetail) -> LaunchFacts
     }
 }
 
-fn build_hub<T, F>(
-    id: &str,
+struct HubSpec<'a> {
+    id: &'a str,
     kind: HubKind,
-    label: &str,
-    default_source: &str,
-    default_limit: &str,
+    label: &'a str,
+    default_source: &'a str,
+    default_limit: &'a str,
     observed_at_ms: TimestampMs,
+}
+
+fn build_hub<T, F>(
+    spec: HubSpec<'_>,
     data: Field<(Vec<T>, TimestampMs, String)>,
     preview_fn: F,
 ) -> ResourceHub<T>
 where
     F: Fn(&T, usize) -> HubPreviewItem,
 {
+    let HubSpec {
+        id,
+        kind,
+        label,
+        default_source,
+        default_limit,
+        observed_at_ms,
+    } = spec;
     match data {
         Field::Available((items, checked_at_ms, source)) => {
             let count = items.len();
@@ -433,8 +445,18 @@ fn build_summary_sentence(
         focus.name,
         focus.pid(),
         hub_part("module", "modules", modules_hub.state, modules_hub.count),
-        hub_part("network endpoint", "network endpoints", network_hub.state, network_hub.count),
-        hub_part("service", "services", services_hub.state, services_hub.count),
+        hub_part(
+            "network endpoint",
+            "network endpoints",
+            network_hub.state,
+            network_hub.count
+        ),
+        hub_part(
+            "service",
+            "services",
+            services_hub.state,
+            services_hub.count
+        ),
     )
 }
 
@@ -632,11 +654,10 @@ pub fn build_roadmap(inputs: RoadmapInputs) -> Result<RoadmapModel, RoadmapError
             }
             if let (Some(focus_ts), Some(child_ts)) =
                 (focus.key.creation_time_ms, child.key.creation_time_ms)
+                && focus_ts - child_ts > TIMESTAMP_TOLERANCE_MS
             {
-                if focus_ts - child_ts > TIMESTAMP_TOLERANCE_MS {
-                    reused_ppid_count += 1;
-                    continue;
-                }
+                reused_ppid_count += 1;
+                continue;
             }
             filtered_children.push(child);
         }
@@ -746,29 +767,34 @@ pub fn build_roadmap(inputs: RoadmapInputs) -> Result<RoadmapModel, RoadmapError
 
     // ---- Resource hubs.
     let modules_hub = build_hub(
-        &format!("hub:modules:{focus_id}"),
-        HubKind::Modules,
-        "modules",
-        "CreateToolhelp32Snapshot (TH32CS_SNAPMODULE)",
-        "Modules reflect DLLs mapped at observation time; dynamically loaded or unloaded libraries between samples can be missed.",
-        inputs.observed_at_ms,
-        inputs
-            .modules
-            .map(|m| (m.items, m.checked_at_ms, m.source)),
+        HubSpec {
+            id: &format!("hub:modules:{focus_id}"),
+            kind: HubKind::Modules,
+            label: "modules",
+            default_source: "CreateToolhelp32Snapshot (TH32CS_SNAPMODULE)",
+            default_limit: "Modules reflect DLLs mapped at observation time; dynamically loaded or unloaded libraries between samples can be missed.",
+            observed_at_ms: inputs.observed_at_ms,
+        },
+        inputs.modules.map(|m| (m.items, m.checked_at_ms, m.source)),
         |entry, idx| HubPreviewItem {
             id: format!("mod:{idx}"),
             primary: entry.name.clone(),
-            secondary: entry.company_name.clone().or_else(|| Some(entry.path.clone())),
+            secondary: entry
+                .company_name
+                .clone()
+                .or_else(|| Some(entry.path.clone())),
         },
     );
 
     let network_hub = build_hub(
-        &format!("hub:network:{focus_id}"),
-        HubKind::Network,
-        "network endpoints",
-        "GetExtendedTcpTable / GetExtendedUdpTable",
-        "Shows open sockets attributed to this PID at observation time, not packet contents or historical connections.",
-        inputs.observed_at_ms,
+        HubSpec {
+            id: &format!("hub:network:{focus_id}"),
+            kind: HubKind::Network,
+            label: "network endpoints",
+            default_source: "GetExtendedTcpTable / GetExtendedUdpTable",
+            default_limit: "Shows open sockets attributed to this PID at observation time, not packet contents or historical connections.",
+            observed_at_ms: inputs.observed_at_ms,
+        },
         inputs
             .endpoints
             .map(|e| (e.items, e.checked_at_ms, e.source)),
@@ -776,12 +802,14 @@ pub fn build_roadmap(inputs: RoadmapInputs) -> Result<RoadmapModel, RoadmapError
     );
 
     let services_hub = build_hub(
-        &format!("hub:services:{focus_id}"),
-        HubKind::Services,
-        "services",
-        "EnumServicesStatusExW (SCM)",
-        "Shows Windows services hosted inside this process at observation time.",
-        inputs.observed_at_ms,
+        HubSpec {
+            id: &format!("hub:services:{focus_id}"),
+            kind: HubKind::Services,
+            label: "services",
+            default_source: "EnumServicesStatusExW (SCM)",
+            default_limit: "Shows Windows services hosted inside this process at observation time.",
+            observed_at_ms: inputs.observed_at_ms,
+        },
         inputs
             .services
             .map(|s| (s.items, s.checked_at_ms, s.source)),
@@ -792,9 +820,7 @@ pub fn build_roadmap(inputs: RoadmapInputs) -> Result<RoadmapModel, RoadmapError
         },
     );
 
-    let first_parent = ancestors
-        .first()
-        .zip(ancestor_edges.first());
+    let first_parent = ancestors.first().zip(ancestor_edges.first());
     let summary_sentence = build_summary_sentence(
         focus,
         first_parent,

@@ -13,8 +13,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
@@ -175,8 +174,15 @@ impl BaselineSampler {
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let times =
-            unsafe { GetProcessTimes(handle.raw(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        let times = unsafe {
+            GetProcessTimes(
+                handle.raw(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
 
         let (creation_time_ms, cpu_100ns, times_err) = match times {
             Ok(()) => (
@@ -212,15 +218,17 @@ impl BaselineSampler {
                 Err(err) => Field::Unavailable(map_win32_error(win32_code(&err))),
             };
             if identity_verified
-                && !matches!(queried, Field::Unavailable(UnavailableReason::ProcessExited))
+                && !matches!(
+                    queried,
+                    Field::Unavailable(UnavailableReason::ProcessExited)
+                )
             {
                 self.path_cache.insert(key, queried.clone());
             }
             queried
         };
 
-        let (working_set_bytes, private_working_set_bytes, _commit) =
-            read_memory_counters(&handle);
+        let (working_set_bytes, private_working_set_bytes, _commit) = read_memory_counters(&handle);
         drop(handle);
 
         let cpu_percent = match cpu_100ns {
@@ -250,9 +258,11 @@ impl BaselineSampler {
 }
 
 fn read_memory_counters(handle: &OwnedHandle) -> (Field<u64>, Field<u64>, Field<u64>) {
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX2::default();
     let counters_size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-    counters.cb = counters_size;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: counters_size,
+        ..Default::default()
+    };
     let res = unsafe {
         GetProcessMemoryInfo(
             handle.raw(),

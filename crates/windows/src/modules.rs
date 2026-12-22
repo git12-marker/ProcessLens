@@ -121,8 +121,9 @@ fn collect_via_psapi(pid: u32) -> Result<Vec<ModuleEntry>, UnavailableReason> {
 
 fn read_module_path(handle: &OwnedHandle, hmod: HMODULE, buf: &mut Vec<u16>) -> String {
     loop {
-        let len = unsafe { GetModuleFileNameExW(Some(handle.raw()), Some(hmod), buf.as_mut_slice()) }
-            as usize;
+        let len =
+            unsafe { GetModuleFileNameExW(Some(handle.raw()), Some(hmod), buf.as_mut_slice()) }
+                as usize;
         if len == 0 {
             return String::new();
         }
@@ -210,7 +211,11 @@ fn dedupe_and_sort(items: Vec<ModuleEntry>) -> Vec<ModuleEntry> {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
+            .then_with(|| {
+                a.path
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_ascii_lowercase())
+            })
     });
     out
 }

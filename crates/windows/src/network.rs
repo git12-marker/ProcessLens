@@ -150,7 +150,14 @@ fn query_table(
 
 fn read_tcp4(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     let buf = query_table(|ptr, size| unsafe {
-        GetExtendedTcpTable(ptr, size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+        GetExtendedTcpTable(
+            ptr,
+            size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
     })?;
     let buf_bytes = buf.len() * std::mem::size_of::<u32>();
     if buf_bytes < std::mem::size_of::<u32>() {
@@ -159,7 +166,8 @@ fn read_tcp4(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
     let count = table.dwNumEntries as usize;
     let header_bytes = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    let max_rows = buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_rows =
+        buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
 
     let mut out = Vec::new();
@@ -181,7 +189,14 @@ fn read_tcp4(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
 
 fn read_tcp6(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     let buf = query_table(|ptr, size| unsafe {
-        GetExtendedTcpTable(ptr, size, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+        GetExtendedTcpTable(
+            ptr,
+            size,
+            false,
+            AF_INET6.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
     })?;
     let buf_bytes = buf.len() * std::mem::size_of::<u32>();
     if buf_bytes < std::mem::size_of::<u32>() {
@@ -190,7 +205,8 @@ fn read_tcp6(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
     let count = table.dwNumEntries as usize;
     let header_bytes = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
-    let max_rows = buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    let max_rows =
+        buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
     let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
 
     let mut out = Vec::new();
@@ -221,7 +237,8 @@ fn read_udp4(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     let table = unsafe { &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
     let count = table.dwNumEntries as usize;
     let header_bytes = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
-    let max_rows = buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+    let max_rows =
+        buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
     let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
 
     let mut out = Vec::new();
@@ -252,7 +269,8 @@ fn read_udp6(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     let table = unsafe { &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID) };
     let count = table.dwNumEntries as usize;
     let header_bytes = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
-    let max_rows = buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+    let max_rows =
+        buf_bytes.saturating_sub(header_bytes) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
     let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
 
     let mut out = Vec::new();

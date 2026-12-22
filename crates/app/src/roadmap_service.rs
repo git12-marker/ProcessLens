@@ -40,7 +40,7 @@ impl RoadmapService {
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.entries.len()
     }
 
@@ -100,7 +100,10 @@ impl RoadmapService {
         if !exists_in_snapshot {
             return Err(ApiError::new(
                 "focus_not_found",
-                format!("Process {} is not present in the current snapshot.", focus_key.id()),
+                format!(
+                    "Process {} is not present in the current snapshot.",
+                    focus_key.id()
+                ),
             ));
         }
 

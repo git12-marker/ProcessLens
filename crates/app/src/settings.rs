@@ -112,8 +112,10 @@ mod tests {
 
     #[test]
     fn invalid_settings_are_rejected() {
-        let mut bad = SettingsDto::default();
-        bad.refresh_interval_ms = Some(100);
+        let mut bad = SettingsDto {
+            refresh_interval_ms: Some(100),
+            ..SettingsDto::default()
+        };
         assert_eq!(bad.validate().unwrap_err().code, "invalid_interval");
 
         bad.refresh_interval_ms = Some(999_999);

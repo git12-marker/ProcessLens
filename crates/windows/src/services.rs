@@ -43,11 +43,7 @@ pub fn collect_services(pid: u32) -> Field<ServiceList> {
     }
 
     let scm = match unsafe {
-        OpenSCManagerW(
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SC_MANAGER_ENUMERATE_SERVICE,
-        )
+        OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ENUMERATE_SERVICE)
     } {
         Ok(h) => ScHandle(h),
         Err(err) => return Field::Unavailable(map_win32_error(win32_code(&err))),
@@ -128,11 +124,7 @@ pub fn collect_services(pid: u32) -> Field<ServiceList> {
         buf.resize(buf_bytes.div_ceil(std::mem::size_of::<u64>()), 0);
     }
 
-    items.sort_by(|a, b| {
-        a.service_name
-            .to_ascii_lowercase()
-            .cmp(&b.service_name.to_ascii_lowercase())
-    });
+    items.sort_by_cached_key(|a| a.service_name.to_ascii_lowercase());
 
     Field::Available(ServiceList {
         items,
@@ -169,7 +161,9 @@ fn query_start_type(scm: &ScHandle, service_name: PWSTR) -> Option<String> {
     Some(start_type_name(cfg.dwStartType).to_string())
 }
 
-fn service_state_name(state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE) -> &'static str {
+fn service_state_name(
+    state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE,
+) -> &'static str {
     match state {
         SERVICE_STOPPED => "STOPPED",
         SERVICE_START_PENDING => "START_PENDING",

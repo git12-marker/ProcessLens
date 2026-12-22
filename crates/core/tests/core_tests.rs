@@ -39,12 +39,11 @@ fn load_fixture(name: &str) -> FixtureFile {
                 "workingSetBytes",
                 "cpuPercent",
             ] {
-                if let Some(field) = rec.get_mut(field_name) {
-                    if field["status"] == "unavailable" {
-                        if let Some(reason) = field["value"].as_str() {
-                            field["value"] = serde_json::json!({ "reason": reason });
-                        }
-                    }
+                if let Some(field) = rec.get_mut(field_name)
+                    && field["status"] == "unavailable"
+                    && let Some(reason) = field["value"].as_str()
+                {
+                    field["value"] = serde_json::json!({ "reason": reason });
                 }
             }
         }
@@ -62,7 +61,12 @@ fn key(pid: u32, creation_time_ms: Option<TimestampMs>) -> ProcessKey {
     }
 }
 
-fn make_record(pid: u32, creation_time_ms: Option<TimestampMs>, ppid: u32, name: &str) -> ProcessRecord {
+fn make_record(
+    pid: u32,
+    creation_time_ms: Option<TimestampMs>,
+    ppid: u32,
+    name: &str,
+) -> ProcessRecord {
     ProcessRecord {
         key: key(pid, creation_time_ms),
         ppid,
@@ -194,7 +198,11 @@ fn missing_parent_fixture() {
     assert_eq!(edge.target, "500:2000");
     assert_eq!(edge.state, RelationState::Inferred);
     assert_eq!(edge.inference, Some(InferenceReason::ParentExited));
-    assert!(edge.evidence.note.contains("exited before this observation"));
+    assert!(
+        edge.evidence
+            .note
+            .contains("exited before this observation")
+    );
     assert!(model.summary_sentence.contains("already exited"));
 }
 
@@ -221,7 +229,10 @@ fn pid_reused_fixture_never_links_newer_parent_or_older_child() {
     assert_eq!(ghost.kind, NodeKind::MissingParent);
     assert_eq!(ghost.pid, Some(100));
     assert!(ghost.label.contains("reused"));
-    assert_eq!(model.ancestor_edges[0].inference, Some(InferenceReason::PidReused));
+    assert_eq!(
+        model.ancestor_edges[0].inference,
+        Some(InferenceReason::PidReused)
+    );
     assert!(model.summary_sentence.contains("reused"));
 
     // Focusing the newer PID 100 must NOT list child.exe (started earlier) as its child.
@@ -234,7 +245,12 @@ fn pid_reused_fixture_never_links_newer_parent_or_older_child() {
     .unwrap();
     assert_eq!(newer_model.total_children_count, 0);
     assert!(newer_model.children.is_empty());
-    assert!(newer_model.limits.iter().any(|l| l.contains("earlier owner")));
+    assert!(
+        newer_model
+            .limits
+            .iter()
+            .any(|l| l.contains("earlier owner"))
+    );
 }
 
 #[test]
@@ -266,7 +282,10 @@ fn inaccessible_fixture() {
     .unwrap();
     let e_child = edge_between(&g_parent.child_edges, "30:1000", "31:unknown");
     assert_eq!(e_child.state, RelationState::Inferred);
-    assert_eq!(e_child.inference, Some(InferenceReason::TimestampsUnavailable));
+    assert_eq!(
+        e_child.inference,
+        Some(InferenceReason::TimestampsUnavailable)
+    );
 
     let g_focus = build_with_default_hubs(
         f.records,
@@ -276,10 +295,18 @@ fn inaccessible_fixture() {
     )
     .unwrap();
     assert!(!g_focus.focus.identity_verified);
-    assert!(g_focus.limits.iter().any(|l| l.contains("creation time is unavailable")));
+    assert!(
+        g_focus
+            .limits
+            .iter()
+            .any(|l| l.contains("creation time is unavailable"))
+    );
     let e_parent = edge_between(&g_focus.ancestor_edges, "30:1000", "31:unknown");
     assert_eq!(e_parent.state, RelationState::Inferred);
-    assert_eq!(e_parent.inference, Some(InferenceReason::TimestampsUnavailable));
+    assert_eq!(
+        e_parent.inference,
+        Some(InferenceReason::TimestampsUnavailable)
+    );
 }
 
 #[test]
@@ -318,11 +345,17 @@ fn cycle_fixture_has_no_duplicate_edges() {
     .unwrap();
 
     assert!(model.limits.iter().any(|l| l.contains("cycle")));
-    assert!(model.child_edges.is_empty(), "ancestor must not also appear as child");
+    assert!(
+        model.child_edges.is_empty(),
+        "ancestor must not also appear as child"
+    );
 
     let mut seen_edges = HashSet::new();
     for e in model.ancestor_edges.iter().chain(model.child_edges.iter()) {
-        assert!(seen_edges.insert((&e.source, &e.target)), "duplicate edge detected");
+        assert!(
+            seen_edges.insert((&e.source, &e.target)),
+            "duplicate edge detected"
+        );
     }
     assert_eq!(model.ancestor_edges.len(), 1);
     assert_eq!(model.ancestor_edges[0].state, RelationState::Inferred);
@@ -337,20 +370,20 @@ fn diff_splits_topology_metrics_deadband_and_unverified_keys() {
     let base = make_record(100, Some(1_000), 4, "svc.exe");
 
     // Identical -> empty diff.
-    assert!(diff_rows(&[base.clone()], &[base.clone()]).is_empty());
+    assert!(diff_rows(std::slice::from_ref(&base), std::slice::from_ref(&base)).is_empty());
 
     // Jitter strictly below deadbands (CPU < 0.05, mem < 4096 bytes) -> empty diff.
     let mut jitter = base.clone();
     jitter.cpu_percent = Field::Available(1.54);
     jitter.private_working_set_bytes = Field::Available(1_048_576 + 4095);
     jitter.working_set_bytes = Field::Available(2_097_152 + 100);
-    assert!(diff_rows(&[base.clone()], &[jitter]).is_empty());
+    assert!(diff_rows(std::slice::from_ref(&base), &[jitter]).is_empty());
 
     // CPU change >= 0.05 -> metrics_updated ONLY (never topology_changed).
     // (1.56 avoids binary32 rounding where 1.55_f32 - 1.5_f32 == 0.049999952.)
     let mut cpu_bump = base.clone();
     cpu_bump.cpu_percent = Field::Available(1.56);
-    let d_cpu = diff_rows(&[base.clone()], &[cpu_bump]);
+    let d_cpu = diff_rows(std::slice::from_ref(&base), &[cpu_bump]);
     assert!(d_cpu.topology_changed.is_empty());
     assert_eq!(d_cpu.metrics_updated.len(), 1);
     assert_eq!(d_cpu.metrics_updated[0].id, "100:1000");
@@ -358,34 +391,34 @@ fn diff_splits_topology_metrics_deadband_and_unverified_keys() {
     // Memory change >= 4096 -> metrics_updated ONLY.
     let mut mem_bump = base.clone();
     mem_bump.private_working_set_bytes = Field::Available(1_048_576 + 4096);
-    let d_mem = diff_rows(&[base.clone()], &[mem_bump]);
+    let d_mem = diff_rows(std::slice::from_ref(&base), &[mem_bump]);
     assert!(d_mem.topology_changed.is_empty());
     assert_eq!(d_mem.metrics_updated.len(), 1);
 
     // Availability transition -> metrics_updated ONLY.
     let mut avail_change = base.clone();
     avail_change.cpu_percent = Field::Unavailable(UnavailableReason::AccessDenied);
-    let d_avail = diff_rows(&[base.clone()], &[avail_change]);
+    let d_avail = diff_rows(std::slice::from_ref(&base), &[avail_change]);
     assert!(d_avail.topology_changed.is_empty());
     assert_eq!(d_avail.metrics_updated.len(), 1);
 
     // Thread count change -> metrics_updated ONLY.
     let mut thread_bump = base.clone();
     thread_bump.thread_count = 3;
-    let d_thr = diff_rows(&[base.clone()], &[thread_bump]);
+    let d_thr = diff_rows(std::slice::from_ref(&base), &[thread_bump]);
     assert!(d_thr.topology_changed.is_empty());
     assert_eq!(d_thr.metrics_updated.len(), 1);
 
     // Topology changes (name, ppid, access, identity_verified, image_path) -> topology_changed.
     let mut topo = base.clone();
     topo.image_path = Field::Available("C:\\other\\svc.exe".into());
-    let d_topo = diff_rows(&[base.clone()], &[topo]);
+    let d_topo = diff_rows(std::slice::from_ref(&base), &[topo]);
     assert_eq!(d_topo.topology_changed.len(), 1);
     assert!(d_topo.metrics_updated.is_empty());
 
     // PID reuse with verified keys -> removed + added.
     let reused = make_record(100, Some(9_000), 4, "other.exe");
-    let d_reuse = diff_rows(&[base.clone()], &[reused]);
+    let d_reuse = diff_rows(std::slice::from_ref(&base), &[reused]);
     assert_eq!(d_reuse.removed.len(), 1);
     assert_eq!(d_reuse.added.len(), 1);
     assert!(d_reuse.topology_changed.is_empty());
@@ -393,13 +426,13 @@ fn diff_splits_topology_metrics_deadband_and_unverified_keys() {
     // Unverified key with name or PPID change -> removed + added (never merged).
     let unv_old = make_record(200, None, 10, "old-prot.exe");
     let unv_new_name = make_record(200, None, 10, "new-prot.exe");
-    let d_unv_name = diff_rows(&[unv_old.clone()], &[unv_new_name]);
+    let d_unv_name = diff_rows(std::slice::from_ref(&unv_old), &[unv_new_name]);
     assert_eq!(d_unv_name.removed.len(), 1);
     assert_eq!(d_unv_name.added.len(), 1);
     assert!(d_unv_name.topology_changed.is_empty());
 
     let unv_new_ppid = make_record(200, None, 20, "old-prot.exe");
-    let d_unv_ppid = diff_rows(&[unv_old.clone()], &[unv_new_ppid]);
+    let d_unv_ppid = diff_rows(std::slice::from_ref(&unv_old), &[unv_new_ppid]);
     assert_eq!(d_unv_ppid.removed.len(), 1);
     assert_eq!(d_unv_ppid.added.len(), 1);
     assert!(d_unv_ppid.topology_changed.is_empty());
@@ -489,13 +522,19 @@ fn hub_states_observed_none_observed_and_not_visible() {
     .unwrap();
 
     assert_eq!(model.modules_hub.state, HubState::Observed);
-    assert_eq!(model.modules_hub.edge_state, RelationState::ReportedByWindows);
+    assert_eq!(
+        model.modules_hub.edge_state,
+        RelationState::ReportedByWindows
+    );
     assert_eq!(model.modules_hub.count, 15);
     assert_eq!(model.modules_hub.preview_items.len(), MAX_HUB_PREVIEW_ITEMS);
     assert_eq!(model.modules_hub.items.len(), 15);
 
     assert_eq!(model.network_hub.state, HubState::NoneObserved);
-    assert_eq!(model.network_hub.edge_state, RelationState::ReportedByWindows);
+    assert_eq!(
+        model.network_hub.edge_state,
+        RelationState::ReportedByWindows
+    );
     assert_eq!(model.network_hub.count, 0);
     assert!(model.network_hub.preview_items.is_empty());
 
@@ -508,7 +547,11 @@ fn hub_states_observed_none_observed_and_not_visible() {
     assert!(model.services_hub.items.is_empty());
 
     assert!(model.summary_sentence.contains("15 modules"));
-    assert!(model.summary_sentence.contains("no network endpoints observed"));
+    assert!(
+        model
+            .summary_sentence
+            .contains("no network endpoints observed")
+    );
     assert!(model.summary_sentence.contains("services not visible"));
     assert!(model.limits.iter().any(|l| l.contains("Historical")));
 }
@@ -606,7 +649,10 @@ fn canonical_serde_shapes_and_helpers() {
     assert_eq!(available.clone().map(|v| v + 1), Field::Available(43));
     assert_eq!(available.clone().ok(), Some(42));
     let avail_json = serde_json::to_value(&available).unwrap();
-    assert_eq!(avail_json, serde_json::json!({ "status": "available", "value": 42 }));
+    assert_eq!(
+        avail_json,
+        serde_json::json!({ "status": "available", "value": 42 })
+    );
 
     let unavail: Field<u32> = Field::Unavailable(UnavailableReason::OsError(5));
     assert!(!unavail.is_available());
@@ -622,11 +668,20 @@ fn canonical_serde_shapes_and_helpers() {
         })
     );
 
-    assert_eq!(RelationState::ReportedByWindows.label(), "Reported by Windows");
+    assert_eq!(
+        RelationState::ReportedByWindows.label(),
+        "Reported by Windows"
+    );
     assert_eq!(RelationState::Inferred.label(), "Inferred");
     assert_eq!(RelationState::Unavailable.label(), "Unavailable");
-    assert_eq!(InferenceReason::CycleDetected.short_label(), "cycle detected");
-    assert_eq!(InferenceReason::StaleObservation.short_label(), "stale observation");
+    assert_eq!(
+        InferenceReason::CycleDetected.short_label(),
+        "cycle detected"
+    );
+    assert_eq!(
+        InferenceReason::StaleObservation.short_label(),
+        "stale observation"
+    );
 
     assert_eq!(cpu_percent(10_000_000, 1_000, 4), Some(25.0));
     assert_eq!(cpu_percent(10_000_000, 0, 4), None);

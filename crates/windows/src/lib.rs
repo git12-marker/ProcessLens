@@ -161,7 +161,9 @@ impl WindowsInspector {
             return cached;
         }
         let meta = signature::read_file_metadata(path);
-        self.lock_state().metadata_cache.insert(cache_key, meta.clone());
+        self.lock_state()
+            .metadata_cache
+            .insert(cache_key, meta.clone());
         meta
     }
 
@@ -173,7 +175,9 @@ impl WindowsInspector {
                 return cached;
             }
             let sig = signature::verify_embedded_signature(path);
-            self.lock_state().signature_cache.insert(cache_key, sig.clone());
+            self.lock_state()
+                .signature_cache
+                .insert(cache_key, sig.clone());
             return sig;
         }
         signature::verify_embedded_signature(path)
@@ -243,7 +247,12 @@ impl SystemInspector for WindowsInspector {
             let guard = self.lock_state();
             if let Some(rec) = guard.last_snapshot.iter().find(|r| r.key == *key) {
                 let by_pid = build_pid_index(&guard.last_snapshot);
-                classify_parent_link(rec, &by_pid, &guard.last_snapshot, guard.last_snapshot_at_ms)
+                classify_parent_link(
+                    rec,
+                    &by_pid,
+                    &guard.last_snapshot,
+                    guard.last_snapshot_at_ms,
+                )
             } else {
                 None
             }
@@ -296,7 +305,9 @@ impl SystemInspector for WindowsInspector {
         }
         self.counts.services.fetch_add(1, Ordering::Relaxed);
         let result = services::collect_services(key.pid);
-        self.lock_state().services_cache.insert(*key, result.clone());
+        self.lock_state()
+            .services_cache
+            .insert(*key, result.clone());
         result
     }
 

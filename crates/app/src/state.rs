@@ -68,7 +68,8 @@ impl AppState {
             last_error: initial_error,
         }));
 
-        let initial_paused = loaded_settings.start_paused || loaded_settings.refresh_interval_ms.is_none();
+        let initial_paused =
+            loaded_settings.start_paused || loaded_settings.refresh_interval_ms.is_none();
         let control = Arc::new((
             Mutex::new(ControlState {
                 interval_ms: loaded_settings.refresh_interval_ms,
@@ -148,7 +149,10 @@ impl AppState {
     }
 
     pub fn start_sampler(&self) {
-        let mut slot = self.sampler_handle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .sampler_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             return;
         }
