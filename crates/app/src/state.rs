@@ -1,0 +1,261 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use processlens_core::{
+    Capabilities, ProcessRecord, SnapshotDiff, SystemInspector, TimestampMs, diff_rows,
+};
+use processlens_windows::WindowsInspector;
+use tauri::ipc::Channel;
+
+use crate::dto::{MonitoringDto, SCHEMA_VERSION, SettingsDto, SnapshotDto, TickDiffDto};
+use crate::roadmap_service::RoadmapService;
+use crate::settings;
+
+fn now_unix_ms() -> TimestampMs {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub struct SharedState {
+    pub seq: u64,
+    pub rows: Arc<Vec<ProcessRecord>>,
+    pub sampled_at_ms: TimestampMs,
+    pub monitoring_started_at_ms: TimestampMs,
+    pub last_error: Option<String>,
+}
+
+pub struct ControlState {
+    pub interval_ms: Option<u32>,
+    pub paused: bool,
+    pub manual_requested: bool,
+    pub stop: bool,
+    pub channel: Option<Channel<TickDiffDto>>,
+}
+
+pub struct AppState {
+    pub inspector: Arc<WindowsInspector>,
+    pub shared: Arc<Mutex<SharedState>>,
+    pub control: Arc<(Mutex<ControlState>, Condvar)>,
+    pub roadmap_service: Mutex<RoadmapService>,
+    pub settings_path: PathBuf,
+    pub settings: Mutex<SettingsDto>,
+    pub capabilities: Capabilities,
+    sampler_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AppState {
+    pub fn new(settings_path: PathBuf) -> Self {
+        let loaded_settings = settings::load_from_path(&settings_path);
+        let inspector = Arc::new(WindowsInspector::new());
+        let capabilities = inspector.capabilities();
+        let started_at_ms = now_unix_ms();
+
+        // Take one immediate baseline sample so initial get_snapshot is populated right away.
+        let (initial_rows, initial_error) = match inspector.sample_processes() {
+            Ok(rows) => (rows, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+
+        let shared = Arc::new(Mutex::new(SharedState {
+            seq: 1,
+            rows: Arc::new(initial_rows),
+            sampled_at_ms: started_at_ms,
+            monitoring_started_at_ms: started_at_ms,
+            last_error: initial_error,
+        }));
+
+        let initial_paused = loaded_settings.start_paused || loaded_settings.refresh_interval_ms.is_none();
+        let control = Arc::new((
+            Mutex::new(ControlState {
+                interval_ms: loaded_settings.refresh_interval_ms,
+                paused: initial_paused,
+                manual_requested: false,
+                stop: false,
+                channel: None,
+            }),
+            Condvar::new(),
+        ));
+
+        Self {
+            inspector,
+            shared,
+            control,
+            roadmap_service: Mutex::new(RoadmapService::default()),
+            settings_path,
+            settings: Mutex::new(loaded_settings),
+            capabilities,
+            sampler_handle: Mutex::new(None),
+        }
+    }
+
+    pub fn monitoring_dto(&self) -> MonitoringDto {
+        let (lock, _) = &*self.control;
+        let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        MonitoringDto {
+            interval_ms: ctrl.interval_ms,
+            paused: ctrl.paused,
+            last_sampled_at_ms: Some(shared.sampled_at_ms),
+        }
+    }
+
+    pub fn snapshot_dto(&self) -> SnapshotDto {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let monitoring = {
+            let (lock, _) = &*self.control;
+            let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            MonitoringDto {
+                interval_ms: ctrl.interval_ms,
+                paused: ctrl.paused,
+                last_sampled_at_ms: Some(shared.sampled_at_ms),
+            }
+        };
+        SnapshotDto {
+            schema_version: SCHEMA_VERSION,
+            seq: shared.seq,
+            sampled_at_ms: shared.sampled_at_ms,
+            monitoring_started_at_ms: shared.monitoring_started_at_ms,
+            rows: (*shared.rows).clone(),
+            capabilities: self.capabilities.clone(),
+            monitoring,
+            last_error: shared.last_error.clone(),
+        }
+    }
+
+    pub fn start_sampler(&self) {
+        let mut slot = self.sampler_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let inspector = Arc::clone(&self.inspector);
+        let shared = Arc::clone(&self.shared);
+        let control = Arc::clone(&self.control);
+
+        let handle = thread::Builder::new()
+            .name("processlens-sampler".to_string())
+            .spawn(move || sampler_loop(inspector, shared, control))
+            .expect("failed to spawn sampler thread");
+        *slot = Some(handle);
+    }
+
+    pub fn stop_sampler(&self) {
+        {
+            let (lock, cvar) = &*self.control;
+            let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.stop = true;
+            ctrl.channel = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .sampler_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn estimate_diff_bytes(diff: &SnapshotDiff) -> usize {
+    // Lightweight O(changed) estimate avoids double JSON serialization on every tick.
+    let added = diff.added.len() * 240;
+    let removed = diff.removed.len() * 72;
+    let topo = diff.topology_changed.len() * 240;
+    let metrics = diff.metrics_updated.len() * 112;
+    128 + added + removed + topo + metrics
+}
+
+fn sampler_loop(
+    inspector: Arc<WindowsInspector>,
+    shared: Arc<Mutex<SharedState>>,
+    control: Arc<(Mutex<ControlState>, Condvar)>,
+) {
+    let (lock, cvar) = &*control;
+
+    loop {
+        let is_manual = {
+            let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if ctrl.stop {
+                    return;
+                }
+                if ctrl.manual_requested {
+                    ctrl.manual_requested = false;
+                    break true;
+                }
+                if ctrl.paused || ctrl.interval_ms.is_none() {
+                    // Zero OS polling while paused.
+                    ctrl = cvar.wait(ctrl).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let wait = Duration::from_millis(ctrl.interval_ms.unwrap_or(1_000) as u64);
+                let (next_ctrl, timeout) = cvar
+                    .wait_timeout(ctrl, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                ctrl = next_ctrl;
+                if ctrl.stop {
+                    return;
+                }
+                if ctrl.manual_requested {
+                    ctrl.manual_requested = false;
+                    break true;
+                }
+                if timeout.timed_out() && !ctrl.paused && ctrl.interval_ms.is_some() {
+                    break false;
+                }
+            }
+        };
+
+        let _ = is_manual;
+        let sample_start = Instant::now();
+        let sampled_at_ms = now_unix_ms();
+
+        match inspector.sample_processes() {
+            Ok(next_rows) => {
+                let sample_duration_ms = sample_start.elapsed().as_millis() as u64;
+                let (seq, diff) = {
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let diff = diff_rows(&st.rows, &next_rows);
+                    st.rows = Arc::new(next_rows);
+                    st.seq += 1;
+                    st.sampled_at_ms = sampled_at_ms;
+                    st.last_error = None;
+                    (st.seq, diff)
+                };
+
+                let channel_opt = {
+                    let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if ctrl.stop {
+                        return;
+                    }
+                    ctrl.channel.clone()
+                };
+
+                if let Some(channel) = channel_opt {
+                    let payload_bytes = estimate_diff_bytes(&diff);
+                    let dto = TickDiffDto {
+                        schema_version: SCHEMA_VERSION,
+                        seq,
+                        sampled_at_ms,
+                        payload_bytes,
+                        sample_duration_ms,
+                        diff,
+                    };
+                    if channel.send(dto).is_err() {
+                        let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        ctrl.channel = None;
+                    }
+                }
+            }
+            Err(err_msg) => {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_error = Some(err_msg);
+            }
+        }
+    }
+}

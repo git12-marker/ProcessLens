@@ -1,0 +1,57 @@
+{
+  "nowMs": 100000,
+  "records": [
+    {
+      "key": {
+        "pid": 700,
+        "creationTimeMs": 1000
+      },
+      "ppid": 0,
+      "name": "parent.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\parent.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 702,
+        "creationTimeMs": 1500
+      },
+      "ppid": 700,
+      "name": "child-old.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\child-old.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    }
+  ]
+}

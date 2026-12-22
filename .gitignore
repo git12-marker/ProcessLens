@@ -1,0 +1,20 @@
+# Build artifacts
+/target
+/crates/**/target
+ui/dist/
+ui/node_modules/
+
+# Local tooling / spike leftover
+prototype/
+
+# Logs & OS metadata
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,57 @@
+{
+  "nowMs": 100000,
+  "records": [
+    {
+      "key": {
+        "pid": 800,
+        "creationTimeMs": 1000
+      },
+      "ppid": 801,
+      "name": "a.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\a.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 801,
+        "creationTimeMs": 2000
+      },
+      "ppid": 800,
+      "name": "b.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\b.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    }
+  ]
+}

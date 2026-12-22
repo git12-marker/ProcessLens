@@ -1,0 +1,31 @@
+{
+  "nowMs": 100000,
+  "records": [
+    {
+      "key": {
+        "pid": 500,
+        "creationTimeMs": 2000
+      },
+      "ppid": 999,
+      "name": "orphan.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\orphan.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    }
+  ]
+}
