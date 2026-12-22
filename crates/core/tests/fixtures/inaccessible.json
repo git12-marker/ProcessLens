@@ -1,0 +1,57 @@
+{
+  "nowMs": 100000,
+  "records": [
+    {
+      "key": {
+        "pid": 30,
+        "creationTimeMs": 1000
+      },
+      "ppid": 0,
+      "name": "svc.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\svc.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 31,
+        "creationTimeMs": null
+      },
+      "ppid": 30,
+      "name": "protected.exe",
+      "imagePath": {
+        "status": "unavailable",
+        "value": "accessDenied"
+      },
+      "privateWorkingSetBytes": {
+        "status": "unavailable",
+        "value": "accessDenied"
+      },
+      "workingSetBytes": {
+        "status": "unavailable",
+        "value": "accessDenied"
+      },
+      "cpuPercent": {
+        "status": "unavailable",
+        "value": "accessDenied"
+      },
+      "access": "accessDenied",
+      "threadCount": 1
+    }
+  ]
+}

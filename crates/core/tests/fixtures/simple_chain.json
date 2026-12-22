@@ -1,0 +1,109 @@
+{
+  "nowMs": 100000,
+  "records": [
+    {
+      "key": {
+        "pid": 100,
+        "creationTimeMs": 1000
+      },
+      "ppid": 0,
+      "name": "root.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\root.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 200,
+        "creationTimeMs": 3000
+      },
+      "ppid": 100,
+      "name": "mid.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\mid.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 300,
+        "creationTimeMs": 5000
+      },
+      "ppid": 200,
+      "name": "leaf.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\leaf.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 400,
+        "creationTimeMs": 7000
+      },
+      "ppid": 300,
+      "name": "grand.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\grand.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    }
+  ]
+}

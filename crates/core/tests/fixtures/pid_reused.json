@@ -1,0 +1,57 @@
+{
+  "nowMs": 100000,
+  "records": [
+    {
+      "key": {
+        "pid": 600,
+        "creationTimeMs": 2000
+      },
+      "ppid": 100,
+      "name": "child.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\child.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    },
+    {
+      "key": {
+        "pid": 100,
+        "creationTimeMs": 9000
+      },
+      "ppid": 0,
+      "name": "newproc.exe",
+      "imagePath": {
+        "status": "available",
+        "value": "C:\\fixture\\newproc.exe"
+      },
+      "privateWorkingSetBytes": {
+        "status": "available",
+        "value": 1048576
+      },
+      "workingSetBytes": {
+        "status": "available",
+        "value": 2097152
+      },
+      "cpuPercent": {
+        "status": "available",
+        "value": 1.5
+      },
+      "access": "accessible",
+      "threadCount": 2
+    }
+  ]
+}
