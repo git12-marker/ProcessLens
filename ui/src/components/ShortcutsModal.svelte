@@ -10,13 +10,14 @@
   const shortcuts = [
     { keys: ['/', 'Ctrl+F'], action: 'Focus search in active view' },
     { keys: ['Ctrl+R'], action: 'Pause or resume live updates' },
-    { keys: ['Ctrl+Enter'], action: 'Open Roadmap for selected process' },
+    { keys: ['Ctrl+Enter'], action: 'Open Process Graph for selected process' },
     { keys: ['W'], action: 'Open “Why is this here?” evidence panel' },
-    { keys: ['Alt+Left', 'Backspace'], action: 'Go back in Roadmap history' },
-    { keys: ['Esc'], action: 'Close dialog, or exit Roadmap to Explorer' },
-    { keys: ['Arrows'], action: 'Navigate process rows or Roadmap nodes' },
-    { keys: ['R'], action: 'Recenter Roadmap on selected process node' },
-    { keys: ['+', '-'], action: 'Zoom Roadmap map in or out' },
+    { keys: ['Alt+Left', 'Backspace'], action: 'Go back in Process Graph history' },
+    { keys: ['Esc'], action: 'Close dialog, or return to Explorer' },
+    { keys: ['Arrows'], action: 'Navigate process rows or graph cards' },
+    { keys: ['R'], action: 'Focus Process Graph on selected node' },
+    { keys: ['+', '-'], action: 'Zoom Process Graph in or out' },
+    { keys: ['0'], action: 'Fit Process Graph to view' },
     { keys: ['?'], action: 'Open this keyboard shortcuts sheet' }
   ];
 </script>

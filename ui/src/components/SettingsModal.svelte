@@ -119,7 +119,7 @@
       <div class="setting-row">
         <div class="setting-info">
           <label class="setting-label" for="set-depth">Default ancestor depth</label>
-          <span class="setting-desc">How many parent hops the Roadmap fetches initially (3–10).</span>
+          <span class="setting-desc">How many parent hops the Process Graph fetches initially (3–10).</span>
         </div>
         <input
           id="set-depth"

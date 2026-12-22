@@ -1,13 +1,16 @@
 <script lang="ts">
   import {
+    elevationLabel,
     formatBaseAddress,
     formatBytes,
     formatTime,
+    signatureStatusLabel,
     stateLabel,
     unavailableText,
     type ProcessKey,
     type RoadmapModel,
     type RoadmapNode,
+    type SignatureInfo,
     type WhyTarget
   } from '../lib/types';
   import type { SidePanelTab } from '../lib/stores/roadmap.svelte';
@@ -17,28 +20,41 @@
     model: RoadmapModel;
     selectedNode: RoadmapNode | null;
     activeTab: SidePanelTab;
+    signature: SignatureInfo | null;
+    signatureLoading: boolean;
+    signatureError: string | null;
+    hideSensitive: boolean;
     maskSensitive: (value: string, kind: 'path' | 'command' | 'user') => string;
     onTabChange: (tab: SidePanelTab) => void;
     onClose: () => void;
     onRecenter: (key: ProcessKey, label: string) => void;
     onOpenWhy: (target: WhyTarget, el?: HTMLElement | null) => void;
+    onVerifySignature: (key: ProcessKey) => void;
+    onAnnounce: (msg: string) => void;
   }
 
   let {
     model,
     selectedNode,
     activeTab,
+    signature,
+    signatureLoading,
+    signatureError,
+    hideSensitive,
     maskSensitive,
     onTabChange,
     onClose,
     onRecenter,
-    onOpenWhy
+    onOpenWhy,
+    onVerifySignature,
+    onAnnounce
   }: Props = $props();
 
   let filterText = $state('');
   let scrollTop = $state(0);
   let viewportHeight = $state(320);
   let listEl = $state<HTMLDivElement | null>(null);
+  let copiedField = $state<string | null>(null);
   const ROW_H = 44;
 
   $effect(() => {
@@ -59,6 +75,26 @@
     ro.observe(el);
     return () => ro.disconnect();
   });
+
+  async function copyValue(label: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      copiedField = label;
+      onAnnounce(`${label} copied.`);
+      window.setTimeout(() => {
+        if (copiedField === label) copiedField = null;
+      }, 1600);
+    } catch {
+      onAnnounce(`Could not copy ${label}.`);
+    }
+  }
+
+  let effectiveSignature = $derived(
+    signature ??
+      (model.launchFacts.signature?.status === 'available'
+        ? model.launchFacts.signature.value
+        : null)
+  );
 
   interface ListRow {
     id: string;
@@ -140,7 +176,7 @@
   );
 
   const tabs: { id: SidePanelTab; label: string; count?: number }[] = $derived([
-    { id: 'selected', label: 'Selected' },
+    { id: 'selected', label: 'Details' },
     { id: 'children', label: 'Children', count: model.totalChildrenCount },
     { id: 'modules', label: 'Modules', count: model.modulesHub.count },
     { id: 'network', label: 'Network', count: model.networkHub.count },
@@ -148,10 +184,10 @@
   ]);
 </script>
 
-<aside class="sidepanel" aria-label="Roadmap inspector panel">
+<aside class="sidepanel" aria-label="Process graph inspector">
   <div class="sidepanel-header">
     <strong style="font-size:var(--text-sm);">Inspector</strong>
-    <button type="button" class="icon-btn" aria-label="Collapse side panel" onclick={onClose}>
+    <button type="button" class="icon-btn" aria-label="Collapse inspector panel" onclick={onClose}>
       <Icon name="close" size={14} />
     </button>
   </div>
@@ -162,13 +198,12 @@
         type="button"
         role="tab"
         aria-selected={activeTab === tab.id}
-        class={['nav-tab', activeTab === tab.id && 'active']}
-        style="height:26px;padding:0 8px;font-size:var(--text-xs);"
+        class={['side-tab', activeTab === tab.id && 'active']}
         onclick={() => onTabChange(tab.id)}
       >
         <span>{tab.label}</span>
         {#if tab.count !== undefined}
-          <span class="num cell-muted">{tab.count}</span>
+          <span class="num side-tab-count">{tab.count}</span>
         {/if}
       </button>
     {/each}
@@ -191,12 +226,12 @@
                 class="btn btn-sm btn-primary"
                 onclick={() => onRecenter(selectedNode.key!, selectedNode.label)}
               >
-                Recenter
+                Focus
               </button>
             {/if}
           </div>
 
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;">
             <span
               class="state-chip {selectedNode.exitedAtMs
                 ? 'exited'
@@ -244,7 +279,7 @@
             </button>
           </div>
 
-          <p style="margin:6px 0 0;font-size:var(--text-sm);color:var(--color-ink-2);line-height:var(--leading-normal);">
+          <p style="margin:8px 0 0;font-size:var(--text-sm);color:var(--color-ink-2);line-height:var(--leading-normal);">
             {selectedNode.evidence.note}
           </p>
         </div>
@@ -262,6 +297,113 @@
           </div>
         </div>
 
+        <!-- Full readable Launch facts for the focus process -->
+        <div class="detail-section">
+          <div class="section-heading">
+            <span>Launch facts ({model.focus.label})</span>
+            {#if !effectiveSignature && model.focus.key}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={signatureLoading || model.focus.access !== 'accessible'}
+                onclick={() => onVerifySignature(model.focus.key!)}
+              >
+                <span>{signatureLoading ? 'Checking…' : 'Verify sig'}</span>
+              </button>
+            {/if}
+          </div>
+
+          <dl class="kv-list">
+            <dt>User</dt>
+            <dd>
+              {#if model.launchFacts.user.status === 'available'}
+                {maskSensitive(model.launchFacts.user.value, 'user')}
+              {:else}
+                <span class="cell-muted">{unavailableText(model.launchFacts.user.value)}</span>
+              {/if}
+            </dd>
+            <dt>Elevation</dt>
+            <dd>
+              {#if model.launchFacts.elevation.status === 'available'}
+                {elevationLabel(model.launchFacts.elevation.value)}
+              {:else}
+                <span class="cell-muted">{unavailableText(model.launchFacts.elevation.value)}</span>
+              {/if}
+            </dd>
+            <dt>Path</dt>
+            <dd>
+              {#if model.launchFacts.imagePath.status === 'available'}
+                <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:6px;">
+                  <span class="mono" style="font-size:var(--text-xs);">
+                    {maskSensitive(model.launchFacts.imagePath.value, 'path')}
+                  </span>
+                  {#if !hideSensitive}
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      style="width:20px;height:20px;flex:0 0 20px;"
+                      title="Copy executable path"
+                      aria-label="Copy executable path"
+                      onclick={() =>
+                        copyValue(
+                          'Path',
+                          model.launchFacts.imagePath.status === 'available'
+                            ? model.launchFacts.imagePath.value
+                            : ''
+                        )}
+                    >
+                      <Icon name={copiedField === 'Path' ? 'check' : 'copy'} size={11} />
+                    </button>
+                  {/if}
+                </div>
+              {:else}
+                <span class="cell-muted">{unavailableText(model.launchFacts.imagePath.value)}</span>
+              {/if}
+            </dd>
+            <dt>Signature</dt>
+            <dd>
+              {#if signatureError}
+                <span style="color:var(--color-danger);font-size:var(--text-xs);">{signatureError}</span>
+              {:else if effectiveSignature}
+                <span class="state-chip {effectiveSignature.status === 'embeddedVerified' ? 'reported' : effectiveSignature.status === 'invalid' ? 'danger' : 'unavailable'}">
+                  <Icon name={effectiveSignature.status === 'embeddedVerified' ? 'check' : 'lock'} size={10} />
+                  <span>
+                    {signatureStatusLabel(effectiveSignature.status)}
+                    {#if effectiveSignature.signer.status === 'available'} — {effectiveSignature.signer.value}{/if}
+                  </span>
+                </span>
+              {:else}
+                <span class="cell-muted">Not checked yet (offline cache-only)</span>
+              {/if}
+            </dd>
+          </dl>
+
+          {#if model.launchFacts.commandLine.status === 'available'}
+            <div style="margin-top:6px;">
+              <div class="section-heading" style="margin-bottom:4px;">
+                <span>Command line</span>
+                {#if !hideSensitive}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    onclick={() =>
+                      copyValue(
+                        'Command line',
+                        model.launchFacts.commandLine.status === 'available'
+                          ? model.launchFacts.commandLine.value
+                          : ''
+                      )}
+                  >
+                    <Icon name={copiedField === 'Command line' ? 'check' : 'copy'} size={11} />
+                    <span>{copiedField === 'Command line' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                {/if}
+              </div>
+              <div class="code-block">{maskSensitive(model.launchFacts.commandLine.value, 'command')}</div>
+            </div>
+          {/if}
+        </div>
+
         <div class="detail-section" style="border-bottom:0;">
           <h4 class="section-heading">Global limits</h4>
           <ul style="margin:0;padding-left:16px;display:flex;flex-direction:column;gap:4px;">
@@ -272,7 +414,7 @@
         </div>
       {:else}
         <div class="state-card">
-          <p>Select any node on the map to inspect its facts and evidence.</p>
+          <p>Select any card on the graph to inspect its facts and evidence.</p>
         </div>
       {/if}
     {:else}
@@ -379,7 +521,7 @@
                     class="btn btn-sm"
                     onclick={() => onRecenter(entry.item.key!, entry.item.recenterLabel!)}
                   >
-                    Open
+                    Focus
                   </button>
                 {/if}
               </div>

@@ -5,7 +5,9 @@
     activeView: 'explorer' | 'roadmap';
     roadmapLabel: string | null;
     roadmapPid: number | null;
+    resolvedTheme: 'dark' | 'light';
     onNavigate: (view: 'explorer' | 'roadmap') => void;
+    onToggleTheme: () => void;
     onOpenGlossary: () => void;
     onOpenShortcuts: () => void;
     onOpenSettings: () => void;
@@ -15,7 +17,9 @@
     activeView,
     roadmapLabel,
     roadmapPid,
+    resolvedTheme,
     onNavigate,
+    onToggleTheme,
     onOpenGlossary,
     onOpenShortcuts,
     onOpenSettings
@@ -48,14 +52,14 @@
         aria-current={activeView === 'roadmap' ? 'page' : undefined}
         disabled={!roadmapLabel}
         onclick={() => onNavigate('roadmap')}
-        title={roadmapLabel ? `Open Roadmap for ${roadmapLabel}` : 'Select a process to open its Roadmap'}
+        title={roadmapLabel ? `Open Process Graph for ${roadmapLabel}` : 'Select a process to open its Process Graph'}
       >
         <Icon name="map" size={14} />
         <span class="nav-tab-label">
           {#if roadmapLabel}
-            Roadmap: {roadmapLabel}{#if roadmapPid != null}&nbsp;<span class="num">({roadmapPid})</span>{/if}
+            Graph: {roadmapLabel}{#if roadmapPid != null}&nbsp;<span class="num">({roadmapPid})</span>{/if}
           {:else}
-            Roadmap
+            Process Graph
           {/if}
         </span>
       </button>
@@ -67,6 +71,16 @@
       <Icon name="shield-off" size={12} />
       <span>No network</span>
     </span>
+
+    <button
+      type="button"
+      class="icon-btn"
+      title={resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+      aria-label={resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+      onclick={onToggleTheme}
+    >
+      <Icon name={resolvedTheme === 'dark' ? 'sun' : 'moon'} size={15} />
+    </button>
 
     <button
       type="button"

@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import ExplorerView from './components/ExplorerView.svelte';
   import GlossaryDrawer from './components/GlossaryDrawer.svelte';
-  import RoadmapView from './components/RoadmapView.svelte';
+  import ProcessGraphView from './components/ProcessGraphView.svelte';
   import SettingsModal from './components/SettingsModal.svelte';
   import ShortcutsModal from './components/ShortcutsModal.svelte';
   import StatusBar from './components/StatusBar.svelte';
@@ -20,7 +20,7 @@
   let shortcutsOpen = $state(false);
 
   let explorerRef = $state<ExplorerView | null>(null);
-  let roadmapRef = $state<RoadmapView | null>(null);
+  let roadmapRef = $state<ProcessGraphView | null>(null);
 
   let displayRows = $derived(processStore.getDisplayRows());
   let selectedRecord = $derived(selectionStore.currentRecord);
@@ -198,12 +198,18 @@
     {activeView}
     roadmapLabel={roadmapStore.model?.focus.label ?? selectedRecord?.name ?? null}
     roadmapPid={roadmapStore.model?.focus.pid ?? selectedRecord?.key.pid ?? null}
+    resolvedTheme={settingsStore.resolvedTheme}
     onNavigate={(view) => {
       if (view === 'roadmap' && !roadmapStore.model && selectedRecord) {
         openRoadmapFor(selectedRecord);
       } else {
         activeView = view;
       }
+    }}
+    onToggleTheme={() => {
+      void settingsStore.update({
+        theme: settingsStore.resolvedTheme === 'dark' ? 'light' : 'dark'
+      });
     }}
     onOpenGlossary={() => (glossaryOpen = true)}
     onOpenShortcuts={() => (shortcutsOpen = true)}
@@ -215,6 +221,7 @@
       <ExplorerView
         bind:this={explorerRef}
         rows={displayRows}
+        totalCount={processStore.count}
         {selectedRecord}
         selectedId={selectionStore.selectedId}
         detail={selectionStore.detail}
@@ -261,12 +268,11 @@
         onAnnounce={(msg) => selectionStore.announce(msg)}
       />
     {:else}
-      <RoadmapView
+      <ProcessGraphView
         bind:this={roadmapRef}
         model={roadmapStore.model}
         loading={roadmapStore.loading}
         error={roadmapStore.error}
-        resolvedTheme={settingsStore.resolvedTheme}
         breadcrumb={roadmapStore.breadcrumb}
         canGoBack={roadmapStore.backStack.length > 0}
         selectedNodeId={roadmapStore.selectedNodeId}
@@ -279,6 +285,10 @@
         searchQuery={roadmapStore.searchQuery}
         searchMatches={roadmapSearchMatches}
         hintDismissed={roadmapStore.hintDismissed}
+        signature={selectionStore.signature}
+        signatureLoading={selectionStore.signatureLoading}
+        signatureError={selectionStore.signatureError}
+        hideSensitive={settingsStore.value.hideSensitiveValues}
         maskSensitive={(v, k) => settingsStore.maskSensitive(v, k)}
         onBack={() => void roadmapStore.goBack()}
         onJumpBreadcrumb={(idx) => void roadmapStore.jumpToBreadcrumb(idx)}
@@ -297,6 +307,12 @@
         onGetEdgeWhy={handleGetEdgeWhy}
         onDismissHint={() => (roadmapStore.hintDismissed = true)}
         onBackToExplorer={() => (activeView = 'explorer')}
+        onVerifySignature={(key) => {
+          const proc = processStore.getProcess(processKeyId(key));
+          if (proc) selectionStore.select(proc);
+          void selectionStore.checkSignature();
+        }}
+        onAnnounce={(msg) => selectionStore.announce(msg)}
       />
     {/if}
   </main>

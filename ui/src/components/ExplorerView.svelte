@@ -5,8 +5,11 @@
   import Icon from './Icon.svelte';
   import ProcessTable from './ProcessTable.svelte';
 
+  export type QuickFilter = 'all' | 'active' | 'accessible' | 'restricted';
+
   interface Props {
     rows: TableDisplayRow[];
+    totalCount: number;
     selectedRecord: ProcessRecord | null;
     selectedId: string | null;
     detail: QuickDetail | null;
@@ -46,6 +49,7 @@
 
   let {
     rows,
+    totalCount,
     selectedRecord,
     selectedId,
     detail,
@@ -84,6 +88,9 @@
   }: Props = $props();
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let quickFilter = $state<QuickFilter>('all');
+  let detailWidth = $state(364);
+  let isResizing = $state(false);
 
   export function focusSearch() {
     searchInputEl?.focus();
@@ -91,6 +98,45 @@
   }
 
   let selectValue = $derived(paused || intervalMs === null ? 'paused' : String(intervalMs));
+
+  // Client-side quick filter applied cleanly over the current table/tree projection
+  let visibleRows = $derived.by<TableDisplayRow[]>(() => {
+    if (quickFilter === 'all') return rows;
+    return rows.filter((row) => {
+      if (row.kind === 'group') return false;
+      const p = row.process;
+      if (!p) return false;
+      if (quickFilter === 'active') {
+        return p.cpuPercent.status === 'available' && p.cpuPercent.value >= 0.1;
+      }
+      if (quickFilter === 'accessible') {
+        return p.access === 'accessible';
+      }
+      return p.access !== 'accessible';
+    });
+  });
+
+  let restrictedCount = $derived(
+    rows.reduce((acc, r) => acc + (r.process && r.process.access !== 'accessible' ? 1 : 0), 0)
+  );
+
+  function startResize(e: PointerEvent) {
+    e.preventDefault();
+    isResizing = true;
+    const startX = e.clientX;
+    const startW = detailWidth;
+    const onMove = (ev: PointerEvent) => {
+      const next = startW + (startX - ev.clientX);
+      detailWidth = Math.max(300, Math.min(480, next));
+    };
+    const onUp = () => {
+      isResizing = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
 </script>
 
 <section class="explorer" aria-label="Process Explorer">
@@ -118,6 +164,46 @@
           <Icon name="close" size={12} />
         </button>
       {/if}
+    </div>
+
+    <div class="filter-chips" role="group" aria-label="Quick process filters">
+      <button
+        type="button"
+        class={['filter-chip', quickFilter === 'all' && 'active']}
+        aria-pressed={quickFilter === 'all'}
+        onclick={() => (quickFilter = 'all')}
+      >
+        <span>All</span>
+        <span class="num chip-count">{totalCount}</span>
+      </button>
+      <button
+        type="button"
+        class={['filter-chip', quickFilter === 'active' && 'active']}
+        aria-pressed={quickFilter === 'active'}
+        onclick={() => (quickFilter = 'active')}
+      >
+        <span>Active CPU</span>
+      </button>
+      <button
+        type="button"
+        class={['filter-chip', quickFilter === 'accessible' && 'active']}
+        aria-pressed={quickFilter === 'accessible'}
+        onclick={() => (quickFilter = 'accessible')}
+      >
+        <span>Inspectable</span>
+      </button>
+      <button
+        type="button"
+        class={['filter-chip', quickFilter === 'restricted' && 'active']}
+        aria-pressed={quickFilter === 'restricted'}
+        onclick={() => (quickFilter = 'restricted')}
+      >
+        <Icon name="lock" size={10} />
+        <span>Protected</span>
+        {#if restrictedCount > 0}
+          <span class="num chip-count">{restrictedCount}</span>
+        {/if}
+      </button>
     </div>
 
     <div class="toolbar-controls">
@@ -169,11 +255,14 @@
     </div>
   </div>
 
-  <div class="explorer-split">
+  <div
+    class={['explorer-split', isResizing && 'is-resizing']}
+    style="grid-template-columns: minmax(0, 1fr) 5px {detailWidth}px;"
+  >
     <ProcessTable
-      {rows}
+      rows={visibleRows}
       {selectedId}
-      {treeMode}
+      treeMode={treeMode && quickFilter === 'all'}
       {sortColumn}
       {sortDirection}
       {loading}
@@ -184,8 +273,26 @@
       {onOpenRoadmap}
       {onToggleGroup}
       {onRetry}
-      onClearSearch={() => onSearchChange('')}
+      onClearSearch={() => {
+        onSearchChange('');
+        quickFilter = 'all';
+      }}
     />
+
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="split-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize details panel"
+      tabindex="0"
+      onpointerdown={startResize}
+      onkeydown={(e) => {
+        if (e.key === 'ArrowLeft') detailWidth = Math.min(480, detailWidth + 16);
+        else if (e.key === 'ArrowRight') detailWidth = Math.max(300, detailWidth - 16);
+      }}
+    ></div>
 
     <ExplorerDetails
       record={selectedRecord}

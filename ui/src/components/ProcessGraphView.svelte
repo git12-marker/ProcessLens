@@ -1,11 +1,10 @@
 <script lang="ts">
   import {
     formatTime,
-    signatureStatusLabel,
-    unavailableText,
     type ProcessKey,
     type RoadmapModel,
     type RoadmapNode,
+    type SignatureInfo,
     type WhyTarget
   } from '../lib/types';
   import type {
@@ -15,15 +14,14 @@
     SidePanelTab
   } from '../lib/stores/roadmap.svelte';
   import Icon from './Icon.svelte';
-  import RoadmapCanvas from './RoadmapCanvas.svelte';
-  import RoadmapListView from './RoadmapListView.svelte';
-  import RoadmapSidePanel from './RoadmapSidePanel.svelte';
+  import ProcessGraphCanvas from './ProcessGraphCanvas.svelte';
+  import ProcessGraphInspector from './ProcessGraphInspector.svelte';
+  import ProcessGraphOutline from './ProcessGraphOutline.svelte';
 
   interface Props {
     model: RoadmapModel | null;
     loading: boolean;
     error: string | null;
-    resolvedTheme: 'dark' | 'light';
     breadcrumb: BreadcrumbEntry[];
     canGoBack: boolean;
     selectedNodeId: string | null;
@@ -36,6 +34,10 @@
     searchQuery: string;
     searchMatches: NodeSearchMatch[];
     hintDismissed: boolean;
+    signature: SignatureInfo | null;
+    signatureLoading: boolean;
+    signatureError: string | null;
+    hideSensitive: boolean;
     maskSensitive: (value: string, kind: 'path' | 'command' | 'user') => string;
     onBack: () => void;
     onJumpBreadcrumb: (idx: number) => void;
@@ -54,13 +56,14 @@
     onGetEdgeWhy: (edgeId: string) => WhyTarget | null;
     onDismissHint: () => void;
     onBackToExplorer: () => void;
+    onVerifySignature: (key: ProcessKey) => void;
+    onAnnounce: (msg: string) => void;
   }
 
   let {
     model,
     loading,
     error,
-    resolvedTheme,
     breadcrumb,
     canGoBack,
     selectedNodeId,
@@ -73,6 +76,10 @@
     searchQuery,
     searchMatches,
     hintDismissed,
+    signature,
+    signatureLoading,
+    signatureError,
+    hideSensitive,
     maskSensitive,
     onBack,
     onJumpBreadcrumb,
@@ -90,10 +97,14 @@
     onOpenWhy,
     onGetEdgeWhy,
     onDismissHint,
-    onBackToExplorer
+    onBackToExplorer,
+    onVerifySignature,
+    onAnnounce
   }: Props = $props();
 
   let searchEl = $state<HTMLInputElement | null>(null);
+  let inspectorWidth = $state(380);
+  let isResizing = $state(false);
 
   export function focusSearch() {
     searchEl?.focus();
@@ -101,24 +112,37 @@
   }
 
   let searchMatchIds = $derived(new Set(searchMatches.map((m) => m.id)));
-  let launchSig = $derived(
-    model?.launchFacts.signature?.status === 'available'
-      ? model.launchFacts.signature.value
-      : null
-  );
+
+  function startResize(e: PointerEvent) {
+    e.preventDefault();
+    isResizing = true;
+    const startX = e.clientX;
+    const startW = inspectorWidth;
+    const onMove = (ev: PointerEvent) => {
+      const next = startW + (startX - ev.clientX);
+      inspectorWidth = Math.max(300, Math.min(520, next));
+    };
+    const onUp = () => {
+      isResizing = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
 </script>
 
-<section class="roadmap" aria-label="Process Relationship Roadmap">
+<section class="roadmap" aria-label="Process Graph">
   {#if loading && !model}
     <div class="state-card" style="flex:1;">
       <Icon name="map" size={26} />
-      <h3>Building relationship roadmap…</h3>
+      <h3>Building process graph…</h3>
       <p>Reading origin chain, live children, loaded modules, network endpoints, and hosted services.</p>
     </div>
   {:else if error && !model}
     <div class="state-card" style="flex:1;">
       <Icon name="alert" size={26} />
-      <h3>Could not load the roadmap.</h3>
+      <h3>Could not load the process graph.</h3>
       <p>{error}</p>
       <div style="display:flex;gap:8px;">
         <button type="button" class="btn btn-primary" onclick={onRefreshDetails}>Try again</button>
@@ -137,9 +161,10 @@
       </div>
     {/if}
 
-    <div class="roadmap-header">
-      <div class="roadmap-header-row">
-        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+    <!-- Streamlined 2-bar header (+90px more vertical graph canvas space) -->
+    <div class="pg-header">
+      <div class="pg-header-row">
+        <div class="pg-header-left">
           <button
             type="button"
             class="btn btn-sm"
@@ -185,16 +210,16 @@
           {/if}
         </div>
 
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <div class="search-wrap" style="width:200px;">
+        <div class="pg-header-right">
+          <div class="search-wrap" style="width:196px;">
             <span class="search-icon"><Icon name="search" size={13} /></span>
             <input
               bind:this={searchEl}
               type="text"
               class="input"
               style="height:28px;"
-              placeholder="Search nodes…"
-              aria-label="Search roadmap nodes"
+              placeholder="Find node or item…"
+              aria-label="Search process graph nodes"
               value={searchQuery}
               oninput={(e) => onSearchChange((e.currentTarget as HTMLInputElement).value)}
             />
@@ -202,14 +227,14 @@
               <button
                 type="button"
                 class="search-clear"
-                aria-label="Clear node search"
+                aria-label="Clear search"
                 onclick={() => onSearchChange('')}
               >
                 <Icon name="close" size={12} />
               </button>
               <div class="search-results-popover" role="listbox" aria-label="Search matches">
                 {#if searchMatches.length === 0}
-                  <div class="footnote" style="padding:8px;">No matching nodes or hub items.</div>
+                  <div class="footnote" style="padding:8px;">No matching nodes or items.</div>
                 {:else}
                   {#each searchMatches as match (`${match.region}:${match.label}:${match.subtitle}`)}
                     <button
@@ -233,26 +258,26 @@
             {/if}
           </div>
 
-          <div class="nav-tabs" style="height:28px;" role="group" aria-label="Roadmap view mode">
+          <div class="nav-tabs" style="height:28px;" role="group" aria-label="Graph view mode">
             <button
               type="button"
               class={['nav-tab', viewMode === 'map' && 'active']}
-              style="height:22px;padding:0 8px;font-size:var(--text-xs);"
+              style="height:22px;padding:0 9px;font-size:var(--text-xs);"
               aria-pressed={viewMode === 'map'}
               onclick={() => onToggleViewMode('map')}
             >
               <Icon name="map" size={12} />
-              <span>Map</span>
+              <span>Canvas</span>
             </button>
             <button
               type="button"
               class={['nav-tab', viewMode === 'list' && 'active']}
-              style="height:22px;padding:0 8px;font-size:var(--text-xs);"
+              style="height:22px;padding:0 9px;font-size:var(--text-xs);"
               aria-pressed={viewMode === 'list'}
               onclick={() => onToggleViewMode('list')}
             >
               <Icon name="list" size={12} />
-              <span>List</span>
+              <span>Outline</span>
             </button>
           </div>
 
@@ -264,7 +289,7 @@
             title="Re-read modules, network endpoints, and services"
           >
             <Icon name="refresh" size={12} />
-            <span>{loading ? 'Refreshing…' : 'Refresh details'}</span>
+            <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
           </button>
 
           <button
@@ -279,100 +304,57 @@
         </div>
       </div>
 
-      <p class="roadmap-summary">{model.summarySentence}</p>
-
-      <div class="roadmap-header-row">
-        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-          <span class="footnote" style="font-weight:600;">Filters:</span>
-          <label class="checkbox-label" style="font-size:var(--text-xs);">
-            <input
-              type="checkbox"
-              checked={filters.children}
-              onchange={(e) => onFilterChange('children', (e.currentTarget as HTMLInputElement).checked)}
-            />
-            <span>Children <span class="num">({model.totalChildrenCount})</span></span>
-          </label>
-          <label class="checkbox-label" style="font-size:var(--text-xs);">
-            <input
-              type="checkbox"
-              checked={filters.modules}
-              onchange={(e) => onFilterChange('modules', (e.currentTarget as HTMLInputElement).checked)}
-            />
-            <span>Modules <span class="num">({model.modulesHub.count})</span></span>
-          </label>
-          <label class="checkbox-label" style="font-size:var(--text-xs);">
-            <input
-              type="checkbox"
-              checked={filters.network}
-              onchange={(e) => onFilterChange('network', (e.currentTarget as HTMLInputElement).checked)}
-            />
-            <span>Network <span class="num">({model.networkHub.count})</span></span>
-          </label>
-          <label class="checkbox-label" style="font-size:var(--text-xs);">
-            <input
-              type="checkbox"
-              checked={filters.services}
-              onchange={(e) => onFilterChange('services', (e.currentTarget as HTMLInputElement).checked)}
-            />
-            <span>Services <span class="num">({model.servicesHub.count})</span></span>
-          </label>
+      <!-- Context strip: plain-language summary + interactive filter chips -->
+      <div class="pg-context-strip">
+        <p class="roadmap-summary">{model.summarySentence}</p>
+        <div class="filter-chips" role="group" aria-label="Toggle graph layers">
+          <button
+            type="button"
+            class={['filter-chip', filters.children && 'active']}
+            aria-pressed={filters.children}
+            onclick={() => onFilterChange('children', !filters.children)}
+          >
+            <span>Children</span>
+            <span class="num chip-count">{model.totalChildrenCount}</span>
+          </button>
+          <button
+            type="button"
+            class={['filter-chip', filters.modules && 'active']}
+            aria-pressed={filters.modules}
+            onclick={() => onFilterChange('modules', !filters.modules)}
+          >
+            <span>Modules</span>
+            <span class="num chip-count">{model.modulesHub.count}</span>
+          </button>
+          <button
+            type="button"
+            class={['filter-chip', filters.network && 'active']}
+            aria-pressed={filters.network}
+            onclick={() => onFilterChange('network', !filters.network)}
+          >
+            <span>Network</span>
+            <span class="num chip-count">{model.networkHub.count}</span>
+          </button>
+          <button
+            type="button"
+            class={['filter-chip', filters.services && 'active']}
+            aria-pressed={filters.services}
+            onclick={() => onFilterChange('services', !filters.services)}
+          >
+            <span>Services</span>
+            <span class="num chip-count">{model.servicesHub.count}</span>
+          </button>
         </div>
-
-        <span class="footnote num">
-          Updated {formatTime(model.generatedAtMs)} · File handles &amp; activity not collected in v0.1.0
-        </span>
       </div>
     </div>
 
-    <!-- Launch facts summary strip -->
-    <div class="launch-strip" aria-label="Launch facts">
-      <div class="launch-item">
-        <span class="launch-item-label">Exe</span>
-        <span class="launch-item-val mono">
-          {#if model.launchFacts.imagePath.status === 'available'}
-            {maskSensitive(model.launchFacts.imagePath.value, 'path')}
-          {:else}
-            {unavailableText(model.launchFacts.imagePath.value)}
-          {/if}
-        </span>
-      </div>
-      <div class="launch-item">
-        <span class="launch-item-label">Cmd</span>
-        <span class="launch-item-val mono">
-          {#if model.launchFacts.commandLine.status === 'available'}
-            {maskSensitive(model.launchFacts.commandLine.value, 'command')}
-          {:else}
-            {unavailableText(model.launchFacts.commandLine.value)}
-          {/if}
-        </span>
-      </div>
-      <div class="launch-item">
-        <span class="launch-item-label">User</span>
-        <span class="launch-item-val">
-          {#if model.launchFacts.user.status === 'available'}
-            {maskSensitive(model.launchFacts.user.value, 'user')}
-          {:else}
-            {unavailableText(model.launchFacts.user.value)}
-          {/if}
-        </span>
-      </div>
-      <div class="launch-item">
-        <span class="launch-item-label">Sig</span>
-        <span class="launch-item-val">
-          {#if launchSig}
-            {signatureStatusLabel(launchSig.status)}{#if launchSig.signer.status === 'available'} — {launchSig.signer.value}{/if}
-          {:else}
-            Not checked
-          {/if}
-        </span>
-      </div>
-    </div>
-
-    <div class="roadmap-body">
+    <div
+      class={['pg-body', !sidePanelOpen && 'no-inspector', isResizing && 'is-resizing']}
+      style={sidePanelOpen ? `grid-template-columns: minmax(0, 1fr) 5px ${inspectorWidth}px;` : undefined}
+    >
       {#if viewMode === 'map'}
-        <RoadmapCanvas
+        <ProcessGraphCanvas
           {model}
-          {resolvedTheme}
           {selectedNodeId}
           {expandedHubs}
           {filters}
@@ -386,7 +368,7 @@
           {onGetEdgeWhy}
         />
       {:else}
-        <RoadmapListView
+        <ProcessGraphOutline
           {model}
           {filters}
           {onRecenter}
@@ -399,15 +381,36 @@
       {/if}
 
       {#if sidePanelOpen}
-        <RoadmapSidePanel
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="split-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize inspector panel"
+          tabindex="0"
+          onpointerdown={startResize}
+          onkeydown={(e) => {
+            if (e.key === 'ArrowLeft') inspectorWidth = Math.min(520, inspectorWidth + 16);
+            else if (e.key === 'ArrowRight') inspectorWidth = Math.max(300, inspectorWidth - 16);
+          }}
+        ></div>
+
+        <ProcessGraphInspector
           {model}
           {selectedNode}
           activeTab={sidePanelTab}
+          {signature}
+          {signatureLoading}
+          {signatureError}
+          {hideSensitive}
           {maskSensitive}
           onTabChange={onSidePanelTab}
           onClose={onToggleSidePanel}
           {onRecenter}
           {onOpenWhy}
+          {onVerifySignature}
+          {onAnnounce}
         />
       {/if}
     </div>

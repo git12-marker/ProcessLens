@@ -40,7 +40,7 @@
   }
 </script>
 
-<div class="list-view" role="region" aria-label="Accessible roadmap list view">
+<div class="list-view" role="region" aria-label="Accessible process graph outline">
   <!-- Focus -->
   <section class="region-card" aria-labelledby="lv-focus">
     <div class="region-card-header">
@@ -125,7 +125,7 @@
             <div class="region-item-actions">
               {#if anc.key && anc.kind === 'process'}
                 <button type="button" class="btn btn-sm" onclick={() => onRecenter(anc.key!, anc.label)}>
-                  Recenter
+                  Focus
                 </button>
               {/if}
               <button
@@ -198,7 +198,7 @@
             <div class="region-item-actions">
               {#if child.key}
                 <button type="button" class="btn btn-sm" onclick={() => onRecenter(child.key!, child.label)}>
-                  Recenter
+                  Focus
                 </button>
               {/if}
               <button
@@ -225,7 +225,7 @@
       </ul>
       {#if model.overflowChildren.length > 0}
         <div style="padding:8px 14px;border-top:1px solid var(--color-rule);" class="footnote">
-          +{model.overflowChildren.length} more children available in the side panel.
+          +{model.overflowChildren.length} more children available in the Inspector panel.
         </div>
       {/if}
     {/if}
@@ -233,13 +233,14 @@
 
   <!-- Hubs -->
   {#each [
-    { hub: model.modulesHub, key: 'modules' as const },
-    { hub: model.networkHub, key: 'network' as const },
-    { hub: model.servicesHub, key: 'services' as const }
-  ] as { hub, key } (hub.id)}
+    { hub: model.modulesHub, key: 'modules' as const, icon: 'layers' as const },
+    { hub: model.networkHub, key: 'network' as const, icon: 'globe' as const },
+    { hub: model.servicesHub, key: 'services' as const, icon: 'server' as const }
+  ] as { hub, key, icon } (hub.id)}
     <section class="region-card" aria-labelledby="lv-{hub.kind}">
       <div class="region-card-header">
         <h3 id="lv-{hub.kind}" class="region-card-title">
+          <Icon name={icon} size={14} />
           <span>{hub.label}</span>
           <span class="pill num" style="height:18px;">{hub.count}</span>
         </h3>

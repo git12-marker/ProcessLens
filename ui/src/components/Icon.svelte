@@ -31,7 +31,15 @@
     | 'minus'
     | 'info'
     | 'alert'
-    | 'sidebar';
+    | 'sidebar'
+    | 'sun'
+    | 'moon'
+    | 'layers'
+    | 'globe'
+    | 'server'
+    | 'cpu'
+    | 'filter'
+    | 'grip';
 
   interface Props {
     name: IconName;
@@ -161,6 +169,35 @@
     {:else if name === 'sidebar'}
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <path d="M15 4v16" />
+    {:else if name === 'sun'}
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+    {:else if name === 'moon'}
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    {:else if name === 'layers'}
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 17 12 22 22 17" />
+      <polyline points="2 12 12 17 22 12" />
+    {:else if name === 'globe'}
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+    {:else if name === 'server'}
+      <rect x="3" y="4" width="18" height="6" rx="1.5" />
+      <rect x="3" y="14" width="18" height="6" rx="1.5" />
+      <path d="M7 7h.01M7 17h.01" />
+    {:else if name === 'cpu'}
+      <rect x="6" y="6" width="12" height="12" rx="2" />
+      <rect x="9" y="9" width="6" height="6" rx="1" />
+      <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+    {:else if name === 'filter'}
+      <polygon points="3 4 21 4 14 12.5 14 19 10 21 10 12.5 3 4" />
+    {:else if name === 'grip'}
+      <circle cx="9" cy="6" r="1" fill="currentColor" stroke="none" />
+      <circle cx="9" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="9" cy="18" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="6" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="18" r="1" fill="currentColor" stroke="none" />
     {/if}
   </svg>
 {/if}

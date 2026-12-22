@@ -67,7 +67,7 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
   {
     term: 'Module (DLL)',
     definition:
-      'A library or executable image loaded into a process’s address space. ProcessLens reads this list on demand when you open the Roadmap.'
+      'A library or executable image loaded into a process’s address space. ProcessLens reads this list on demand when you open the Process Graph.'
   },
   {
     term: 'Network endpoint',
