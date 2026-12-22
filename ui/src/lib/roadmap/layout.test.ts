@@ -199,4 +199,15 @@ describe('layoutRoadmap', () => {
       expect(item.x - item.width / 2).toBeGreaterThan(hub.x + hub.width / 2);
     }
   });
+
+  it('computes column header coordinates aligned above origin, focus, and dependencies', () => {
+    const model = makeModel(3);
+    const result = layoutRoadmap(model);
+    expect(result.columns.originX).not.toBeNull();
+    expect(result.columns.originX!).toBeLessThan(result.columns.focusX);
+    expect(result.columns.depsX).toBeGreaterThan(result.columns.focusX);
+    expect(result.columns.headerY).toBeLessThan(
+      Math.min(...result.nodes.map((n) => n.y - n.height / 2))
+    );
+  });
 });

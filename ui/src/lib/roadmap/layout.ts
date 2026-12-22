@@ -34,10 +34,18 @@ export interface LayoutEdge {
   label: string;
 }
 
+export interface LayoutColumns {
+  originX: number | null;
+  focusX: number;
+  depsX: number;
+  headerY: number;
+}
+
 export interface LayoutResult {
   nodes: LayoutNode[];
   edges: LayoutEdge[];
   navOrder: string[];
+  columns: LayoutColumns;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
 }
 
@@ -51,35 +59,35 @@ export interface LayoutFilters {
 export const LAYOUT_CONSTANTS = {
   FOCUS_X: 0,
   FOCUS_Y: 0,
-  FOCUS_W: 224,
-  FOCUS_H: 74,
+  FOCUS_W: 264,
+  FOCUS_H: 104,
 
-  ANCESTOR_START_X: -278,
-  ANCESTOR_STEP_X: 214,
-  ANCESTOR_W: 176,
-  ANCESTOR_H: 56,
+  ANCESTOR_START_X: -310,
+  ANCESTOR_STEP_X: 256,
+  ANCESTOR_W: 216,
+  ANCESTOR_H: 74,
 
-  DEPS_X: 300,
-  CHILD_W: 184,
-  CHILD_H: 48,
-  CHILD_START_Y: -220,
-  CHILD_STEP_Y: 62,
+  DEPS_X: 328,
+  CHILD_W: 224,
+  CHILD_H: 66,
+  CHILD_START_Y: -240,
+  CHILD_STEP_Y: 80,
   MAX_VISIBLE_CHILDREN: 8,
 
-  OVERFLOW_W: 184,
-  OVERFLOW_H: 38,
+  OVERFLOW_W: 224,
+  OVERFLOW_H: 46,
 
-  HUB_W: 192,
-  HUB_H: 58,
-  HUB_GAP_FROM_CHILDREN: 34,
-  HUB_BASE_GAP_Y: 78,
+  HUB_W: 236,
+  HUB_H: 72,
+  HUB_GAP_FROM_CHILDREN: 44,
+  HUB_BASE_GAP_Y: 92,
 
-  ITEM_OFFSET_X: 216,
-  ITEM_COL_STEP_X: 168,
-  ITEM_ROW_STEP_Y: 42,
+  ITEM_OFFSET_X: 258,
+  ITEM_COL_STEP_X: 192,
+  ITEM_ROW_STEP_Y: 50,
   ITEM_COLS: 2,
-  ITEM_W: 154,
-  ITEM_H: 32,
+  ITEM_W: 178,
+  ITEM_H: 40,
   MAX_HUB_ITEMS: 12
 } as const;
 
@@ -358,10 +366,23 @@ export function layoutRoadmap(
     maxY = 100;
   }
 
+  const originNodes = nodes.filter((n) => n.region === 'origin');
+  const originX =
+    originNodes.length > 0
+      ? originNodes.reduce((sum, n) => sum + n.x, 0) / originNodes.length
+      : null;
+  const headerY = minY - 40;
+
   return {
     nodes,
     edges,
     navOrder,
-    bounds: { minX, minY, maxX, maxY }
+    columns: {
+      originX,
+      focusX: LAYOUT_CONSTANTS.FOCUS_X,
+      depsX: LAYOUT_CONSTANTS.DEPS_X,
+      headerY
+    },
+    bounds: { minX, minY: headerY - 24, maxX, maxY }
   };
 }

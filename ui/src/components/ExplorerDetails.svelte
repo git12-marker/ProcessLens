@@ -87,7 +87,7 @@
     <div class="state-card" style="flex:1;">
       <Icon name="map" size={26} />
       <h3>Select a process</h3>
-      <p>Choose any row in the list to inspect quick facts, parent evidence, and open its Relationship Roadmap.</p>
+      <p>Choose any row in the list to inspect quick facts, parent evidence, and open its Process Graph.</p>
     </div>
   {:else}
     {#if exitedAtMs !== null}
@@ -127,7 +127,7 @@
           onclick={() => onOpenRoadmap(record)}
         >
           <Icon name="map" size={14} />
-          <span>Open Roadmap</span>
+          <span>Open Process Graph</span>
           <Icon name="arrow-right" size={13} />
         </button>
       </div>
@@ -362,7 +362,7 @@
 
       <div class="detail-section" style="border-bottom:0;">
         <p class="footnote">
-          Modules, network endpoints, and hosted services are loaded on demand in the <strong>Roadmap</strong> view to keep live monitoring lightweight.
+          Modules, network endpoints, and hosted services are loaded on demand in <strong>Process Graph</strong> to keep live monitoring lightweight.
         </p>
       </div>
     {/if}

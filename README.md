@@ -14,7 +14,7 @@
 
 **ProcessLens v0.1.0** is an open-source, privacy-first, read-only Windows desktop application that inspects running processes and maps how they relate to each other.
 
-Most task managers show what uses CPU and memory. ProcessLens shows **where a process came from, what it started, and what it depends on** — in one interactive view called the **Process Roadmap**.
+Most task managers show what uses CPU and memory. ProcessLens shows **where a process came from, what it started, and what it depends on** — in one interactive view called the **Process Graph**.
 
 > **ProcessLens makes no network requests; signature checks use cached certificates only; no telemetry.**
 
@@ -38,12 +38,12 @@ Windows already has strong tools: Task Manager is fast, Sysinternals Process Exp
 - **Search** across process **name**, **PID**, and **executable path**.
 - **Flat table or Tree mode** with sibling-group sorting and live diff updates over an ordered Tauri `Channel`.
 - **Configurable monitoring**: pause/resume and adjustable refresh interval.
-- **Quick details panel**: executable path, user, elevation, session, best-effort command line (isolated, feature-gated `class60`), parent link with **Why?**, **Verify signature** button, and **Open Roadmap**.
+- **Quick details panel**: executable path, user, elevation, session, best-effort command line (isolated, feature-gated `class60`), parent link with **Why?**, **Verify signature** button, and **Open Process Graph**.
 - **Pinned exited snapshots**: when a selected process terminates, its last observed details stay visible and clearly marked with the exit time.
 - **Hide sensitive values toggle**: masks command lines, user names, and paths in the UI for safer screen sharing.
 
-### Process Roadmap
-- **Semantic graph model in Rust, deterministic layout in TypeScript** ([ADR-015](docs/phase0.1/DECISION_CHANGELOG.md)): `processlens-core` builds the semantic `RoadmapModel` with no coordinates; `ui/src/lib/roadmap/layout.ts` computes deterministic positions rendered by Cytoscape.js using `preset` layout.
+### Process Graph
+- **Semantic graph model in Rust, deterministic layout in TypeScript** ([ADR-015](docs/phase0.1/DECISION_CHANGELOG.md)): `processlens-core` builds the coordinate-free semantic `RoadmapModel`; `ui/src/lib/roadmap/layout.ts` computes deterministic positions rendered as a crisp interactive **HTML + SVG node-card canvas** (pan, zoom, Bézier link curves, live-updating focus/child metrics, hover-to-focus actions).
 - **Regions and resource hubs** ([ADR-016](docs/phase0.1/DECISION_CHANGELOG.md)):
   - **Origin** — reported parent and ancestor chain, launch facts, and offline signature status.
   - **Children** — processes linked to the focus node, with live status and recenter support.
@@ -54,8 +54,8 @@ Windows already has strong tools: Task Manager is fast, Sysinternals Process Exp
   - **Reported by Windows** — OS-reported PPID is live in the same snapshot and started earlier than the child. *(ProcessLens never claims "confirmed creator" because Windows allows a creator to spoof a different parent PID via `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`.)*
   - **Inferred** — with explicit reason: *parent exited*, *PID reused*, *timestamps too close*, *timestamps unavailable*, or *cycle detected*.
   - **Not visible** — with explicit reason: *access denied*, *protected process*, *process exited*, etc.
-- **Accessible peer List View** — mirrors the same roadmap model with headings, lists, counts, states, and actions for keyboard and screen-reader users.
-- **Plain-language summary** at the top of the Roadmap generated strictly from observed facts and counts.
+- **Accessible Outline view** — mirrors the same process graph model with semantic headings, lists, counts, states, and actions for keyboard and screen-reader users.
+- **Plain-language summary** at the top of the Process Graph generated strictly from observed facts and counts.
 - **Offline Authenticode verification** ([ADR-019](docs/phase0.1/DECISION_CHANGELOG.md)) — embedded-only, cache-only (`WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE`) with distinct honest labels (for example: *"No embedded signature found (catalog signatures not checked in v0.1)"*). File version `CompanyName` is displayed separately as file metadata.
 
 ### Experience & Accessibility

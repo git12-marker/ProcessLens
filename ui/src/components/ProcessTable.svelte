@@ -297,7 +297,16 @@
               }}
               tabindex="-1"
             >
-              <div class="td" style="padding-left: {10 + item.row.depth * 18}px;">
+              <div class="td td-name" style="padding-left: {10 + item.row.depth * 18}px;">
+                {#if treeMode && item.row.depth > 0}
+                  {#each Array(item.row.depth) as _, lvl}
+                    <span
+                      class="tree-guide"
+                      style="left:{15 + lvl * 18}px;"
+                      aria-hidden="true"
+                    ></span>
+                  {/each}
+                {/if}
                 {#if treeMode}
                   {#if item.row.hasChildren}
                     <button
