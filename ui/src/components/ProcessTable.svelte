@@ -62,7 +62,15 @@
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    const mo = new MutationObserver(measure);
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-density']
+    });
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+    };
   });
 
   let totalHeight = $derived(rows.length * rowHeight);

@@ -117,7 +117,7 @@ export function buildCytoStylesheet(): StylesheetStyle[] {
         color: ink,
         label: 'data(label)',
         'font-family': fontSans,
-        'font-size': 11,
+        'font-size': 12.5,
         'text-wrap': 'wrap',
         'text-max-width': '164px',
         'text-valign': 'center',
@@ -152,7 +152,7 @@ export function buildCytoStylesheet(): StylesheetStyle[] {
         'border-color': inferred,
         'border-style': 'dashed',
         'border-width': 1.5,
-        color: ink2
+        color: ink
       }
     },
     {

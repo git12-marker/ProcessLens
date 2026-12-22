@@ -119,20 +119,20 @@
       <div class="setting-row">
         <div class="setting-info">
           <label class="setting-label" for="set-depth">Default ancestor depth</label>
-          <span class="setting-desc">How many parent hops the Roadmap fetches initially (1–16).</span>
+          <span class="setting-desc">How many parent hops the Roadmap fetches initially (3–10).</span>
         </div>
         <input
           id="set-depth"
           type="number"
-          min="1"
-          max="16"
+          min="3"
+          max="10"
           class="input num"
           style="width:76px;"
           value={draft.ancestorDepth}
           oninput={(e) => {
             const n = Number((e.currentTarget as HTMLInputElement).value);
             if (Number.isFinite(n)) {
-              draft = { ...draft, ancestorDepth: Math.max(1, Math.min(16, Math.round(n))) };
+              draft = { ...draft, ancestorDepth: Math.max(3, Math.min(10, Math.round(n))) };
             }
           }}
         />

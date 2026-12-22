@@ -52,15 +52,17 @@
           </div>
         {/if}
       </div>
-      <button
-        bind:this={closeBtn}
-        type="button"
-        class="icon-btn"
-        aria-label="Close evidence panel"
-        onclick={onClose}
-      >
-        <Icon name="close" size={14} />
-      </button>
+      {#if !modal}
+        <button
+          bind:this={closeBtn}
+          type="button"
+          class="icon-btn"
+          aria-label="Close evidence panel"
+          onclick={onClose}
+        >
+          <Icon name="close" size={14} />
+        </button>
+      {/if}
     </div>
 
     <div>
@@ -111,7 +113,7 @@
     <div class="modal" style="max-width:440px;">
       <div class="modal-header">
         <h2 class="modal-title">Why is this here?</h2>
-        <button type="button" class="icon-btn" aria-label="Close" onclick={onClose}>
+        <button bind:this={closeBtn} type="button" class="icon-btn" aria-label="Close" onclick={onClose}>
           <Icon name="close" size={16} />
         </button>
       </div>

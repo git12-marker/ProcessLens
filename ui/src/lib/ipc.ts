@@ -10,6 +10,7 @@ import {
   mockVerifySignature
 } from './mockData';
 import type {
+  Field,
   ProcessKey,
   QuickDetail,
   RoadmapModel,
@@ -75,9 +76,9 @@ export async function getProcessDetail(key: ProcessKey): Promise<QuickDetail> {
   return invoke<QuickDetail>('get_process_detail', { key });
 }
 
-export async function verifySignature(key: ProcessKey): Promise<SignatureInfo> {
+export async function verifySignature(key: ProcessKey): Promise<Field<SignatureInfo>> {
   if (!isTauriRuntime()) return mockVerifySignature(key);
-  return invoke<SignatureInfo>('verify_signature', { key });
+  return invoke<Field<SignatureInfo>>('verify_signature', { key });
 }
 
 export async function getRoadmap(

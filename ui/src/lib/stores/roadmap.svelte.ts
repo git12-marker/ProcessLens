@@ -1,5 +1,6 @@
 import { getRoadmap } from '../ipc';
 import {
+  extractErrorMessage,
   formatTime,
   processKeyId,
   type ProcessKey,
@@ -163,7 +164,7 @@ class RoadmapStore {
       this.selectedNodeId = m.focus.id;
     } catch (err) {
       if (token !== this.loadToken) return;
-      this.error = err instanceof Error ? err.message : 'Could not load process roadmap.';
+      this.error = extractErrorMessage(err, 'Could not load process roadmap.');
     } finally {
       if (token === this.loadToken) {
         this.loading = false;
@@ -305,11 +306,58 @@ class RoadmapStore {
   getEdgeById(id: string): RoadmapEdge | null {
     const m = this.model;
     if (!m) return null;
-    return (
+    const direct =
       m.ancestorEdges.find((e) => e.id === id) ??
-      m.childEdges.find((e) => e.id === id) ??
-      null
-    );
+      m.childEdges.find((e) => e.id === id);
+    if (direct) return direct;
+
+    // Resource hub edges
+    for (const hub of [m.modulesHub, m.networkHub, m.servicesHub]) {
+      if (id === `edge:${m.focus.id}->${hub.id}`) {
+        return {
+          id,
+          source: m.focus.id,
+          target: hub.id,
+          state: hub.state === 'notVisible' ? 'unavailable' : hub.edgeState,
+          inference: null,
+          label: `${hub.label} (${hub.count})`,
+          evidence: hub.evidence
+        };
+      }
+      if (id.startsWith(`edge:${hub.id}->`)) {
+        return {
+          id,
+          source: hub.id,
+          target: id.slice(`edge:${hub.id}->`.length),
+          state: hub.state === 'notVisible' ? 'unavailable' : hub.edgeState,
+          inference: null,
+          label: hub.label,
+          evidence: hub.evidence
+        };
+      }
+    }
+
+    // Overflow children edge
+    const overflowId = `overflow:${m.focus.id}`;
+    if (id === `edge:${m.focus.id}->${overflowId}`) {
+      return {
+        id,
+        source: m.focus.id,
+        target: overflowId,
+        state: 'reportedByWindows',
+        inference: null,
+        label: `+${m.overflowChildren.length} more children`,
+        evidence: {
+          source: 'Snapshot PPID + creation time',
+          observedAtMs: m.generatedAtMs,
+          note: `${m.totalChildrenCount} children observed; showing the first ${m.children.length} on the map to keep it readable.`,
+          limit: 'Full list is available in the side panel and List view.',
+          technicalDetail: `visible=${m.children.length} overflow=${m.overflowChildren.length}`
+        }
+      };
+    }
+
+    return null;
   }
 
   getSearchMatches(): NodeSearchMatch[] {

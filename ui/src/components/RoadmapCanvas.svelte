@@ -38,7 +38,7 @@
   }: Props = $props();
 
   let hostEl = $state<HTMLDivElement | null>(null);
-  let cy: Core | null = null;
+  let cy = $state.raw<Core | null>(null);
 
   let layout = $derived(layoutRoadmap(model, { expandedHubs, filters }));
   // Structural key distinguishes topology/expansion/filter changes from live metric-only updates
@@ -60,7 +60,7 @@
 
   function fitView() {
     if (!cy) return;
-    cy.fit(undefined, 48);
+    cy.fit(undefined, 32);
     if (cy.zoom() > 1.15) cy.zoom(1.0);
     cy.center();
   }
@@ -155,10 +155,12 @@
     });
     ro.observe(el);
 
+    lastStructureKey = '';
     cy = instance;
     return () => {
       ro.disconnect();
       instance.destroy();
+      lastStructureKey = '';
       cy = null;
     };
   });
@@ -260,12 +262,6 @@
   {/if}
 
   <div class="cyto-wrap">
-    <div class="canvas-column-labels" aria-hidden="true">
-      <span class="col-tag">Origin</span>
-      <span class="col-tag">Focus</span>
-      <span class="col-tag">Dependencies</span>
-    </div>
-
     <div class="canvas-controls" aria-label="Map zoom controls">
       <button type="button" class="icon-btn" title="Zoom out (-)" aria-label="Zoom out" onclick={() => zoomBy(0.84)}>
         <Icon name="minus" size={14} />

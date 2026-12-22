@@ -47,14 +47,56 @@ pub fn set_refresh_interval(
 }
 
 #[tauri::command]
-pub fn trigger_manual_sample(state: State<'_, AppState>) -> Result<MonitoringDto, ApiError> {
-    {
-        let (lock, cvar) = &*state.control;
-        let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl.manual_requested = true;
-        cvar.notify_all();
-    }
-    Ok(state.monitoring_dto())
+pub async fn trigger_manual_sample(
+    state: State<'_, AppState>,
+) -> Result<SnapshotDto, ApiError> {
+    let inspector = Arc::clone(&state.inspector);
+    let shared = Arc::clone(&state.shared);
+    let control = Arc::clone(&state.control);
+    let capabilities = state.capabilities.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let sampled_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        match inspector.sample_processes() {
+            Ok(next_rows) => {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.rows = Arc::new(next_rows);
+                st.seq += 1;
+                st.sampled_at_ms = sampled_at_ms;
+                st.last_error = None;
+                let monitoring = {
+                    let (lock, _) = &*control;
+                    let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    MonitoringDto {
+                        interval_ms: ctrl.interval_ms,
+                        paused: ctrl.paused,
+                        last_sampled_at_ms: Some(st.sampled_at_ms),
+                    }
+                };
+                Ok(SnapshotDto {
+                    schema_version: crate::dto::SCHEMA_VERSION,
+                    seq: st.seq,
+                    sampled_at_ms: st.sampled_at_ms,
+                    monitoring_started_at_ms: st.monitoring_started_at_ms,
+                    rows: (*st.rows).clone(),
+                    capabilities,
+                    monitoring,
+                    last_error: None,
+                })
+            }
+            Err(err_msg) => {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_error = Some(err_msg.clone());
+                Err(ApiError::new("sample_failed", err_msg))
+            }
+        }
+    })
+    .await
+    .map_err(|err| ApiError::new("sample_task_error", err.to_string()))?
 }
 
 #[tauri::command]
@@ -104,20 +146,23 @@ pub async fn get_roadmap(
         RoadmapMode::Live
     };
 
-    let mut svc = state
-        .roadmap_service
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    svc.build_or_get(
-        state.inspector.as_ref(),
-        &records,
-        &key,
-        options,
-        mode,
-        observed_at_ms,
-        monitoring_started_at_ms,
-        refresh,
-    )
+    let inspector = Arc::clone(&state.inspector);
+    let roadmap_service = Arc::clone(&state.roadmap_service);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut svc = roadmap_service.lock().unwrap_or_else(|e| e.into_inner());
+        svc.build_or_get(
+            inspector.as_ref(),
+            &records,
+            &key,
+            options,
+            mode,
+            observed_at_ms,
+            monitoring_started_at_ms,
+            refresh,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::new("roadmap_task_error", err.to_string()))?
 }
 
 #[tauri::command]
@@ -166,4 +211,71 @@ pub fn reset_settings(state: State<'_, AppState>) -> Result<SettingsDto, ApiErro
         cvar.notify_all();
     }
     Ok(defaults)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn capability_grants_only_app_read_only_commands() {
+        let cap_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join("default.json");
+        let raw = std::fs::read_to_string(&cap_path).expect("read capabilities/default.json");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("valid capability json");
+        let perms: Vec<String> = json["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .map(|v| v.as_str().expect("string permission").to_string())
+            .collect();
+
+        let expected = [
+            "allow-get-snapshot",
+            "allow-subscribe-ticks",
+            "allow-set-refresh-interval",
+            "allow-trigger-manual-sample",
+            "allow-get-process-detail",
+            "allow-verify-signature",
+            "allow-get-roadmap",
+            "allow-get-settings",
+            "allow-save-settings",
+            "allow-reset-settings",
+        ];
+
+        assert_eq!(perms.len(), expected.len(), "unexpected extra permissions");
+        for name in expected {
+            assert!(
+                perms.iter().any(|p| p == name),
+                "missing required capability permission: {name}"
+            );
+        }
+        for p in &perms {
+            assert!(
+                !p.starts_with("core:")
+                    && !p.starts_with("fs:")
+                    && !p.starts_with("shell:")
+                    && !p.starts_with("http:"),
+                "forbidden core/plugin permission found: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn sample_now_bumps_sequence_and_returns_snapshot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "processlens_state_test_{}",
+            std::process::id()
+        ));
+        let state = AppState::new(tmp.join("settings.json"));
+        let before = state.snapshot_dto();
+        assert_eq!(before.seq, 1);
+
+        let after = state.sample_now().expect("manual sample succeeds");
+        assert_eq!(after.seq, 2);
+        assert!(!after.rows.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
