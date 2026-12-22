@@ -296,7 +296,17 @@ export interface WhyTarget {
 /* ── Formatting & label helpers ── */
 
 export function processKeyId(key: ProcessKey): string {
-  return `${key.pid}:${key.creationTimeMs ?? 'u'}`;
+  return `${key.pid}:${key.creationTimeMs ?? 'unknown'}`;
+}
+
+export function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err.trim()) return err;
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg;
+  }
+  return fallback;
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

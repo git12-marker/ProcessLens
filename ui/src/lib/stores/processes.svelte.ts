@@ -1,5 +1,6 @@
 import { getSnapshot, setRefreshInterval, subscribeTicks, triggerManualSample } from '../ipc';
 import {
+  extractErrorMessage,
   processKeyId,
   type Capabilities,
   type ProcessRecord,
@@ -139,7 +140,7 @@ class ProcessStore {
       const snap = await getSnapshot();
       this.replaceSnapshot(snap);
     } catch (err) {
-      this.error = err instanceof Error ? err.message : 'ProcessLens could not read the process list.';
+      this.error = extractErrorMessage(err, 'ProcessLens could not read the process list.');
     } finally {
       this.loading = false;
     }
@@ -171,7 +172,7 @@ class ProcessStore {
     try {
       this.unsubscribe = await subscribeTicks((tick) => this.handleTick(tick), this.intervalMs);
     } catch (err) {
-      this.error = err instanceof Error ? err.message : 'Live updates could not start.';
+      this.error = extractErrorMessage(err, 'Live updates could not start.');
     }
   }
 
@@ -225,7 +226,7 @@ class ProcessStore {
       const snap = await triggerManualSample();
       this.replaceSnapshot(snap);
     } catch (err) {
-      this.error = err instanceof Error ? err.message : 'Could not refresh the process list.';
+      this.error = extractErrorMessage(err, 'Could not refresh the process list.');
     }
   }
 

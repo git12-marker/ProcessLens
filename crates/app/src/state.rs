@@ -40,7 +40,7 @@ pub struct AppState {
     pub inspector: Arc<WindowsInspector>,
     pub shared: Arc<Mutex<SharedState>>,
     pub control: Arc<(Mutex<ControlState>, Condvar)>,
-    pub roadmap_service: Mutex<RoadmapService>,
+    pub roadmap_service: Arc<Mutex<RoadmapService>>,
     pub settings_path: PathBuf,
     pub settings: Mutex<SettingsDto>,
     pub capabilities: Capabilities,
@@ -84,7 +84,7 @@ impl AppState {
             inspector,
             shared,
             control,
-            roadmap_service: Mutex::new(RoadmapService::default()),
+            roadmap_service: Arc::new(Mutex::new(RoadmapService::default())),
             settings_path,
             settings: Mutex::new(loaded_settings),
             capabilities,
@@ -123,6 +123,27 @@ impl AppState {
             capabilities: self.capabilities.clone(),
             monitoring,
             last_error: shared.last_error.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sample_now(&self) -> Result<SnapshotDto, crate::dto::ApiError> {
+        let sampled_at_ms = now_unix_ms();
+        match self.inspector.sample_processes() {
+            Ok(next_rows) => {
+                let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.rows = Arc::new(next_rows);
+                st.seq += 1;
+                st.sampled_at_ms = sampled_at_ms;
+                st.last_error = None;
+                drop(st);
+                Ok(self.snapshot_dto())
+            }
+            Err(err_msg) => {
+                let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_error = Some(err_msg.clone());
+                Err(crate::dto::ApiError::new("sample_failed", err_msg))
+            }
         }
     }
 

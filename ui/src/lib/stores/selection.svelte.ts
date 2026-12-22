@@ -1,7 +1,9 @@
 import { getProcessDetail, verifySignature } from '../ipc';
 import {
+  extractErrorMessage,
   formatTime,
   processKeyId,
+  unavailableText,
   type ProcessKey,
   type ProcessRecord,
   type QuickDetail,
@@ -65,7 +67,7 @@ class SelectionStore {
       }
     } catch (err) {
       if (token !== this.requestToken) return;
-      this.detailError = err instanceof Error ? err.message : 'Could not load process details.';
+      this.detailError = extractErrorMessage(err, 'Could not load process details.');
     } finally {
       if (token === this.requestToken) {
         this.detailLoading = false;
@@ -80,14 +82,19 @@ class SelectionStore {
     this.signatureLoading = true;
     this.signatureError = null;
     try {
-      const sig = await verifySignature(key);
+      const field = await verifySignature(key);
       if (this.selectedId !== id) return;
-      this.signature = sig;
+      if (field.status === 'available') {
+        this.signature = field.value;
+        this.signatureError = null;
+      } else {
+        this.signature = null;
+        this.signatureError = unavailableText(field.value);
+      }
       this.announce('Signature check completed.');
     } catch (err) {
       if (this.selectedId !== id) return;
-      this.signatureError =
-        err instanceof Error ? err.message : 'Could not check the signature.';
+      this.signatureError = extractErrorMessage(err, 'Could not check the signature.');
     } finally {
       this.signatureLoading = false;
     }

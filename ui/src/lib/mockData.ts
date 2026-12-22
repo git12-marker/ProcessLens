@@ -603,9 +603,12 @@ export function mockGetProcessDetail(key: ProcessKey): QuickDetail {
   };
 }
 
-export function mockVerifySignature(key: ProcessKey): SignatureInfo {
+export function mockVerifySignature(key: ProcessKey): Field<SignatureInfo> {
   const row = findRow(key) ?? mockRows[0];
-  return signatureFor(row);
+  if (row.access === 'accessDenied') {
+    return na({ reason: 'accessDenied' });
+  }
+  return ok(signatureFor(row));
 }
 
 export function mockGetRoadmap(key: ProcessKey, options: RoadmapOptions): RoadmapModel {
