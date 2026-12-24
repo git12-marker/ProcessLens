@@ -2262,10 +2262,11 @@ textarea {
   height: 100%;
 }
 
-/* ── React Flow site theme (reactflow.dev) · graph view only ── */
+/* ── React Flow site theme (reactflow.dev) · whole-app component tokens ── */
+/* Colours live in tokens.css; these tokens style the shared bars, cards, panels, and controls. */
 
-.roadmap .pg-header,
-.roadmap .pg-stage {
+:root,
+:root[data-theme='dark'] {
   --pg-bar: #111111;
   --pg-bar-line: #242424;
   --pg-card: #111111;
@@ -2287,42 +2288,9 @@ textarea {
   --pg-mini-node: #2b2b2b;
   --pg-on-accent: #0b1220;
   --pg-chip-count: #60a5fa;
-
-  --color-paper: #141414;
-  --color-paper-2: #111111;
-  --color-paper-3: #1e1e1e;
-  --color-paper-elevated: #1a1a1a;
-  --color-paper-hover: #2b2b2b;
-  --color-paper-selected: #1a1a1a;
-  --color-backdrop: rgba(0, 0, 0, 0.55);
-  --color-rule: #262626;
-  --color-rule-strong: #3c3c3c;
-  --color-ink: #f8f8f8;
-  --color-ink-2: #b3b3b3;
-  --color-ink-3: #7d7d7d;
-  --color-ink-inverted: #ffffff;
-  --color-signal: #3b82f6;
-  --color-signal-hover: #60a5fa;
-  --color-signal-soft: rgba(59, 130, 246, 0.16);
-  --color-signal-border: rgba(59, 130, 246, 0.5);
-  --color-focus: #3b82f6;
-  --color-reported: #a3a3a3;
-  --color-reported-soft: rgba(163, 163, 163, 0.14);
-  --color-reported-border: rgba(163, 163, 163, 0.45);
-  --color-inferred: #8f8f8f;
-  --color-inferred-soft: rgba(143, 143, 143, 0.14);
-  --color-inferred-border: rgba(143, 143, 143, 0.45);
-  --color-unavailable: #5f5f5f;
-  --color-unavailable-soft: rgba(95, 95, 95, 0.16);
-  --color-unavailable-border: rgba(120, 120, 120, 0.45);
-  --color-exited: #7c7c7c;
-  --color-exited-soft: rgba(124, 124, 124, 0.14);
-  --color-exited-border: rgba(124, 124, 124, 0.45);
-  --shadow-popover: 0 6px 18px rgba(0, 0, 0, 0.5);
 }
 
-:root[data-theme='light'] .roadmap .pg-header,
-:root[data-theme='light'] .roadmap .pg-stage {
+:root[data-theme='light'] {
   --pg-bar: #ffffff;
   --pg-bar-line: #e6e6e9;
   --pg-card: #ffffff;
@@ -2344,38 +2312,6 @@ textarea {
   --pg-mini-node: #e2e2e2;
   --pg-on-accent: #ffffff;
   --pg-chip-count: #1d4ed8;
-
-  --color-paper: #fafafa;
-  --color-paper-2: #ffffff;
-  --color-paper-3: #f1f1f2;
-  --color-paper-elevated: #ffffff;
-  --color-paper-hover: #f1f1f2;
-  --color-paper-selected: #ffffff;
-  --color-backdrop: rgba(15, 15, 20, 0.18);
-  --color-rule: #e6e6e9;
-  --color-rule-strong: #d4d4d8;
-  --color-ink: #18181b;
-  --color-ink-2: #52525b;
-  --color-ink-3: #8a8a93;
-  --color-ink-inverted: #ffffff;
-  --color-signal: #2563eb;
-  --color-signal-hover: #1d4ed8;
-  --color-signal-soft: rgba(37, 99, 235, 0.1);
-  --color-signal-border: rgba(37, 99, 235, 0.45);
-  --color-focus: #2563eb;
-  --color-reported: #8a8a93;
-  --color-reported-soft: rgba(138, 138, 147, 0.1);
-  --color-reported-border: rgba(138, 138, 147, 0.45);
-  --color-inferred: #7c7c85;
-  --color-inferred-soft: rgba(124, 124, 133, 0.1);
-  --color-inferred-border: rgba(124, 124, 133, 0.45);
-  --color-unavailable: #a1a1aa;
-  --color-unavailable-soft: rgba(161, 161, 170, 0.14);
-  --color-unavailable-border: rgba(161, 161, 170, 0.45);
-  --color-exited: #9898a0;
-  --color-exited-soft: rgba(152, 152, 160, 0.12);
-  --color-exited-border: rgba(152, 152, 160, 0.45);
-  --shadow-popover: 0 8px 24px rgba(20, 20, 30, 0.12);
 }
 
 /* Graph header: dark bar, pill buttons, blue active tab */
@@ -3055,4 +2991,684 @@ textarea {
 
 :root[data-reduced-motion='true'] .roadmap .pg-edge-path.is-hovered {
   animation: none;
+}
+
+/* ── Whole-app reskin: bars, cards, tables, inspector, outline, and dialogs ── */
+
+/* Shared chrome bars get the quiet near-black/white strip look */
+.topbar,
+.statusbar,
+.toolbar,
+.table-note,
+.table-header,
+.sidepanel-header,
+.sidepanel-tabs,
+.modal-header,
+.modal-footer,
+.region-card-header {
+  background-color: var(--pg-bar);
+  border-color: var(--pg-bar-line);
+}
+
+/* Top bar */
+.topbar {
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--pg-bar-line);
+}
+
+.brand {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.brand-mark {
+  color: var(--color-signal);
+}
+
+.topbar .pill {
+  height: 22px;
+  background-color: var(--pg-card);
+  border-color: var(--pg-card-border);
+  color: var(--color-ink-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.nav-tabs {
+  border-color: var(--pg-card-border);
+  border-radius: 10px;
+  background-color: var(--color-paper);
+}
+
+.nav-tab {
+  border-radius: 8px;
+}
+
+.nav-tab:hover:not(:disabled) {
+  background-color: var(--color-paper-3);
+}
+
+.nav-tab.active,
+.nav-tab.active:hover:not(:disabled) {
+  background-color: var(--color-signal);
+  color: var(--pg-on-accent);
+  font-weight: 600;
+}
+
+/* Buttons: pills and soft square icons */
+.btn {
+  border-color: var(--pg-card-border);
+  border-radius: var(--radius-full);
+  background-color: var(--color-paper-3);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.btn:hover:not(:disabled) {
+  background-color: var(--color-paper-hover);
+  border-color: var(--color-rule-strong);
+}
+
+.btn-primary {
+  background-color: var(--color-signal);
+  border-color: var(--color-signal);
+  color: var(--pg-on-accent);
+  font-weight: 600;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--color-signal-hover);
+  border-color: var(--color-signal-hover);
+  color: var(--pg-on-accent);
+}
+
+.btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.btn-ghost {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--color-ink-2);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background-color: var(--color-paper-3);
+  border-color: transparent;
+  color: var(--color-ink);
+}
+
+.icon-btn {
+  border-radius: 8px;
+  color: var(--color-ink-2);
+}
+
+.icon-btn:hover:not(:disabled) {
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.icon-btn.active {
+  background-color: var(--color-signal-soft);
+  border-color: var(--color-signal-border);
+  color: var(--color-signal);
+}
+
+/* Inputs and selects */
+.input,
+.select {
+  border-color: var(--pg-card-border);
+  border-radius: 10px;
+  background-color: var(--color-paper);
+  font-size: var(--text-xs);
+}
+
+.input:hover,
+.select:hover {
+  border-color: var(--color-rule-strong);
+}
+
+.input:focus-visible,
+.select:focus-visible {
+  border-color: var(--color-focus);
+}
+
+.search-wrap .search-icon,
+.search-wrap .search-clear {
+  color: var(--color-ink-3);
+}
+
+/* Filter chips match the graph layer chips */
+.filter-chip {
+  border-color: var(--pg-card-border);
+  background-color: transparent;
+  color: var(--color-ink-2);
+  font-size: 11px;
+}
+
+.filter-chip:hover {
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.filter-chip.active {
+  background-color: var(--color-paper-3);
+  border-color: var(--color-rule-strong);
+  color: var(--color-ink);
+}
+
+.filter-chip.active .chip-count {
+  color: var(--pg-chip-count);
+  opacity: 1;
+}
+
+.chip-count {
+  color: var(--color-ink-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 1;
+}
+
+/* Pills, state chips, key caps */
+.pill {
+  border-color: var(--pg-card-border);
+  background-color: var(--color-paper-3);
+  color: var(--color-ink-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.pill-live {
+  background-color: var(--color-signal-soft);
+  border-color: var(--color-signal-border);
+  color: var(--color-signal);
+}
+
+.state-chip {
+  border-radius: var(--radius-full);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.kbd {
+  border-color: var(--pg-control-line);
+  border-radius: 4px;
+  background-color: var(--pg-control-bg);
+  color: var(--color-ink);
+  font-size: 10px;
+}
+
+/* Explorer toolbar and table */
+.explorer .toolbar {
+  padding: 8px var(--space-3);
+  border-bottom: 1px solid var(--pg-bar-line);
+}
+
+.explorer .checkbox-label {
+  font-size: 11px;
+  color: var(--color-ink-2);
+}
+
+.table-shell {
+  border-right-color: var(--pg-bar-line);
+  background-color: var(--color-paper);
+}
+
+.table-note {
+  border-bottom: 1px solid var(--pg-bar-line);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-ink-3);
+}
+
+.table-header {
+  height: 34px;
+  flex-basis: 34px;
+  border-bottom: 1px solid var(--pg-bar-line);
+}
+
+.th-btn {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--color-ink-3);
+}
+
+.th-btn:hover {
+  background-color: transparent;
+  color: var(--color-ink);
+}
+
+.th-btn.active {
+  color: var(--color-signal);
+}
+
+.table-row {
+  background-color: transparent;
+  border-bottom-color: var(--color-rule);
+}
+
+.table-row:hover {
+  background-color: var(--color-paper-3);
+}
+
+.table-row.selected,
+.table-row.selected:hover {
+  background-color: var(--color-signal-soft);
+  box-shadow: inset 3px 0 0 var(--color-signal);
+}
+
+.table-row.group-row {
+  background-color: var(--pg-bar);
+  border-bottom-color: var(--pg-bar-line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-2);
+}
+
+.td {
+  font-size: 12px;
+}
+
+.cell-name-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.cell-muted {
+  color: var(--color-ink-3);
+}
+
+.tree-toggle:hover {
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.tree-guide {
+  background-color: var(--color-rule);
+}
+
+/* Explorer details pane */
+.detail-pane {
+  border-left: 1px solid var(--pg-bar-line);
+  background-color: var(--pg-bar);
+}
+
+.detail-header {
+  border-bottom-color: var(--pg-bar-line);
+}
+
+.detail-name {
+  font-family: var(--font-mono);
+  font-size: var(--text-md);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.detail-subtitle {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-ink-3);
+}
+
+.detail-section {
+  border-bottom-color: var(--pg-bar-line);
+}
+
+.section-heading {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-ink-3);
+}
+
+.kv-list {
+  font-size: 12px;
+}
+
+.kv-list dt {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-ink-3);
+}
+
+.kv-list dd {
+  font-size: 12px;
+}
+
+.code-block {
+  padding: 9px 10px;
+  border-color: var(--pg-card-border);
+  border-radius: 10px;
+  background-color: var(--color-paper);
+  font-size: 10.5px;
+}
+
+.footnote {
+  font-size: 11px;
+  color: var(--color-ink-3);
+}
+
+.metric-grid {
+  gap: 8px;
+  border: 0;
+  background-color: transparent;
+}
+
+.metric-card {
+  padding: 8px 10px;
+  border: 1px solid var(--pg-card-border);
+  border-radius: 10px;
+  background-color: var(--color-paper-3);
+}
+
+.metric-card:last-child {
+  border-right: 1px solid var(--pg-card-border);
+}
+
+.metric-label {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-3);
+}
+
+.metric-value {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+/* Graph inspector side panel */
+.sidepanel {
+  border-left-color: var(--pg-bar-line);
+  background-color: var(--pg-bar);
+}
+
+.sidepanel-header {
+  border-bottom: 1px solid var(--pg-bar-line);
+}
+
+.sidepanel-header strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sidepanel-tabs {
+  border-bottom: 1px solid var(--pg-bar-line);
+}
+
+.side-tab {
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.side-tab:hover {
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.side-tab.active,
+.side-tab.active:hover {
+  background-color: var(--color-signal);
+  color: var(--pg-on-accent);
+  font-weight: 600;
+}
+
+.side-tab-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-ink-3);
+}
+
+.side-tab.active .side-tab-count {
+  color: var(--pg-on-accent);
+  opacity: 0.82;
+}
+
+.mini-row {
+  border-bottom-color: var(--color-rule);
+}
+
+.mini-row:hover {
+  background-color: var(--color-paper-3);
+}
+
+.mini-row-primary {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mini-row-secondary {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-ink-3);
+}
+
+.search-results-popover {
+  border-color: var(--pg-card-border);
+  border-radius: 10px;
+  background-color: var(--color-paper-2);
+}
+
+.search-result-item {
+  border-radius: 6px;
+}
+
+.search-result-item:hover {
+  background-color: var(--color-paper-3);
+}
+
+/* Outline view cards */
+.list-view {
+  background-color: var(--color-paper);
+}
+
+.region-card {
+  flex: 0 0 auto;
+  border-color: var(--pg-card-border);
+  border-radius: 16px;
+  background-color: var(--pg-card);
+  box-shadow: 0 7px 9px rgba(0, 0, 0, 0.02);
+}
+
+.region-card-header {
+  border-bottom: 1px solid var(--pg-card-line);
+}
+
+.region-card-title {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.region-list-item {
+  border-bottom-color: var(--pg-card-line);
+}
+
+.region-list-item:hover {
+  background-color: var(--color-paper-3);
+}
+
+.region-list-item strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Modals and drawers */
+.modal {
+  border-color: var(--pg-card-border);
+  border-radius: 16px;
+  background-color: var(--pg-bar);
+  box-shadow: var(--shadow-modal);
+}
+
+.drawer {
+  border-left-color: var(--pg-card-border);
+  background-color: var(--pg-bar);
+  box-shadow: var(--shadow-modal);
+}
+
+.modal-header {
+  border-bottom: 1px solid var(--pg-bar-line);
+}
+
+.modal-title {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.modal-body {
+  background-color: var(--pg-panel);
+}
+
+.modal-footer {
+  border-top: 1px solid var(--pg-bar-line);
+}
+
+.setting-desc {
+  font-size: 11px;
+  color: var(--color-ink-3);
+}
+
+.shortcut-row {
+  border-bottom-color: var(--pg-card-line);
+  font-size: 12px;
+}
+
+.glossary-item {
+  border-bottom-color: var(--pg-card-line);
+}
+
+.glossary-term {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.glossary-def {
+  font-size: 11.5px;
+}
+
+/* Why cards and evidence blocks */
+.why-card {
+  border-color: var(--pg-card-border);
+  border-radius: 12px;
+  background-color: var(--pg-card);
+}
+
+.why-limit {
+  border-left-color: var(--color-inferred);
+  border-radius: 0 8px 8px 0;
+  background-color: var(--color-paper-3);
+  font-size: 11px;
+}
+
+.why-details summary {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* Status bar: quiet mono strip */
+.statusbar {
+  border-top: 1px solid var(--pg-bar-line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-3);
+}
+
+.statusbar .pill {
+  height: auto;
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.statusbar .pill-live {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--color-signal);
+  font-weight: 600;
+}
+
+.statusbar .pill-paused {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--color-inferred);
+}
+
+.status-sep {
+  background-color: var(--pg-bar-line);
+}
+
+.status-toggle-btn {
+  border-radius: var(--radius-full);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-ink-3);
+}
+
+.status-toggle-btn:hover {
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.status-toggle-btn.active {
+  background-color: var(--color-signal-soft);
+  border-color: var(--color-signal-border);
+  color: var(--color-signal);
+}
+
+/* Banners, state cards, skeletons, splitters */
+.banner {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.banner-historical {
+  background-color: var(--color-exited-soft);
+  border-bottom-color: var(--color-exited-border);
+  color: var(--color-exited);
+}
+
+.state-card {
+  color: var(--color-ink-3);
+}
+
+.state-card h3 {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.skeleton-bar {
+  background-color: var(--color-paper-3);
+}
+
+.split-resizer {
+  background-color: var(--color-rule);
 }

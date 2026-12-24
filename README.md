@@ -43,7 +43,7 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 - Hover an edge to see its label and state. Click an edge to open **Why?**.
 - Expand resource groups to preview loaded modules, network endpoints, and hosted services. Inspect the full lists in the side panel.
 - Use **Outline** view for a keyboard- and screen-reader-friendly list of the same graph.
-- The graph has a dark and a light theme with blue focus accents, rounded cards, round handles, and a quiet dot grid.
+- The whole app shares a dark and a light theme with blue focus accents, rounded cards, pill controls, mono labels, and a quiet dot grid in the graph.
 
 <p align="center">
   <img src="docs/graph-reactflow-app-dark.png" alt="Process Graph in the dark theme" width="49%" />

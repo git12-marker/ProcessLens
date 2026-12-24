@@ -14,6 +14,9 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Edge states stay gray by default. Hovered edges show a blue animated dash. Selected edges are light gray.
 - Removed the edge glow and animated packet effects.
 - Cleaned up graph CSS rules and declarations that the new theme replaces.
+- Extended the graph theme to the whole app. The top bar, Explorer toolbar, process table, details pane, graph inspector, Outline cards, settings and shortcuts dialogs, glossary drawer, why panel, and status bar now share the dark/light surfaces, blue accent, pill controls, and mono labels.
+- Moved the theme colours into `tokens.css`, so every view uses the same palette.
+- Fixed Outline cards that could shrink and clip their rows inside the list.
 
 ### Added
 
