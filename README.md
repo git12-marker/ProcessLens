@@ -37,10 +37,18 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 ### Process Graph
 
 - Follow the origin and children of a selected process, then recenter on a related process.
-- Pan and zoom the graph, expand resource groups, and filter what appears.
-- Inspect modules, network endpoints, and services in the side panel.
+- Pan, zoom, reset, fit, and lock the canvas. Use the overview map to see the whole graph and move the view with a click or drag.
+- Right-click a card for quick actions: make it the focus, expand or collapse resource groups, center it in view, or open **Why?**.
+- Select a card to show a small toolbar with **Focus**, **Expand** or **Collapse**, and **Why** actions.
+- Hover an edge to see its label and state. Click an edge to open **Why?**.
+- Expand resource groups to preview loaded modules, network endpoints, and hosted services. Inspect the full lists in the side panel.
 - Use **Outline** view for a keyboard- and screen-reader-friendly list of the same graph.
-- Open **Why?** for the source, observation time, and limits of a relationship.
+- The graph has a dark and a light theme with blue focus accents, rounded cards, round handles, and a quiet dot grid.
+
+<p align="center">
+  <img src="docs/graph-reactflow-app-dark.png" alt="Process Graph in the dark theme" width="49%" />
+  <img src="docs/graph-reactflow-app-light-theme.png" alt="Process Graph in the light theme" width="49%" />
+</p>
 
 ### Built for everyday use
 
@@ -146,6 +154,7 @@ Results depend on the machine, process count, and refresh interval. The report i
 | `Enter` | Select or recenter on the focused item |
 | `R` | Recenter the graph on the selected process |
 | `+` / `-` | Zoom in or out |
+| `0` | Fit the whole graph in view |
 
 ## Known limitations
 
@@ -174,6 +183,7 @@ Start with the material that fits what you’re looking for.
 - [Project overview](docs/phase0/PROJECT_OVERVIEW.md) and [product requirements](docs/phase0/PRODUCT_REQUIREMENTS.md)
 - [Architecture decisions](docs/phase0.1/DECISION_CHANGELOG.md) and [revised architecture](docs/phase0.1/REVISED_ARCHITECTURE.md)
 - [Phase 1.1 report](docs/phase1.1/PHASE1.1_FINAL_REPORT.md) and [performance report](docs/phase1.1/PERFORMANCE_REPORT.md)
+- [Changelog](CHANGELOG.md) for the release history
 - [Contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md)
 
 The [docs directory](docs/) also contains the historical planning and review documents.

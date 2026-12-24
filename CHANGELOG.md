@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to ProcessLens are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Changed
+
+- Restyled the Process Graph canvas after the React Flow site for both dark and light themes: near-black and white surfaces, rounded cards with mono header strips, round connection handles, a dual dot grid, and gray edges.
+- Switched the graph accent from pink to blue shades. Focus, selection, hover, the active header tab, primary toolbar buttons, and minimap focus use blue.
+- Edge states stay gray by default. Hovered edges show a blue animated dash. Selected edges are light gray.
+- Removed the edge glow and animated packet effects.
+- Cleaned up graph CSS rules and declarations that the new theme replaces.
+
+### Added
+
+- Overview map (minimap) in the corner of the graph. Click or drag it to move the view.
+- Vertical graph controls for zoom in, zoom out, reset to 100%, fit graph, center on focus, lock pan and zoom, and show or hide the overview map.
+- Selected-card toolbar with Focus, Expand or Collapse, and Why actions.
+- Right-click context menu on cards with Make focus, Expand items or Collapse items, Center in view, and Why is this here?.
+- Hover label pill on edges that shows the edge label or state.
+- `0` keyboard shortcut to fit the graph in view.
+- Graph screenshots in `docs/` for the dark and light themes.
+
+## [0.1.0]
+
+### Added
+
+- Read-only Windows process explorer with a live sortable process table, search, tree view, pause and refresh, monitoring interval, and sensitive-value hiding.
+- Process Graph with reported ancestry, children, modules, network endpoints, and services as hub nodes, plus a side inspector and an accessible Outline view.
+- Why? evidence panels for relationships, with source, observation time, and limits.
+- Offline embedded signature checks, local settings, light, dark, and system themes, and a built-in glossary.
+- Tauri 2 desktop app with a strict CSP, no network requests, no telemetry, and no background updater.
