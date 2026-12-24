@@ -46,8 +46,8 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 - The whole app shares a dark and a light theme with blue focus accents, rounded cards, pill controls, mono labels, and a quiet dot grid in the graph.
 
 <p align="center">
-  <img src="docs/graph-reactflow-app-dark.png" alt="Process Graph in the dark theme" width="49%" />
-  <img src="docs/graph-reactflow-app-light-theme.png" alt="Process Graph in the light theme" width="49%" />
+  <img src="docs/graph-reactflow-app-dark.png" alt="Process Graph preview with sample data in the dark theme" width="49%" />
+  <img src="docs/graph-reactflow-app-light-theme.png" alt="Process Graph preview with sample data in the light theme" width="49%" />
 </p>
 
 ### Built for everyday use
