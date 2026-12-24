@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
 ### Changed
 
 - Restyled the Process Graph canvas after the React Flow site for both dark and light themes: near-black and white surfaces, rounded cards with mono header strips, round connection handles, a dual dot grid, and gray edges.

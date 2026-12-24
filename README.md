@@ -7,7 +7,7 @@
 
 A local-first Windows process explorer with an interactive view of how processes connect.
 
-[![Version](https://img.shields.io/badge/version-0.1.0-2563eb?style=flat-square)](https://github.com/git12-marker/ProcessLens)
+[![Version](https://img.shields.io/badge/version-0.1.1-2563eb?style=flat-square)](https://github.com/git12-marker/ProcessLens)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square)](#build-locally)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-16836b?style=flat-square)](#license)
 [![Stack](https://img.shields.io/badge/Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-253247?style=flat-square)](#architecture)
@@ -170,7 +170,8 @@ The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
 
 | Release | Status | Highlights |
 | --- | --- | --- |
-| **v0.1.0** | Current | Process Explorer, Process Graph, Outline view, and local settings |
+| **v0.1.1** | Current | Graph controls and app-wide theme refresh |
+| **v0.1.0** | Previous | Process Explorer, Process Graph, Outline view, and local settings |
 | **v0.2** | Planned | Filters, command palette, expanded process details, export, and sparklines |
 | **v0.3** | Planned | Session timeline and additional opt-in capabilities |
 

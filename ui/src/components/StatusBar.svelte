@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { version } from '../../package.json';
   import { formatTime } from '../lib/types';
   import Icon from './Icon.svelte';
 
@@ -61,6 +62,6 @@
       <span>{hideSensitive ? 'Sensitive hidden' : 'Hide sensitive values'}</span>
     </button>
     <span class="status-sep" aria-hidden="true"></span>
-    <span class="num">v0.1.0</span>
+    <span class="num">v{version}</span>
   </div>
 </footer>
