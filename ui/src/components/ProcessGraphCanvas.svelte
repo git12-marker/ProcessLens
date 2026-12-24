@@ -3,7 +3,6 @@
     formatBytes,
     formatCpu,
     formatTime,
-    processKeyId,
     stateLabel,
     type ProcessKey,
     type RoadmapModel,
@@ -45,6 +44,8 @@
 
   const MIN_ZOOM = 0.35;
   const MAX_ZOOM = 1.85;
+  const MINI_W = 178;
+  const MINI_H = 112;
 
   let viewportEl = $state<HTMLDivElement | null>(null);
   let viewportW = $state(900);
@@ -54,7 +55,12 @@
   let panY = $state(320);
   let zoom = $state(0.95);
   let isPanning = $state(false);
+  let locked = $state(false);
+  let showMinimap = $state(true);
   let hoveredEdgeId = $state<string | null>(null);
+  let contextMenu = $state<{ nodeId: string; x: number; y: number } | null>(null);
+  let miniDragging = $state(false);
+  let miniEl = $state<HTMLDivElement | null>(null);
 
   let dragStartX = 0;
   let dragStartY = 0;
@@ -75,6 +81,10 @@
     return { minX, minY, width, height };
   });
 
+  // Dual-scale dot grid (minor + major dots) that tracks pan and zoom
+  let dotMinor = $derived(Math.max(10, 20 * zoom));
+  let dotMajor = $derived(dotMinor * 5);
+
   // Neighborhood highlight sets when a node is selected
   let connectedInfo = $derived.by(() => {
     if (!selectedNodeId) return null;
@@ -90,24 +100,54 @@
     return { nodes, edges };
   });
 
-  // Precompute rendered edge & node view models in $derived.by (no {@const} warnings in Svelte 5)
+  function edgeGeometry(edge: LayoutEdge): { d: string; mx: number; my: number } | null {
+    const src = nodeById.get(edge.source);
+    const dst = nodeById.get(edge.target);
+    if (!src || !dst) return null;
+
+    const x1 = src.x + src.width / 2;
+    const y1 = src.y;
+    const x2 = dst.x - dst.width / 2;
+    const y2 = dst.y;
+    const dx = Math.max(44, Math.abs(x2 - x1) * 0.5);
+    const c1x = x1 + dx;
+    const c1y = y1;
+    const c2x = x2 - dx;
+    const c2y = y2;
+    const d = `M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}`;
+    const mx = (x1 + 3 * c1x + 3 * c2x + x2) / 8;
+    const my = (c1y + 3 * c1y + 3 * c2y + c2y) / 8;
+    return { d, mx, my };
+  }
+
+  // Precompute rendered edge view models (no {@const} warnings in Svelte 5)
   let renderedEdges = $derived.by(() =>
     layout.edges
       .map((edge) => {
-        const d = edgePath(edge);
-        if (!d) return null;
+        const geo = edgeGeometry(edge);
+        if (!geo) return null;
         const isSelected = Boolean(connectedInfo?.edges.has(edge.id));
         const isHovered = hoveredEdgeId === edge.id;
         const isDimmed = Boolean(connectedInfo && !connectedInfo.edges.has(edge.id) && !isHovered);
-        const marker =
-          isSelected || isHovered
-            ? 'url(#pg-arrow-signal)'
+        const marker = isHovered
+          ? 'url(#pg-arrow-signal)'
+          : isSelected
+            ? 'url(#pg-arrow-active)'
             : edge.state === 'reportedByWindows'
               ? 'url(#pg-arrow-reported)'
               : edge.state === 'inferred'
                 ? 'url(#pg-arrow-inferred)'
                 : 'url(#pg-arrow-unavailable)';
-        return { edge, d, isSelected, isHovered, isDimmed, marker };
+        return {
+          edge,
+          d: geo.d,
+          mx: geo.mx,
+          my: geo.my,
+          isSelected,
+          isHovered,
+          isDimmed,
+          marker
+        };
       })
       .filter((e): e is NonNullable<typeof e> => e !== null)
   );
@@ -135,6 +175,26 @@
     });
   });
 
+  // Fixed-size label pill above a hovered edge (React Flow EdgeLabelRenderer pattern)
+  let hoveredEdgeInfo = $derived.by(() => {
+    if (!hoveredEdgeId) return null;
+    const hit = renderedEdges.find((e) => e.edge.id === hoveredEdgeId);
+    if (!hit) return null;
+    const label =
+      hit.edge.label ||
+      (hit.edge.state === 'reportedByWindows'
+        ? 'Reported by Windows'
+        : hit.edge.state === 'inferred'
+          ? 'Inferred'
+          : 'Not visible');
+    return {
+      label,
+      state: hit.edge.state,
+      x: Math.max(110, Math.min(viewportW - 110, panX + hit.mx * zoom)),
+      y: Math.max(18, Math.min(viewportH - 18, panY + hit.my * zoom))
+    };
+  });
+
   function getRoadmapNodeById(id: string) {
     if (model.focus.id === id) return model.focus;
     return (
@@ -143,6 +203,120 @@
       null
     );
   }
+
+  function whyTargetFor(id: string): WhyTarget | null {
+    const n = getRoadmapNodeById(id);
+    if (n) {
+      return {
+        title: n.label,
+        subtitle: n.subtitle,
+        state: n.state,
+        inference: n.inference,
+        evidence: n.evidence,
+        exitedAtMs: n.exitedAtMs
+      };
+    }
+    const hub =
+      id === model.modulesHub.id
+        ? model.modulesHub
+        : id === model.networkHub.id
+          ? model.networkHub
+          : id === model.servicesHub.id
+            ? model.servicesHub
+            : null;
+    if (hub) {
+      return {
+        title: `${hub.label} (${hub.count})`,
+        subtitle: hub.state === 'notVisible' ? 'Not visible' : `Checked ${formatTime(hub.checkedAtMs)}`,
+        state: hub.state === 'notVisible' ? 'unavailable' : hub.edgeState,
+        inference: null,
+        evidence: hub.evidence
+      };
+    }
+    return null;
+  }
+
+  // Node toolbar anchored to the selected card, never scaled by zoom
+  let selectedLayoutNode = $derived(selectedNodeId ? (nodeById.get(selectedNodeId) ?? null) : null);
+  let selectedFullNode = $derived(selectedNodeId ? getRoadmapNodeById(selectedNodeId) : null);
+  let canFocusSelected = $derived(
+    Boolean(
+      selectedFullNode?.key &&
+        selectedFullNode.kind === 'process' &&
+        selectedFullNode.id !== model.focus.id
+    )
+  );
+  let selectedHasWhy = $derived(Boolean(selectedNodeId && whyTargetFor(selectedNodeId)));
+
+  let toolbarPos = $derived.by(() => {
+    const n = selectedLayoutNode;
+    if (!n || isPanning) return null;
+    const sx = panX + n.x * zoom;
+    const sy = panY + n.y * zoom;
+    const half = Math.min(118, Math.max(64, viewportW / 2 - 8));
+    const left = Math.max(half, Math.min(viewportW - half, sx));
+    const topAbove = sy - (n.height * zoom) / 2 - 10;
+    const placeBelow = topAbove < 42;
+    return {
+      left,
+      top: placeBelow ? sy + (n.height * zoom) / 2 + 10 : topAbove,
+      placeBelow
+    };
+  });
+
+  // Minimap projection
+  let mini = $derived.by(() => {
+    const b = layout.bounds;
+    const pad = 48;
+    const minX = b.minX - pad;
+    const minY = b.minY - pad;
+    const maxX = b.maxX + pad;
+    const maxY = b.maxY + pad;
+    const w = Math.max(1, maxX - minX);
+    const h = Math.max(1, maxY - minY);
+    const scale = Math.min(MINI_W / w, MINI_H / h);
+    const tx = (MINI_W - w * scale) / 2 - minX * scale;
+    const ty = (MINI_H - h * scale) / 2 - minY * scale;
+    const viewLeft = -panX / zoom;
+    const viewTop = -panY / zoom;
+    return {
+      tx,
+      ty,
+      scale,
+      viewX: tx + viewLeft * scale,
+      viewY: ty + viewTop * scale,
+      viewW: (viewportW / zoom) * scale,
+      viewH: (viewportH / zoom) * scale
+    };
+  });
+
+  function miniTone(n: LayoutNode): string {
+    if (n.kind === 'focus') return 'focus';
+    if (n.kind === 'ghost') return 'exited';
+    if (n.kind === 'overflow') return 'overflow';
+    if (n.kind === 'hub') return n.state === 'unavailable' ? 'unavailable' : 'hub';
+    if (n.kind === 'hubItem') return 'hubItem';
+    if (!n.isAlive) return 'exited';
+    if (n.state === 'inferred') return 'inferred';
+    if (n.state === 'unavailable') return 'unavailable';
+    return 'reported';
+  }
+
+  let miniNodes = $derived(
+    layout.nodes.map((n) => ({
+      id: n.id,
+      x: mini.tx + (n.x - n.width / 2) * mini.scale,
+      y: mini.ty + (n.y - n.height / 2) * mini.scale,
+      w: Math.max(2, n.width * mini.scale),
+      h: Math.max(2, n.height * mini.scale),
+      tone: miniTone(n),
+      selected: n.id === selectedNodeId
+    }))
+  );
+
+  let miniMaskPath = $derived(
+    `M0 0 H${MINI_W} V${MINI_H} H0 Z M${mini.viewX} ${mini.viewY} H${mini.viewX + mini.viewW} V${mini.viewY + mini.viewH} H${mini.viewX} Z`
+  );
 
   function fitView() {
     const b = layout.bounds;
@@ -166,6 +340,13 @@
     zoom = targetZoom;
     panX = viewportW / 2 - focusNode.x * targetZoom;
     panY = viewportH / 2 - focusNode.y * targetZoom;
+  }
+
+  function centerNode(id: string) {
+    const n = nodeById.get(id);
+    if (!n) return;
+    panX = viewportW / 2 - n.x * zoom;
+    panY = viewportH / 2 - n.y * zoom;
   }
 
   function resetZoom() {
@@ -223,11 +404,20 @@
   });
 
   function handlePointerDown(e: PointerEvent) {
-    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
-    if (target.closest('.pg-node') || target.closest('.pg-edge-hit') || target.closest('.pg-controls')) {
+    if (!target.closest('.pg-context-menu')) contextMenu = null;
+    if (e.button !== 0) return;
+    if (
+      target.closest('.pg-node') ||
+      target.closest('.pg-edge-hit') ||
+      target.closest('.pg-controls') ||
+      target.closest('.pg-minimap') ||
+      target.closest('.pg-toolbar') ||
+      target.closest('.pg-context-menu')
+    ) {
       return;
     }
+    if (locked) return;
     isPanning = true;
     dragStartX = e.clientX;
     dragStartY = e.clientY;
@@ -254,24 +444,124 @@
 
   function handleWheel(e: WheelEvent) {
     e.preventDefault();
+    if (locked) return;
+    const overMini = Boolean((e.target as HTMLElement).closest?.('.pg-minimap'));
     const rect = viewportEl?.getBoundingClientRect();
-    const ax = rect ? e.clientX - rect.left : viewportW / 2;
-    const ay = rect ? e.clientY - rect.top : viewportH / 2;
+    const ax = overMini ? viewportW / 2 : rect ? e.clientX - rect.left : viewportW / 2;
+    const ay = overMini ? viewportH / 2 : rect ? e.clientY - rect.top : viewportH / 2;
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
     zoomBy(factor, ax, ay);
   }
 
-  function edgePath(edge: LayoutEdge): string {
-    const src = nodeById.get(edge.source);
-    const dst = nodeById.get(edge.target);
-    if (!src || !dst) return '';
+  function panFromMini(e: PointerEvent) {
+    const el = miniEl;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const mx = ((e.clientX - rect.left) / rect.width) * MINI_W;
+    const my = ((e.clientY - rect.top) / rect.height) * MINI_H;
+    const wx = (mx - mini.tx) / mini.scale;
+    const wy = (my - mini.ty) / mini.scale;
+    panX = viewportW / 2 - wx * zoom;
+    panY = viewportH / 2 - wy * zoom;
+  }
 
-    const x1 = src.x + src.width / 2;
-    const y1 = src.y;
-    const x2 = dst.x - dst.width / 2;
-    const y2 = dst.y;
-    const dx = Math.max(44, Math.abs(x2 - x1) * 0.5);
-    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  function miniPointerDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    miniDragging = true;
+    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+    panFromMini(e);
+  }
+
+  function miniPointerMove(e: PointerEvent) {
+    if (!miniDragging) return;
+    e.stopPropagation();
+    panFromMini(e);
+  }
+
+  function miniPointerUp(e: PointerEvent) {
+    if (!miniDragging) return;
+    miniDragging = false;
+    try {
+      (e.currentTarget as HTMLDivElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture already released
+    }
+  }
+
+  function openContextMenu(e: MouseEvent, nodeId: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = viewportEl?.getBoundingClientRect();
+    const mx = e.clientX - (rect?.left ?? 0);
+    const my = e.clientY - (rect?.top ?? 0);
+    const mw = 212;
+    const mh = 156;
+    contextMenu = {
+      nodeId,
+      x: Math.max(8, Math.min(mx, Math.max(8, viewportW - mw - 8))),
+      y: Math.max(8, Math.min(my, Math.max(8, viewportH - mh - 8)))
+    };
+  }
+
+  interface ContextItem {
+    label: string;
+    icon: IconName;
+    primary?: boolean;
+    run: () => void;
+  }
+
+  let contextItems = $derived.by<ContextItem[]>(() => {
+    const menu = contextMenu;
+    if (!menu) return [];
+    const id = menu.nodeId;
+    const n = nodeById.get(id);
+    const full = getRoadmapNodeById(id);
+    const items: ContextItem[] = [];
+
+    if (full?.key && full.kind === 'process' && full.id !== model.focus.id && n?.kind !== 'hubItem') {
+      const key = full.key;
+      const label = full.label;
+      items.push({
+        label: 'Make focus',
+        icon: 'center',
+        primary: true,
+        run: () => onRecenter(key, label)
+      });
+    }
+    if (n?.kind === 'hub') {
+      const hubId = n.id;
+      const expanded = Boolean(n.isExpanded);
+      items.push({
+        label: expanded ? 'Collapse items' : 'Expand items',
+        icon: expanded ? 'chevron-down' : 'chevron-right',
+        run: () => onToggleHub(hubId)
+      });
+    }
+    if (n) {
+      const nid = n.id;
+      items.push({
+        label: 'Center in view',
+        icon: 'fit',
+        run: () => centerNode(nid)
+      });
+    }
+    const why = whyTargetFor(id);
+    if (why) {
+      items.push({
+        label: 'Why is this here?',
+        icon: 'help',
+        run: () => onOpenWhy(why)
+      });
+    }
+    return items;
+  });
+
+  function runContextItem(item: ContextItem) {
+    contextMenu = null;
+    item.run();
   }
 
   function hubIcon(kind?: LayoutNode['hubKind']): IconName {
@@ -282,6 +572,11 @@
   }
 
   function handleCanvasKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && contextMenu) {
+      e.preventDefault();
+      contextMenu = null;
+      return;
+    }
     const order = layout.navOrder;
     if (order.length === 0) return;
     const idx = selectedNodeId ? order.indexOf(selectedNodeId) : -1;
@@ -292,10 +587,10 @@
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
       e.preventDefault();
       onSelectNode(order[idx < 0 ? 0 : (idx - 1 + order.length) % order.length]);
-    } else if (e.key === '+' || e.key === '=') {
+    } else if ((e.key === '+' || e.key === '=') && !locked) {
       e.preventDefault();
       zoomBy(1.18);
-    } else if (e.key === '-') {
+    } else if (e.key === '-' && !locked) {
       e.preventDefault();
       zoomBy(1 / 1.18);
     } else if (e.key === '0') {
@@ -319,17 +614,13 @@
       }
     }
   }
-
-  let dotStep = $derived(Math.max(14, 24 * zoom));
-  let dotOffsetX = $derived(((panX % dotStep) + dotStep) % dotStep);
-  let dotOffsetY = $derived(((panY % dotStep) + dotStep) % dotStep);
 </script>
 
 <div class="pg-stage">
   {#if !hintDismissed}
     <div class="banner banner-hint" role="note">
       <span>
-        Drag to pan · scroll to zoom · click any card or edge to inspect · double-click a process to focus · <span class="kbd">?</span> for shortcuts.
+        Drag to pan · scroll to zoom · right-click a card for actions · click an edge for evidence · double-click a process to focus · <span class="kbd">?</span> for shortcuts.
       </span>
       <button
         type="button"
@@ -347,11 +638,11 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     bind:this={viewportEl}
-    class={['pg-viewport', isPanning && 'is-panning']}
+    class={['pg-viewport', isPanning && 'is-panning', locked && 'is-locked']}
     role="application"
     aria-label="Interactive process graph canvas. Switch to Outline view for full screen-reader navigation."
     tabindex="0"
-    style="background-size:{dotStep}px {dotStep}px;background-position:{dotOffsetX}px {dotOffsetY}px;"
+    style="background-size:{dotMajor}px {dotMajor}px, {dotMinor}px {dotMinor}px;background-position:{panX}px {panY}px, {panX}px {panY}px;"
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
@@ -408,6 +699,9 @@
           <marker id="pg-arrow-signal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
             <path d="M 0 1.2 L 9 5 L 0 8.8 z" class="pg-marker-signal" />
           </marker>
+          <marker id="pg-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" class="pg-marker-active" />
+          </marker>
         </defs>
 
         {#each renderedEdges as { edge, d, isSelected, isHovered, isDimmed, marker } (edge.id)}
@@ -419,7 +713,8 @@
                 edge.state === 'reportedByWindows' && 'is-reported',
                 edge.state === 'inferred' && 'is-inferred',
                 edge.state === 'unavailable' && 'is-unavailable',
-                (isSelected || isHovered) && 'is-active'
+                (isSelected || isHovered) && 'is-active',
+                isHovered && 'is-hovered'
               ]}
               marker-end={marker}
             />
@@ -435,6 +730,7 @@
                 if (hoveredEdgeId === edge.id) hoveredEdgeId = null;
               }}
               onclick={() => {
+                contextMenu = null;
                 const why = onGetEdgeWhy(edge.id);
                 if (why) onOpenWhy(why);
               }}
@@ -470,6 +766,7 @@
           aria-pressed={isSelected}
           aria-label="{node.label}, {node.subtitle}"
           onclick={() => {
+            contextMenu = null;
             if (node.kind === 'hub') {
               onToggleHub(node.id);
               onSelectNode(node.id);
@@ -479,6 +776,7 @@
               onSelectNode(node.id);
             }
           }}
+          oncontextmenu={(e) => openContextMenu(e, node.id)}
           ondblclick={() => {
             if (fullNode?.key && fullNode.kind === 'process' && fullNode.id !== model.focus.id) {
               onRecenter(fullNode.key, fullNode.label);
@@ -491,6 +789,13 @@
                 onToggleHub(node.id);
               }
               onSelectNode(node.parentHubId ?? node.id);
+            } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+              e.preventDefault();
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              openContextMenu(
+                { preventDefault: () => {}, stopPropagation: () => {}, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 } as MouseEvent,
+                node.id
+              );
             }
           }}
         >
@@ -640,25 +945,175 @@
       {/each}
     </div>
 
-    <!-- Floating viewport control pill -->
-    <div class="pg-controls" aria-label="Graph zoom controls">
-      <button type="button" class="pg-ctrl-btn" title="Zoom out (-)" aria-label="Zoom out" onclick={() => zoomBy(1 / 1.18)}>
-        <Icon name="minus" size={13} />
+    <!-- Edge label pill shown on hover (unscaled, like React Flow edge labels) -->
+    {#if hoveredEdgeInfo}
+      <div
+        class="pg-edge-label"
+        style="left:{hoveredEdgeInfo.x}px;top:{hoveredEdgeInfo.y}px;"
+      >
+        <span class={['pg-edge-label-dot', `is-${hoveredEdgeInfo.state}`]} aria-hidden="true"></span>
+        <span>{hoveredEdgeInfo.label}</span>
+      </div>
+    {/if}
+
+    <!-- Node toolbar for the selected card (fixed size above the node) -->
+    {#if toolbarPos && selectedLayoutNode}
+      <div
+        class={['pg-toolbar', toolbarPos.placeBelow && 'is-below']}
+        style="left:{toolbarPos.left}px;top:{toolbarPos.top}px;"
+        role="toolbar"
+        tabindex="-1"
+        aria-label="Selected card actions"
+        onpointerdown={(e) => e.stopPropagation()}
+        oncontextmenu={(e) => e.preventDefault()}
+      >
+        {#if canFocusSelected && selectedFullNode?.key}
+          <button
+            type="button"
+            class="pg-toolbar-btn is-primary"
+            title="Make this the focus process (R)"
+            onclick={() => {
+              const n = selectedFullNode;
+              if (n?.key) onRecenter(n.key, n.label);
+            }}
+          >
+            <Icon name="center" size={12} />
+            <span>Focus</span>
+          </button>
+        {/if}
+        {#if selectedLayoutNode.kind === 'hub'}
+          <button
+            type="button"
+            class="pg-toolbar-btn"
+            title={selectedLayoutNode.isExpanded ? 'Collapse items' : 'Expand items'}
+            onclick={() => {
+              if (selectedLayoutNode) onToggleHub(selectedLayoutNode.id);
+            }}
+          >
+            <Icon name={selectedLayoutNode.isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+            <span>{selectedLayoutNode.isExpanded ? 'Collapse' : 'Expand'}</span>
+          </button>
+        {/if}
+        {#if selectedHasWhy && selectedNodeId}
+          <button
+            type="button"
+            class="pg-toolbar-btn"
+            title="Why is this here?"
+            onclick={(e) => {
+              const why = whyTargetFor(selectedNodeId!);
+              if (why) onOpenWhy(why, e.currentTarget as HTMLElement);
+            }}
+          >
+            <Icon name="help" size={12} />
+            <span>Why</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Minimap overview (click or drag to move the viewport) -->
+    {#if showMinimap}
+      <div
+        bind:this={miniEl}
+        class={['pg-minimap', miniDragging && 'is-dragging']}
+        role="img"
+        aria-label="Graph overview map. Click or drag to move the view."
+        title="Overview map — click or drag to move"
+        onpointerdown={miniPointerDown}
+        onpointermove={miniPointerMove}
+        onpointerup={miniPointerUp}
+        onpointercancel={miniPointerUp}
+        oncontextmenu={(e) => e.preventDefault()}
+      >
+        <svg viewBox="0 0 {MINI_W} {MINI_H}" aria-hidden="true">
+          {#each miniNodes as mn (mn.id)}
+            <rect
+              x={mn.x}
+              y={mn.y}
+              width={mn.w}
+              height={mn.h}
+              rx="3"
+              class={['pg-mini-rect', `is-${mn.tone}`, mn.selected && 'is-selected']}
+            />
+          {/each}
+          <path class="pg-mini-mask" fill-rule="evenodd" d={miniMaskPath} />
+          <rect
+            class="pg-mini-viewport"
+            x={mini.viewX}
+            y={mini.viewY}
+            width={Math.max(4, mini.viewW)}
+            height={Math.max(4, mini.viewH)}
+            rx="4"
+          />
+        </svg>
+      </div>
+    {/if}
+
+    <!-- Vertical viewport control panel -->
+    <div class="pg-controls" role="group" aria-label="Graph view controls">
+      <button type="button" class="pg-ctrl-btn" title="Zoom in (+)" aria-label="Zoom in" disabled={locked} onclick={() => zoomBy(1.18)}>
+        <Icon name="plus" size={14} />
       </button>
-      <button type="button" class="pg-ctrl-zoom num" title="Reset zoom to 100%" onclick={resetZoom}>
+      <button type="button" class="pg-ctrl-zoom num" title="Reset zoom to 100%" disabled={locked} onclick={resetZoom}>
         {Math.round(zoom * 100)}%
       </button>
-      <button type="button" class="pg-ctrl-btn" title="Zoom in (+)" aria-label="Zoom in" onclick={() => zoomBy(1.18)}>
-        <Icon name="plus" size={13} />
+      <button type="button" class="pg-ctrl-btn" title="Zoom out (-)" aria-label="Zoom out" disabled={locked} onclick={() => zoomBy(1 / 1.18)}>
+        <Icon name="minus" size={14} />
       </button>
       <span class="pg-ctrl-sep" aria-hidden="true"></span>
-      <button type="button" class="pg-ctrl-btn" title="Center on focus" aria-label="Center on focus" onclick={centerFocus}>
-        <Icon name="center" size={13} />
-      </button>
       <button type="button" class="pg-ctrl-btn" title="Fit graph (0)" aria-label="Fit graph" onclick={fitView}>
-        <Icon name="fit" size={13} />
+        <Icon name="fit" size={14} />
+      </button>
+      <button type="button" class="pg-ctrl-btn" title="Center on focus" aria-label="Center on focus" onclick={centerFocus}>
+        <Icon name="center" size={14} />
+      </button>
+      <span class="pg-ctrl-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class={['pg-ctrl-btn', locked && 'is-on']}
+        title={locked ? 'Unlock pan and zoom' : 'Lock pan and zoom'}
+        aria-label={locked ? 'Unlock pan and zoom' : 'Lock pan and zoom'}
+        aria-pressed={locked}
+        onclick={() => (locked = !locked)}
+      >
+        <Icon name={locked ? 'lock' : 'eye'} size={14} />
+      </button>
+      <button
+        type="button"
+        class={['pg-ctrl-btn', showMinimap && 'is-on']}
+        title={showMinimap ? 'Hide overview map' : 'Show overview map'}
+        aria-label={showMinimap ? 'Hide overview map' : 'Show overview map'}
+        aria-pressed={showMinimap}
+        onclick={() => (showMinimap = !showMinimap)}
+      >
+        <Icon name="map" size={14} />
       </button>
     </div>
+
+    <!-- Right-click context menu -->
+    {#if contextMenu && contextItems.length > 0}
+      <div
+        class="pg-context-menu"
+        role="menu"
+        tabindex="-1"
+        aria-label="Card actions"
+        style="left:{contextMenu.x}px;top:{contextMenu.y}px;"
+        onpointerdown={(e) => e.stopPropagation()}
+        oncontextmenu={(e) => e.preventDefault()}
+      >
+        {#each contextItems as item (item.label)}
+          <button
+            type="button"
+            class={['pg-context-item', item.primary && 'is-primary']}
+            role="menuitem"
+            onclick={() => runContextItem(item)}
+          >
+            <Icon name={item.icon} size={13} />
+            <span>{item.label}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   <!-- Fixed legend bar outside pan/zoom -->
@@ -680,7 +1135,7 @@
       <span>Exited (last seen)</span>
     </span>
     <span class="legend-item" style="margin-left:auto;color:var(--color-ink-3);">
-      <span>Click an edge or press <span class="kbd">W</span> for evidence</span>
+      <span>Click edge or press <span class="kbd">W</span> for evidence · right-click a card for actions</span>
     </span>
   </div>
 </div>
