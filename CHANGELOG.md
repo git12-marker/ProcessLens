@@ -16,6 +16,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Highlighted relationship paths use the blue accent and keep the reported, inferred, and unavailable edge styles. Clearing or moving the highlight transitions smoothly and respects reduced-motion settings.
+- Replaced the top-bar brand mark with the new ProcessLens logo.
 - Version metadata and in-app version strings updated to 0.1.2.
 
 ## [0.1.1] - 2026-12-24
