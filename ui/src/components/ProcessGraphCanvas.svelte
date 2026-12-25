@@ -9,6 +9,11 @@
     type WhyTarget
   } from '../lib/types';
   import { processStore } from '../lib/stores/processes.svelte';
+  import {
+    buildRelationshipGraph,
+    computeRelationshipHighlight,
+    resolveHighlightAnchor
+  } from '../lib/roadmap/highlight';
   import { layoutRoadmap, type LayoutEdge, type LayoutFilters, type LayoutNode } from '../lib/roadmap/layout';
   import Icon, { type IconName } from './Icon.svelte';
 
@@ -20,6 +25,7 @@
     searchMatchIds: Set<string>;
     hintDismissed: boolean;
     onSelectNode: (id: string) => void;
+    onClearSelection: () => void;
     onToggleHub: (hubId: string) => void;
     onRecenter: (key: ProcessKey, label: string) => void;
     onOpenWhy: (target: WhyTarget, el?: HTMLElement | null) => void;
@@ -35,6 +41,7 @@
     searchMatchIds,
     hintDismissed,
     onSelectNode,
+    onClearSelection,
     onToggleHub,
     onRecenter,
     onOpenWhy,
@@ -58,6 +65,7 @@
   let locked = $state(false);
   let showMinimap = $state(true);
   let hoveredEdgeId = $state<string | null>(null);
+  let hoveredNodeId = $state<string | null>(null);
   let contextMenu = $state<{ nodeId: string; x: number; y: number } | null>(null);
   let miniDragging = $state(false);
   let miniEl = $state<HTMLDivElement | null>(null);
@@ -66,6 +74,7 @@
   let dragStartY = 0;
   let dragStartPanX = 0;
   let dragStartPanY = 0;
+  let backgroundPress: { pointerId: number; x: number; y: number } | null = null;
   let lastFocusId = '';
 
   let layout = $derived(layoutRoadmap(model, { expandedHubs, filters }));
@@ -85,20 +94,35 @@
   let dotMinor = $derived(Math.max(10, 20 * zoom));
   let dotMajor = $derived(dotMinor * 5);
 
-  // Neighborhood highlight sets when a node is selected
-  let connectedInfo = $derived.by(() => {
-    if (!selectedNodeId) return null;
-    const nodes = new Set<string>([selectedNodeId]);
-    const edges = new Set<string>();
-    for (const e of layout.edges) {
-      if (e.source === selectedNodeId || e.target === selectedNodeId) {
-        nodes.add(e.source);
-        nodes.add(e.target);
-        edges.add(e.id);
-      }
+  // Relationship highlight follows hover, then the selected node. Built from the
+  // visible layout so hover changes never trigger a layout recalculation.
+  let relationshipGraph = $derived.by(() => buildRelationshipGraph(layout.nodes, layout.edges));
+  let highlightAnchorId = $derived(
+    resolveHighlightAnchor(selectedNodeId, hoveredNodeId, relationshipGraph.nodeIds)
+  );
+  let relationshipHighlight = $derived.by(() =>
+    computeRelationshipHighlight(relationshipGraph, highlightAnchorId)
+  );
+
+  // Drop stale hover ids when a refresh or collapse removes the node.
+  $effect(() => {
+    if (hoveredNodeId && !relationshipGraph.nodeIds.has(hoveredNodeId)) {
+      hoveredNodeId = null;
     }
-    return { nodes, edges };
   });
+
+  function clearHighlight() {
+    hoveredNodeId = null;
+    if (selectedNodeId !== null) onClearSelection();
+  }
+
+  function hoverNode(nodeId: string) {
+    hoveredNodeId = nodeId;
+  }
+
+  function leaveNode(nodeId: string) {
+    if (hoveredNodeId === nodeId) hoveredNodeId = null;
+  }
 
   function edgeGeometry(edge: LayoutEdge): { d: string; mx: number; my: number } | null {
     const src = nodeById.get(edge.source);
@@ -126,13 +150,12 @@
       .map((edge) => {
         const geo = edgeGeometry(edge);
         if (!geo) return null;
-        const isSelected = Boolean(connectedInfo?.edges.has(edge.id));
+        const isHighlighted = Boolean(relationshipHighlight?.edgeIds.has(edge.id));
         const isHovered = hoveredEdgeId === edge.id;
-        const isDimmed = Boolean(connectedInfo && !connectedInfo.edges.has(edge.id) && !isHovered);
-        const marker = isHovered
-          ? 'url(#pg-arrow-signal)'
-          : isSelected
-            ? 'url(#pg-arrow-active)'
+        const isDimmed = Boolean(relationshipHighlight && !isHighlighted && !isHovered);
+        const marker =
+          isHovered || isHighlighted
+            ? 'url(#pg-arrow-signal)'
             : edge.state === 'reportedByWindows'
               ? 'url(#pg-arrow-reported)'
               : edge.state === 'inferred'
@@ -143,7 +166,7 @@
           d: geo.d,
           mx: geo.mx,
           my: geo.my,
-          isSelected,
+          isHighlighted,
           isHovered,
           isDimmed,
           marker
@@ -157,7 +180,9 @@
     return layout.nodes.map((node) => {
       const isSelected = selectedNodeId === node.id;
       const isSearchMatch = searchMatchIds.has(node.id);
-      const isDimmed = Boolean(connectedInfo && !connectedInfo.nodes.has(node.id) && !isSearchMatch);
+      const isDimmed = Boolean(
+        relationshipHighlight && !relationshipHighlight.nodeIds.has(node.id) && !isSearchMatch
+      );
       const liveProc =
         node.kind === 'focus' || node.kind === 'child' || node.kind === 'ancestor'
           ? (processStore.getProcess(node.id) ?? null)
@@ -407,6 +432,7 @@
     const target = e.target as HTMLElement;
     if (!target.closest('.pg-context-menu')) contextMenu = null;
     if (e.button !== 0) return;
+    backgroundPress = null;
     if (
       target.closest('.pg-node') ||
       target.closest('.pg-edge-hit') ||
@@ -417,6 +443,7 @@
     ) {
       return;
     }
+    backgroundPress = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
     if (locked) return;
     isPanning = true;
     dragStartX = e.clientX;
@@ -433,6 +460,24 @@
   }
 
   function handlePointerUp(e: PointerEvent) {
+    if (isPanning) {
+      isPanning = false;
+      try {
+        (e.currentTarget as HTMLDivElement).releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture already released
+      }
+    }
+    const press = backgroundPress;
+    backgroundPress = null;
+    if (press && press.pointerId === e.pointerId) {
+      const moved = Math.hypot(e.clientX - press.x, e.clientY - press.y);
+      if (moved <= 4) clearHighlight();
+    }
+  }
+
+  function handlePointerCancel(e: PointerEvent) {
+    backgroundPress = null;
     if (!isPanning) return;
     isPanning = false;
     try {
@@ -572,9 +617,19 @@
   }
 
   function handleCanvasKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && contextMenu) {
-      e.preventDefault();
-      contextMenu = null;
+    if (e.key === 'Escape') {
+      if (contextMenu) {
+        e.preventDefault();
+        e.stopPropagation();
+        contextMenu = null;
+        return;
+      }
+      if (selectedNodeId || hoveredNodeId) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearHighlight();
+        return;
+      }
       return;
     }
     const order = layout.navOrder;
@@ -583,9 +638,11 @@
 
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
       e.preventDefault();
+      hoveredNodeId = null;
       onSelectNode(order[idx < 0 ? 0 : (idx + 1) % order.length]);
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
       e.preventDefault();
+      hoveredNodeId = null;
       onSelectNode(order[idx < 0 ? 0 : (idx - 1 + order.length) % order.length]);
     } else if ((e.key === '+' || e.key === '=') && !locked) {
       e.preventDefault();
@@ -646,7 +703,7 @@
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
-    onpointercancel={handlePointerUp}
+    onpointercancel={handlePointerCancel}
     onwheel={handleWheel}
     ondblclick={(e) => {
       if (!(e.target as HTMLElement).closest('.pg-node')) fitView();
@@ -699,12 +756,9 @@
           <marker id="pg-arrow-signal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
             <path d="M 0 1.2 L 9 5 L 0 8.8 z" class="pg-marker-signal" />
           </marker>
-          <marker id="pg-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-            <path d="M 0 1.2 L 9 5 L 0 8.8 z" class="pg-marker-active" />
-          </marker>
         </defs>
 
-        {#each renderedEdges as { edge, d, isSelected, isHovered, isDimmed, marker } (edge.id)}
+        {#each renderedEdges as { edge, d, isHighlighted, isHovered, isDimmed, marker } (edge.id)}
           <g class={['pg-edge-group', isDimmed && 'is-dimmed']}>
             <path
               {d}
@@ -713,7 +767,7 @@
                 edge.state === 'reportedByWindows' && 'is-reported',
                 edge.state === 'inferred' && 'is-inferred',
                 edge.state === 'unavailable' && 'is-unavailable',
-                (isSelected || isHovered) && 'is-active',
+                isHighlighted && 'is-highlighted',
                 isHovered && 'is-hovered'
               ]}
               marker-end={marker}
@@ -765,6 +819,8 @@
           tabindex="0"
           aria-pressed={isSelected}
           aria-label="{node.label}, {node.subtitle}"
+          onpointerenter={() => hoverNode(node.id)}
+          onpointerleave={() => leaveNode(node.id)}
           onclick={() => {
             contextMenu = null;
             if (node.kind === 'hub') {
@@ -785,6 +841,7 @@
           onkeydown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              hoveredNodeId = null;
               if (node.kind === 'hub') {
                 onToggleHub(node.id);
               }

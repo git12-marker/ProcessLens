@@ -495,7 +495,7 @@ pub fn build_roadmap(inputs: RoadmapInputs) -> Result<RoadmapModel, RoadmapError
             "Observed at {} ms (monitoring started at {} ms). Processes that started and exited between samples may be missed.",
             inputs.observed_at_ms, inputs.monitoring_started_at_ms
         ),
-        "File handles and live file/registry activity are not collected in ProcessLens v0.1.1."
+        "File handles and live file/registry activity are not collected in ProcessLens v0.1.2."
             .to_string(),
     ];
 

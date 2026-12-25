@@ -13,7 +13,7 @@
     { keys: ['Ctrl+Enter'], action: 'Open Process Graph for selected process' },
     { keys: ['W'], action: 'Open “Why is this here?” evidence panel' },
     { keys: ['Alt+Left', 'Backspace'], action: 'Go back in Process Graph history' },
-    { keys: ['Esc'], action: 'Close dialog, or return to Explorer' },
+    { keys: ['Esc'], action: 'Clear graph highlight, or close dialog / return to Explorer' },
     { keys: ['Arrows'], action: 'Navigate process rows or graph cards' },
     { keys: ['R'], action: 'Focus Process Graph on selected node' },
     { keys: ['+', '-'], action: 'Zoom Process Graph in or out' },

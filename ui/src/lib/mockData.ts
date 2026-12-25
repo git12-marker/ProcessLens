@@ -423,7 +423,7 @@ function signatureFor(row: ProcessRecord): SignatureInfo {
       issuer: null,
       checkedAtMs,
       cacheOnly: true,
-      note: 'No embedded Authenticode signature found. Catalog signatures are not checked in v0.1.1.',
+      note: 'No embedded Authenticode signature found. Catalog signatures are not checked in v0.1.2.',
       technicalCode: -2146762496
     };
   }
@@ -985,7 +985,7 @@ export function mockGetRoadmap(key: ProcessKey, options: RoadmapOptions): Roadma
     limits: [
       `Monitoring started at ${formatTime(mockMonitoringStartedAt)}; no history before monitoring started.`,
       'File handles and live activity: not collected in this version.',
-      'Signature verification is offline and cache-only; catalog signatures are not checked in v0.1.1.'
+      'Signature verification is offline and cache-only; catalog signatures are not checked in v0.1.2.'
     ],
     canExtendAncestors
   };

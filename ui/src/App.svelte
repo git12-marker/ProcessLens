@@ -127,6 +127,7 @@
     const typing = isEditableElement(e.target);
 
     if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;
       if (roadmapStore.whyTarget) {
         e.preventDefault();
         roadmapStore.closeWhy();
@@ -139,6 +140,9 @@
       } else if (shortcutsOpen) {
         e.preventDefault();
         shortcutsOpen = false;
+      } else if (activeView === 'roadmap' && roadmapStore.selectedNodeId !== null) {
+        e.preventDefault();
+        roadmapStore.clearSelection();
       } else if (activeView === 'roadmap') {
         e.preventDefault();
         activeView = 'explorer';
@@ -303,6 +307,7 @@
         onRevealMatch={handleRevealMatch}
         onFilterChange={handleFilterChange}
         onSelectNode={(id) => roadmapStore.selectNode(id)}
+        onClearSelection={() => roadmapStore.clearSelection()}
         onToggleHub={(hubId) => roadmapStore.toggleHub(hubId)}
         onRecenter={(key, label) => void roadmapStore.recenter(key, label)}
         onExtendAncestors={() => void roadmapStore.extendAncestors()}

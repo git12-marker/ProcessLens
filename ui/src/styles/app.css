@@ -147,10 +147,10 @@ textarea {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-signal);
+  display: block;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
 }
 
 .nav-tabs {
@@ -2380,9 +2380,9 @@ textarea {
   border-top-color: #575757;
 }
 
-/* Edges: gray React Flow strokes; blue only for the active or hovered edge */
+/* Edges: gray React Flow strokes; blue only for highlighted relationship paths or hovered edges */
 .roadmap .pg-edge-group.is-dimmed {
-  opacity: 0.28;
+  opacity: 0.35;
 }
 
 .roadmap .pg-edge-path {
@@ -2401,10 +2401,11 @@ textarea {
   stroke-linecap: round;
 }
 
-.roadmap .pg-edge-path.is-active {
-  stroke: #d4d4d4;
-  stroke-width: 1.75;
-  stroke-dasharray: none;
+/* Highlighted relationship paths use the blue accent while keeping each state's dash pattern.
+   Hovered edges still animate their blue dash. */
+.roadmap .pg-edge-path.is-highlighted {
+  stroke: var(--color-signal);
+  stroke-width: 2;
   stroke-linecap: round;
 }
 
@@ -2440,10 +2441,6 @@ textarea {
   fill: var(--color-signal);
 }
 
-.roadmap .pg-marker-active {
-  fill: #d4d4d4;
-}
-
 /* Node cards: rounded dark cards with a mono header strip and round handles */
 .roadmap .pg-node {
   padding: 0;
@@ -2475,14 +2472,15 @@ textarea {
   box-shadow: 0 0 0 3px var(--color-signal-soft);
 }
 
-.roadmap .pg-node.is-dimmed {
-  opacity: 0.25;
-}
-
 .roadmap .pg-node.is-exited {
   opacity: 0.62;
   border-style: dashed;
   border-color: var(--pg-card-border);
+}
+
+.roadmap .pg-node.is-dimmed,
+.roadmap .pg-node.is-exited.is-dimmed {
+  opacity: 0.4;
 }
 
 .roadmap .pg-node::before,
@@ -2939,10 +2937,22 @@ textarea {
   .roadmap .pg-edge-path.is-hovered {
     animation: none;
   }
+
+  .roadmap .pg-node,
+  .roadmap .pg-edge-group,
+  .roadmap .pg-edge-path {
+    transition: none;
+  }
 }
 
 :root[data-reduced-motion='true'] .roadmap .pg-edge-path.is-hovered {
   animation: none;
+}
+
+:root[data-reduced-motion='true'] .roadmap .pg-node,
+:root[data-reduced-motion='true'] .roadmap .pg-edge-group,
+:root[data-reduced-motion='true'] .roadmap .pg-edge-path {
+  transition: none;
 }
 
 /* ── Whole-app reskin: bars, cards, tables, inspector, outline, and dialogs ── */

@@ -7,7 +7,7 @@
 
 A local-first Windows process explorer with an interactive view of how processes connect.
 
-[![Version](https://img.shields.io/badge/version-0.1.1-2563eb?style=flat-square)](https://github.com/git12-marker/ProcessLens)
+[![Version](https://img.shields.io/badge/version-0.1.2-2563eb?style=flat-square)](https://github.com/git12-marker/ProcessLens)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square)](#build-locally)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-16836b?style=flat-square)](#license)
 [![Stack](https://img.shields.io/badge/Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-253247?style=flat-square)](#architecture)
@@ -37,6 +37,7 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 ### Process Graph
 
 - Follow the origin and children of a selected process, then recenter on a related process.
+- Hover a card to highlight its visible ancestors, descendants, and connecting links. Click a card to keep its relationships highlighted, then press **Esc** or click the canvas background to clear the highlight; unrelated cards and links stay visible but dimmed.
 - Pan, zoom, reset, fit, and lock the canvas. Use the overview map to see the whole graph and move the view with a click or drag.
 - Right-click a card for quick actions: make it the focus, expand or collapse resource groups, center it in view, or open **Why?**.
 - Select a card to show a small toolbar with **Focus**, **Expand** or **Collapse**, and **Why** actions.
@@ -147,7 +148,7 @@ Results depend on the machine, process count, and refresh interval. The report i
 | `/` or `Ctrl+F` | Focus search |
 | `Ctrl+R` | Pause or resume live updates |
 | `Ctrl+Enter` | Open the graph for the selected process |
-| `Esc` | Close the active panel or return to Explorer |
+| `Esc` | Clear the graph highlight, close the active panel, or return to Explorer |
 | `W` | Open the selected graph item’s **Why?** panel |
 | `?` | Show keyboard shortcuts |
 | `Arrow keys` or `Tab` | Navigate items |
@@ -170,8 +171,8 @@ The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
 
 | Release | Status | Highlights |
 | --- | --- | --- |
-| **v0.1.1** | Current | Graph controls and app-wide theme refresh |
-| **v0.1.0** | Previous | Process Explorer, Process Graph, Outline view, and local settings |
+| **v0.1.2** | Current | Process Graph relationship highlighting |
+| **v0.1.1** | Previous | Graph controls and app-wide theme refresh |
 | **v0.2** | Planned | Filters, command palette, expanded process details, export, and sparklines |
 | **v0.3** | Planned | Session timeline and additional opt-in capabilities |
 

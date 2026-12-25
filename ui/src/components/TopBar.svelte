@@ -1,4 +1,5 @@
 <script lang="ts">
+  import brandMark from '../assets/processlens-logo.png';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -29,9 +30,7 @@
 <header class="topbar">
   <div class="topbar-left">
     <div class="brand">
-      <span class="brand-mark">
-        <Icon name="brand" size={20} />
-      </span>
+      <img class="brand-mark" src={brandMark} alt="" width="24" height="24" draggable="false" />
       <span>ProcessLens</span>
     </div>
 

@@ -49,6 +49,7 @@
     onRevealMatch: (match: NodeSearchMatch) => void;
     onFilterChange: (key: keyof RelationFilters, value: boolean) => void;
     onSelectNode: (id: string) => void;
+    onClearSelection: () => void;
     onToggleHub: (hubId: string) => void;
     onRecenter: (key: ProcessKey, label: string) => void;
     onExtendAncestors: () => void;
@@ -91,6 +92,7 @@
     onRevealMatch,
     onFilterChange,
     onSelectNode,
+    onClearSelection,
     onToggleHub,
     onRecenter,
     onExtendAncestors,
@@ -361,6 +363,7 @@
           {searchMatchIds}
           {hintDismissed}
           {onSelectNode}
+          {onClearSelection}
           {onToggleHub}
           {onRecenter}
           {onOpenWhy}

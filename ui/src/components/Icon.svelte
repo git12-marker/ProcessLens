@@ -1,6 +1,5 @@
 <script lang="ts">
   export type IconName =
-    | 'brand'
     | 'list'
     | 'map'
     | 'search'
@@ -50,27 +49,6 @@
   let { name, size = 16, class: className = '' }: Props = $props();
 </script>
 
-{#if name === 'brand'}
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="1.8"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    class={className}
-    aria-hidden="true"
-  >
-    <circle cx="10.5" cy="10.5" r="7" />
-    <path d="M15.8 15.8L21 21" />
-    <circle cx="8" cy="10.5" r="1.4" fill="currentColor" stroke="none" />
-    <circle cx="13" cy="8.2" r="1.4" fill="currentColor" stroke="none" />
-    <circle cx="13" cy="12.8" r="1.4" fill="currentColor" stroke="none" />
-    <path d="M9.3 9.9L11.7 8.8M9.3 11.1L11.7 12.2" stroke-width="1.4" />
-  </svg>
-{:else}
   <svg
     width={size}
     height={size}
@@ -200,4 +178,3 @@
       <circle cx="15" cy="18" r="1" fill="currentColor" stroke="none" />
     {/if}
   </svg>
-{/if}

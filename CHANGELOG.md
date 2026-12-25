@@ -7,6 +7,17 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
+### Added
+
+- Process Graph relationship highlighting: hover or select a card to highlight its visible ancestors, descendants, and connecting edges while unrelated cards and edges stay readable but dimmed. Press Escape or click the canvas background to clear the highlight.
+
+### Changed
+
+- Highlighted relationship paths use the blue accent and keep the reported, inferred, and unavailable edge styles. Clearing or moving the highlight transitions smoothly and respects reduced-motion settings.
+- Version metadata and in-app version strings updated to 0.1.2.
+
 ## [0.1.1] - 2026-12-24
 
 ### Changed

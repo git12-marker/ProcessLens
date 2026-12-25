@@ -87,7 +87,7 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
   {
     term: 'Catalog signature',
     definition:
-      'A signature stored in a separate Windows catalog file rather than inside the executable itself. Catalog signatures are not checked in v0.1.1.'
+      'A signature stored in a separate Windows catalog file rather than inside the executable itself. Catalog signatures are not checked in v0.1.2.'
   },
   {
     term: 'File metadata (CompanyName)',

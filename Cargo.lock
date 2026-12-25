@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "processlens-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "processlens-core",
  "processlens-windows",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "processlens-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "processlens-windows"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "processlens-core",
  "windows 0.101.0",

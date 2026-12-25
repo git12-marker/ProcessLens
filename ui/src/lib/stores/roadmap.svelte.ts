@@ -213,6 +213,10 @@ class RoadmapStore {
     this.sidePanelOpen = true;
   }
 
+  clearSelection(): void {
+    this.selectedNodeId = null;
+  }
+
   openWhy(target: WhyTarget, triggerEl?: HTMLElement | null): void {
     this.whyReturnFocus = triggerEl ?? (document.activeElement as HTMLElement | null);
     this.whyTarget = target;

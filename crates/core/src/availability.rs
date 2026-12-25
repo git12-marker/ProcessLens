@@ -87,7 +87,7 @@ impl UnavailableReason {
                 "Not yet observable: waiting for a second sample".into()
             }
             UnavailableReason::NotCollectedInThisVersion => {
-                "Not collected in ProcessLens v0.1.1".into()
+                "Not collected in ProcessLens v0.1.2".into()
             }
             UnavailableReason::NotSupportedOnThisSystem => {
                 "Not supported on this Windows system".into()
