@@ -53,7 +53,7 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 
 ### Built for everyday use
 
-ProcessLens includes light, dark, and system themes, a built-in glossary, and configurable display preferences. It runs locally as a read-only desktop app, with no accounts, telemetry, or background updater.
+ProcessLens includes light, dark, and system themes, a built-in glossary, and configurable display preferences. It inspects processes read-only on your local machine (storing only local UI preferences in `settings.json`), with no accounts, telemetry, or background updater.
 
 See [SECURITY.md](SECURITY.md) for the project’s privacy and security details.
 
@@ -152,7 +152,8 @@ Results depend on the machine, process count, and refresh interval. The report i
 | `W` | Open the selected graph item’s **Why?** panel |
 | `?` | Show keyboard shortcuts |
 | `Arrow keys` or `Tab` | Navigate items |
-| `Enter` | Select or recenter on the focused item |
+| `Enter` | Select item or toggle resource group |
+| `Alt+Left` or `Backspace` | Go back in Process Graph history |
 | `R` | Recenter the graph on the selected process |
 | `+` / `-` | Zoom in or out |
 | `0` | Fit the whole graph in view |
@@ -162,7 +163,7 @@ Results depend on the machine, process count, and refresh interval. The report i
 - Windows limits access to some processes in a standard-user session. Fields may appear as **Not visible**.
 - Parent information is reported by Windows and may be incomplete. The graph labels inferred links and explains the reason.
 - Monitoring uses periodic snapshots from the time the app starts. Very short-lived processes can appear and exit between samples.
-- Signature checks cover embedded signatures in v0.1.0. Catalog signatures are outside this release’s scope.
+- Signature checks cover embedded signatures in v0.1.2. Catalog signatures are outside this release’s scope.
 - CPU percentages use total logical processor capacity and may differ from Task Manager’s display.
 
 The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
@@ -177,6 +178,33 @@ The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
 | **v0.3** | Planned | Session timeline and additional opt-in capabilities |
 
 Plans may change as the project develops.
+
+## Subdirectories & System Boundaries
+
+- `crates`: [./crates/README.md](./crates/README.md) - Rust Cargo workspace grouping `crates/app` (Tauri 2 shell, 10 IPC commands, sampler thread, LRU cache, `settings.json`), `crates/core` (`#![forbid(unsafe_code)]` domain models, diffs, relationship rules, `build_roadmap`), and `crates/windows` (read-only Win32/NT `SystemInspector`, offline `WinVerifyTrust`, bounded LRU caches).
+- `ui`: [./ui/README.md](./ui/README.md) - Svelte 5 + TypeScript + Vite frontend (`processlens-ui` v`0.1.2`) containing Explorer, HTML+SVG Process Graph, Outline view, `Why?` panel, settings/shortcuts/glossary overlays, reactive stores, and Tauri IPC wrappers with browser mock fallback.
+
+## Global Invariants
+
+- **No `unsafe` in domain core** — `[crates/core/src/lib.rs:#![forbid(unsafe_code)]]` keeps OS calls, threads, and I/O out of `processlens-core` (depends only on `serde` and `thiserror`).
+- **Explicit unavailability & composite identity** — `[crates/core/src/availability.rs:Field<T>]` represents missing values as `Field::Unavailable(UnavailableReason)` rather than silent defaults; `[crates/core/src/identity.rs:ProcessKey::id]` and `[ui/src/lib/types.ts:processKeyId]` both format keys as `{pid}:{creationTimeMs ?? 'unknown'}`.
+- **Read-only handle rights & offline signatures** — `[crates/windows/src/handle.rs:open_process_checked]` sets `bInheritHandle = false` and exposes only `PROCESS_QUERY_LIMITED_INFORMATION` and `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`; `[crates/windows/src/lib.rs:WindowsInspector::verify_signature]` never accepts caller-supplied file paths; `[crates/windows/src/signature.rs:WTD_CACHE_ONLY_URL_RETRIEVAL]` enforces offline-only `WinVerifyTrust` with `WTD_UI_NONE` and `WTD_REVOCATION_CHECK_NONE`.
+- **Zero polling on baseline tick** — `[crates/windows/src/lib.rs:WindowsInspector::sample_processes]` performs no enrichment calls (`cmdline`, `token`, `modules`, `network`, `services`, `signature`); `[crates/app/src/state.rs:sampler_loop]` blocks on a condvar while paused or when `interval_ms` is `None`.
+- **Strict desktop security boundary** — `[crates/app/build.rs:main]` and `[crates/app/capabilities/default.json:permissions]` enforce an exact 10-command allowlist scoped to window `"main"` with zero core/plugin permissions; `[crates/app/tauri.conf.json:app.withGlobalTauri]` is `false`, and `security.csp` restricts connections to `ipc:` and `http://ipc.localhost`.
+- **Validated & bounded state** — `[crates/app/src/dto.rs:validate_refresh_interval]` bounds intervals to `500..=60_000` ms and `ancestor_depth` to `3..=10`; `[crates/core/src/roadmap.rs:RoadmapOptions::sanitized]` clamps `ancestor_depth` to `1..=32` and `max_children` to `1..=24`; `[crates/app/src/roadmap_service.rs:ROADMAP_LRU_CAP]` caps cached graphs at `10`; `[crates/windows/src/lib.rs:FILE_CACHE_CAPACITY]` and `DETAIL_CACHE_CAPACITY` cap caches at `2_000` and `512`.
+
+## Global Side Effects
+
+- **Background sampling & IPC streaming** — `[crates/app/src/main.rs:main]` spawns and joins the single `"processlens-sampler"` thread on app start/exit, streaming `TickDiffDto` payloads over `tauri::ipc::Channel` (`[crates/app/src/state.rs:sampler_loop]`).
+- **Read-only OS inspection** — `[crates/windows/src/lib.rs:WindowsInspector]` invokes read-only Win32/NT APIs (`CreateToolhelp32Snapshot`, `OpenProcess`, `GetProcessTimes`, `QueryFullProcessImageNameW`, `GetProcessMemoryInfo`, `NtQueryInformationProcess` class 60 when `class60` is enabled, `EnumProcessModulesEx`, `GetExtendedTcpTable`/`GetExtendedUdpTable`, `EnumServicesStatusExW`/`QueryServiceConfigW`, `WinVerifyTrust`, `GetFileVersionInfoW`, `OpenProcessToken`/`LookupAccountSidW`).
+- **Local settings persistence** — `[crates/app/src/settings.rs:save_to_path]` and `reset_at_path` atomically write or delete `<app_config_dir>/settings.json` (fallback `<temp_dir>/processlens/settings.json`).
+- **Browser/DOM state** — `[ui/src/lib/stores/settings.svelte.ts:applyDomAttributes]` updates `document.documentElement.dataset.{theme,density,reducedMotion}`; `[ui/src/components/ExplorerDetails.svelte:copyValue]` and `ProcessGraphInspector.svelte:copyValue` write raw values to `navigator.clipboard`; `[ui/src/lib/ipc.ts:subscribeTicks]` falls back to `window.setInterval` with in-memory `mockData.ts` outside Tauri.
+
+## System Verification
+
+- Run (Rust workspace): `cargo test --workspace`
+- Run (Rust formatting & lints): `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+- Run (UI checks, tests & build, in `ui/`): `npm run check && npm test && npm run build`
 
 ## Documentation
 

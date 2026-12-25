@@ -7,6 +7,7 @@
     type SignatureInfo,
     type WhyTarget
   } from '../lib/types';
+  import type { GraphLayoutMode } from '../lib/roadmap/layout';
   import type {
     BreadcrumbEntry,
     NodeSearchMatch,
@@ -29,6 +30,7 @@
     expandedHubs: Set<string>;
     filters: RelationFilters;
     viewMode: 'map' | 'list';
+    layoutMode: GraphLayoutMode;
     sidePanelOpen: boolean;
     sidePanelTab: SidePanelTab;
     searchQuery: string;
@@ -43,6 +45,7 @@
     onJumpBreadcrumb: (idx: number) => void;
     onRefreshDetails: () => void;
     onToggleViewMode: (mode: 'map' | 'list') => void;
+    onLayoutModeChange: (mode: GraphLayoutMode) => void;
     onToggleSidePanel: () => void;
     onSidePanelTab: (tab: SidePanelTab) => void;
     onSearchChange: (q: string) => void;
@@ -72,6 +75,7 @@
     expandedHubs,
     filters,
     viewMode,
+    layoutMode,
     sidePanelOpen,
     sidePanelTab,
     searchQuery,
@@ -86,6 +90,7 @@
     onJumpBreadcrumb,
     onRefreshDetails,
     onToggleViewMode,
+    onLayoutModeChange,
     onToggleSidePanel,
     onSidePanelTab,
     onSearchChange,
@@ -260,6 +265,32 @@
             {/if}
           </div>
 
+          <div class="pg-layout-control">
+            <span class="pg-layout-label">Layout</span>
+            <div class="nav-tabs pg-layout-tabs" role="group" aria-label="Graph layout">
+              <button
+                type="button"
+                class={['nav-tab', layoutMode === 'standard' && 'active']}
+                style="height:22px;padding:0 9px;font-size:var(--text-xs);"
+                aria-pressed={layoutMode === 'standard'}
+                title="Stack hub items in a grid"
+                onclick={() => onLayoutModeChange('standard')}
+              >
+                <span>Standard</span>
+              </button>
+              <button
+                type="button"
+                class={['nav-tab', layoutMode === 'crescent' && 'active']}
+                style="height:22px;padding:0 9px;font-size:var(--text-xs);"
+                aria-pressed={layoutMode === 'crescent'}
+                title="Arrange expanded hub items along a crescent arc"
+                onclick={() => onLayoutModeChange('crescent')}
+              >
+                <span>Crescent</span>
+              </button>
+            </div>
+          </div>
+
           <div class="nav-tabs" style="height:28px;" role="group" aria-label="Graph view mode">
             <button
               type="button"
@@ -360,6 +391,7 @@
           {selectedNodeId}
           {expandedHubs}
           {filters}
+          {layoutMode}
           {searchMatchIds}
           {hintDismissed}
           {onSelectNode}

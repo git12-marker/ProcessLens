@@ -35,11 +35,13 @@ export async function subscribeTicks(
   intervalMs: number | null = 1000
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
+    if (intervalMs === null) {
+      return () => {};
+    }
     let active = true;
-    const ms = intervalMs ?? 1000;
     const timer = window.setInterval(() => {
       if (active) onTick(mockNextTick());
-    }, ms);
+    }, intervalMs);
     return () => {
       active = false;
       window.clearInterval(timer);

@@ -1,5 +1,7 @@
 import type { RoadmapModel } from '../types';
 
+export type GraphLayoutMode = 'standard' | 'crescent';
+
 export type LayoutNodeKind =
   | 'focus'
   | 'ancestor'
@@ -80,7 +82,7 @@ export const LAYOUT_CONSTANTS = {
   HUB_W: 236,
   HUB_H: 72,
   HUB_GAP_FROM_CHILDREN: 44,
-  HUB_BASE_GAP_Y: 92,
+  BRANCH_GAP_Y: 20,
 
   ITEM_OFFSET_X: 258,
   ITEM_COL_STEP_X: 192,
@@ -88,12 +90,20 @@ export const LAYOUT_CONSTANTS = {
   ITEM_COLS: 2,
   ITEM_W: 178,
   ITEM_H: 40,
-  MAX_HUB_ITEMS: 12
+  MAX_HUB_ITEMS: 12,
+
+  // Crescent layout: expanded hub items sit on a right-bulging arc.
+  // CRESCENT_BASE_X is the hub-center -> item-center offset at the arc ends;
+  // CRESCENT_DEPTH_X pushes the middle of the arc farther right.
+  CRESCENT_BASE_X: 252,
+  CRESCENT_DEPTH_X: 132,
+  CRESCENT_ITEM_STEP_Y: 48
 } as const;
 
 export interface LayoutOptions {
   expandedHubs?: Set<string>;
   filters?: LayoutFilters;
+  layoutMode?: GraphLayoutMode;
 }
 
 const DEFAULT_FILTERS: LayoutFilters = {
@@ -108,8 +118,9 @@ const DEFAULT_FILTERS: LayoutFilters = {
  * ORIGIN (left) -> FOCUS (center) -> DEPENDENCIES (right: children band + stacked hubs).
  *
  * Adding a new child at the end never shifts the coordinates of existing children.
- * Expanding a hub lays out up to 12 preview items strictly to the right of that hub
- * and shifts only hubs below it.
+ * Standard stacks expanded hub items in a compact grid to the right of the hub.
+ * Crescent lays the same preview items along a right-bulging arc and gives each
+ * expanded branch its own vertical space so multiple hubs can stay open at once.
  */
 export function layoutRoadmap(
   model: RoadmapModel,
@@ -117,6 +128,7 @@ export function layoutRoadmap(
 ): LayoutResult {
   const expandedHubs = options.expandedHubs ?? new Set<string>();
   const filters = options.filters ?? DEFAULT_FILTERS;
+  const layoutMode = options.layoutMode ?? 'standard';
 
   const nodes: LayoutNode[] = [];
   const edges: LayoutEdge[] = [];
@@ -258,18 +270,36 @@ export function layoutRoadmap(
     }
   }
 
-  // Stack enabled resource hubs cleanly below children
-  const hubs = [
+  const hubEntries = [
     { hub: model.modulesHub, enabled: filters.modules },
     { hub: model.networkHub, enabled: filters.network },
     { hub: model.servicesHub, enabled: filters.services }
   ];
 
-  for (const { hub, enabled } of hubs) {
-    if (!enabled) continue;
-    const isExpanded = expandedHubs.has(hub.id) && hub.previewItems.length > 0;
-    const items = isExpanded ? hub.previewItems.slice(0, LAYOUT_CONSTANTS.MAX_HUB_ITEMS) : [];
-    const itemRows = items.length > 0 ? Math.ceil(items.length / LAYOUT_CONSTANTS.ITEM_COLS) : 0;
+  const hubPlans = hubEntries
+    .filter((entry) => entry.enabled)
+    .map(({ hub }) => {
+      const isExpanded = expandedHubs.has(hub.id) && hub.previewItems.length > 0;
+      const items = isExpanded ? hub.previewItems.slice(0, LAYOUT_CONSTANTS.MAX_HUB_ITEMS) : [];
+      const itemRows = Math.ceil(items.length / LAYOUT_CONSTANTS.ITEM_COLS);
+      const branchSpanY =
+        items.length === 0
+          ? 0
+          : layoutMode === 'crescent'
+            ? (items.length - 1) * LAYOUT_CONSTANTS.CRESCENT_ITEM_STEP_Y + LAYOUT_CONSTANTS.ITEM_H
+            : (itemRows - 1) * LAYOUT_CONSTANTS.ITEM_ROW_STEP_Y + LAYOUT_CONSTANTS.ITEM_H;
+      return {
+        hub,
+        isExpanded,
+        items,
+        itemRows,
+        branchHalfHeight: Math.max(LAYOUT_CONSTANTS.HUB_H / 2, branchSpanY / 2)
+      };
+    });
+
+  for (let hubIndex = 0; hubIndex < hubPlans.length; hubIndex++) {
+    const { hub, isExpanded, items, itemRows, branchHalfHeight } = hubPlans[hubIndex];
+    const hubY = nextHubY;
 
     const hubSubtitle =
       hub.state === 'notVisible'
@@ -283,7 +313,7 @@ export function layoutRoadmap(
     nodes.push({
       id: hub.id,
       x: LAYOUT_CONSTANTS.DEPS_X,
-      y: nextHubY,
+      y: hubY,
       width: LAYOUT_CONSTANTS.HUB_W,
       height: LAYOUT_CONSTANTS.HUB_H,
       kind: 'hub',
@@ -306,21 +336,11 @@ export function layoutRoadmap(
     navOrder.push(hub.id);
 
     if (isExpanded) {
-      const startY =
-        nextHubY - ((itemRows - 1) * LAYOUT_CONSTANTS.ITEM_ROW_STEP_Y) / 2;
-      for (let i = 0; i < items.length; i++) {
-        const col = i % LAYOUT_CONSTANTS.ITEM_COLS;
-        const row = Math.floor(i / LAYOUT_CONSTANTS.ITEM_COLS);
-        const ix =
-          LAYOUT_CONSTANTS.DEPS_X +
-          LAYOUT_CONSTANTS.ITEM_OFFSET_X +
-          col * LAYOUT_CONSTANTS.ITEM_COL_STEP_X;
-        const iy = startY + row * LAYOUT_CONSTANTS.ITEM_ROW_STEP_Y;
-        const item = items[i];
+      const addItem = (item: (typeof items)[number], x: number, y: number) => {
         nodes.push({
           id: item.id,
-          x: ix,
-          y: iy,
+          x,
+          y,
           width: LAYOUT_CONSTANTS.ITEM_W,
           height: LAYOUT_CONSTANTS.ITEM_H,
           kind: 'hubItem',
@@ -339,11 +359,47 @@ export function layoutRoadmap(
           state: hub.edgeState,
           label: ''
         });
+      };
+
+      if (layoutMode === 'crescent') {
+        const itemCount = items.length;
+        const spanY = (itemCount - 1) * LAYOUT_CONSTANTS.CRESCENT_ITEM_STEP_Y;
+        const startY = hubY - spanY / 2;
+        const baseX = LAYOUT_CONSTANTS.DEPS_X + LAYOUT_CONSTANTS.CRESCENT_BASE_X;
+        for (let i = 0; i < itemCount; i++) {
+          // Mirror the arc so symmetric cards get identical coordinates and the
+          // endpoints sit closest to the hub while the middle bows farthest right.
+          const edgeDistance = Math.min(i, itemCount - 1 - i);
+          const bulge =
+            itemCount === 1
+              ? 1
+              : Math.sin((Math.PI * edgeDistance) / (itemCount - 1));
+          const x = baseX + LAYOUT_CONSTANTS.CRESCENT_DEPTH_X * bulge;
+          const y = startY + i * LAYOUT_CONSTANTS.CRESCENT_ITEM_STEP_Y;
+          addItem(items[i], x, y);
+        }
+      } else {
+        const startY = hubY - ((itemRows - 1) * LAYOUT_CONSTANTS.ITEM_ROW_STEP_Y) / 2;
+        for (let i = 0; i < items.length; i++) {
+          const col = i % LAYOUT_CONSTANTS.ITEM_COLS;
+          const row = Math.floor(i / LAYOUT_CONSTANTS.ITEM_COLS);
+          const ix =
+            LAYOUT_CONSTANTS.DEPS_X +
+            LAYOUT_CONSTANTS.ITEM_OFFSET_X +
+            col * LAYOUT_CONSTANTS.ITEM_COL_STEP_X;
+          const iy = startY + row * LAYOUT_CONSTANTS.ITEM_ROW_STEP_Y;
+          addItem(items[i], ix, iy);
+        }
       }
-      const expandedHeight = itemRows * LAYOUT_CONSTANTS.ITEM_ROW_STEP_Y;
-      nextHubY += Math.max(LAYOUT_CONSTANTS.HUB_BASE_GAP_Y, expandedHeight / 2 + LAYOUT_CONSTANTS.HUB_H);
-    } else {
-      nextHubY += LAYOUT_CONSTANTS.HUB_BASE_GAP_Y;
+    }
+
+    // Give every branch (hub card + any expanded items) its own vertical band.
+    // This keeps multiple expanded hubs clear of each other in both layouts and
+    // makes expanding/collapsing shift only the branches below it.
+    const nextPlan = hubPlans[hubIndex + 1];
+    if (nextPlan) {
+      nextHubY =
+        hubY + branchHalfHeight + LAYOUT_CONSTANTS.BRANCH_GAP_Y + nextPlan.branchHalfHeight;
     }
   }
 

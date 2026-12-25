@@ -1,4 +1,5 @@
 import { getRoadmap } from '../ipc';
+import type { GraphLayoutMode } from '../roadmap/layout';
 import {
   extractErrorMessage,
   formatTime,
@@ -55,6 +56,7 @@ class RoadmapStore {
     services: true
   });
   viewMode = $state<'map' | 'list'>('map');
+  layoutMode = $state<GraphLayoutMode>('standard');
   sidePanelOpen = $state(true);
   sidePanelTab = $state<SidePanelTab>('selected');
   searchQuery = $state('');
@@ -215,6 +217,10 @@ class RoadmapStore {
 
   clearSelection(): void {
     this.selectedNodeId = null;
+  }
+
+  setLayoutMode(mode: GraphLayoutMode): void {
+    this.layoutMode = mode;
   }
 
   openWhy(target: WhyTarget, triggerEl?: HTMLElement | null): void {

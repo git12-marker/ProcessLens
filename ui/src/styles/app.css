@@ -1775,6 +1775,27 @@ textarea {
   flex-wrap: wrap;
 }
 
+.pg-layout-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pg-layout-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-3);
+  white-space: nowrap;
+}
+
+.pg-layout-tabs {
+  height: 28px;
+}
+
 .pg-context-strip {
   display: flex;
   align-items: center;
@@ -1841,6 +1862,8 @@ textarea {
   transform: translate(-50%, -50%);
   white-space: nowrap;
   pointer-events: none;
+  transition: left var(--dur-short) var(--ease-out),
+    top var(--dur-short) var(--ease-out);
 }
 
 /* SVG Edge Layer */
@@ -1857,7 +1880,8 @@ textarea {
 .pg-edge-path {
   fill: none;
   transition: stroke var(--dur-micro) var(--ease-out),
-    stroke-width var(--dur-micro) var(--ease-out);
+    stroke-width var(--dur-micro) var(--ease-out),
+    d var(--dur-short) var(--ease-out);
 }
 
 .pg-edge-hit {
@@ -1866,6 +1890,7 @@ textarea {
   stroke-width: 16;
   pointer-events: stroke;
   cursor: pointer;
+  transition: d var(--dur-short) var(--ease-out);
 }
 
 /* Node Cards */
@@ -2111,7 +2136,9 @@ textarea {
 /* Node cards: connection handles sit on the card border */
 .pg-node {
   overflow: visible;
-  transition: border-color var(--dur-micro) var(--ease-out),
+  transition: left var(--dur-short) var(--ease-out),
+    top var(--dur-short) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
     background-color var(--dur-micro) var(--ease-out),
     opacity var(--dur-micro) var(--ease-out),
     box-shadow var(--dur-micro) var(--ease-out);
@@ -2939,8 +2966,10 @@ textarea {
   }
 
   .roadmap .pg-node,
+  .roadmap .pg-col-label,
   .roadmap .pg-edge-group,
-  .roadmap .pg-edge-path {
+  .roadmap .pg-edge-path,
+  .roadmap .pg-edge-hit {
     transition: none;
   }
 }
@@ -2950,8 +2979,10 @@ textarea {
 }
 
 :root[data-reduced-motion='true'] .roadmap .pg-node,
+:root[data-reduced-motion='true'] .roadmap .pg-col-label,
 :root[data-reduced-motion='true'] .roadmap .pg-edge-group,
-:root[data-reduced-motion='true'] .roadmap .pg-edge-path {
+:root[data-reduced-motion='true'] .roadmap .pg-edge-path,
+:root[data-reduced-motion='true'] .roadmap .pg-edge-hit {
   transition: none;
 }
 

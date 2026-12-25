@@ -31,7 +31,6 @@ pub struct SharedState {
 pub struct ControlState {
     pub interval_ms: Option<u32>,
     pub paused: bool,
-    pub manual_requested: bool,
     pub stop: bool,
     pub channel: Option<Channel<TickDiffDto>>,
 }
@@ -74,7 +73,6 @@ impl AppState {
             Mutex::new(ControlState {
                 interval_ms: loaded_settings.refresh_interval_ms,
                 paused: initial_paused,
-                manual_requested: false,
                 stop: false,
                 channel: None,
             }),
@@ -94,9 +92,9 @@ impl AppState {
     }
 
     pub fn monitoring_dto(&self) -> MonitoringDto {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let (lock, _) = &*self.control;
         let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         MonitoringDto {
             interval_ms: ctrl.interval_ms,
             paused: ctrl.paused,
@@ -203,15 +201,11 @@ fn sampler_loop(
     let (lock, cvar) = &*control;
 
     loop {
-        let is_manual = {
+        {
             let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if ctrl.stop {
                     return;
-                }
-                if ctrl.manual_requested {
-                    ctrl.manual_requested = false;
-                    break true;
                 }
                 if ctrl.paused || ctrl.interval_ms.is_none() {
                     // Zero OS polling while paused.
@@ -226,17 +220,12 @@ fn sampler_loop(
                 if ctrl.stop {
                     return;
                 }
-                if ctrl.manual_requested {
-                    ctrl.manual_requested = false;
-                    break true;
-                }
                 if timeout.timed_out() && !ctrl.paused && ctrl.interval_ms.is_some() {
-                    break false;
+                    break;
                 }
             }
-        };
+        }
 
-        let _ = is_manual;
         let sample_start = Instant::now();
         let sampled_at_ms = now_unix_ms();
 

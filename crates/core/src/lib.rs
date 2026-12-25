@@ -1,4 +1,4 @@
-//! Pure, privacy-first domain logic for ProcessLens v0.1.0.
+//! Pure, privacy-first domain logic for ProcessLens v0.1.2.
 //!
 //! Contains zero unsafe code, zero OS calls, zero threads, and zero I/O.
 

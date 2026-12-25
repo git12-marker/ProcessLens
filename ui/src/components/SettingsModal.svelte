@@ -21,8 +21,37 @@
     hideSensitiveValues: false
   });
 
+  let prevSettings: SettingsDto | null = null;
+
   $effect(() => {
-    draft = { ...settings };
+    const incoming = { ...settings };
+    if (!prevSettings) {
+      draft = incoming;
+    } else {
+      const nextDraft = { ...draft };
+      if (incoming.theme !== prevSettings.theme) nextDraft.theme = incoming.theme;
+      if (incoming.density !== prevSettings.density) nextDraft.density = incoming.density;
+      if (incoming.reduceMotion !== prevSettings.reduceMotion) {
+        nextDraft.reduceMotion = incoming.reduceMotion;
+      }
+      if (incoming.refreshIntervalMs !== prevSettings.refreshIntervalMs) {
+        nextDraft.refreshIntervalMs = incoming.refreshIntervalMs;
+      }
+      if (incoming.startPaused !== prevSettings.startPaused) {
+        nextDraft.startPaused = incoming.startPaused;
+      }
+      if (incoming.ancestorDepth !== prevSettings.ancestorDepth) {
+        nextDraft.ancestorDepth = incoming.ancestorDepth;
+      }
+      if (incoming.showExitedChildren !== prevSettings.showExitedChildren) {
+        nextDraft.showExitedChildren = incoming.showExitedChildren;
+      }
+      if (incoming.hideSensitiveValues !== prevSettings.hideSensitiveValues) {
+        nextDraft.hideSensitiveValues = incoming.hideSensitiveValues;
+      }
+      draft = nextDraft;
+    }
+    prevSettings = incoming;
   });
 
   function applyAndClose() {

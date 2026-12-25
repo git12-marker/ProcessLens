@@ -287,6 +287,7 @@
         expandedHubs={roadmapStore.expandedHubs}
         filters={roadmapStore.filters}
         viewMode={roadmapStore.viewMode}
+        layoutMode={roadmapStore.layoutMode}
         sidePanelOpen={roadmapStore.sidePanelOpen}
         sidePanelTab={roadmapStore.sidePanelTab}
         searchQuery={roadmapStore.searchQuery}
@@ -301,6 +302,7 @@
         onJumpBreadcrumb={(idx) => void roadmapStore.jumpToBreadcrumb(idx)}
         onRefreshDetails={() => void roadmapStore.refreshDetails()}
         onToggleViewMode={(mode) => (roadmapStore.viewMode = mode)}
+        onLayoutModeChange={(mode) => roadmapStore.setLayoutMode(mode)}
         onToggleSidePanel={() => (roadmapStore.sidePanelOpen = !roadmapStore.sidePanelOpen)}
         onSidePanelTab={(tab) => (roadmapStore.sidePanelTab = tab)}
         onSearchChange={(q) => (roadmapStore.searchQuery = q)}

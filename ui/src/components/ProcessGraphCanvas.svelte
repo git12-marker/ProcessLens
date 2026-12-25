@@ -9,12 +9,19 @@
     type WhyTarget
   } from '../lib/types';
   import { processStore } from '../lib/stores/processes.svelte';
+  import { settingsStore } from '../lib/stores/settings.svelte';
   import {
     buildRelationshipGraph,
     computeRelationshipHighlight,
     resolveHighlightAnchor
   } from '../lib/roadmap/highlight';
-  import { layoutRoadmap, type LayoutEdge, type LayoutFilters, type LayoutNode } from '../lib/roadmap/layout';
+  import {
+    layoutRoadmap,
+    type GraphLayoutMode,
+    type LayoutEdge,
+    type LayoutFilters,
+    type LayoutNode
+  } from '../lib/roadmap/layout';
   import Icon, { type IconName } from './Icon.svelte';
 
   interface Props {
@@ -22,6 +29,7 @@
     selectedNodeId: string | null;
     expandedHubs: Set<string>;
     filters: LayoutFilters;
+    layoutMode: GraphLayoutMode;
     searchMatchIds: Set<string>;
     hintDismissed: boolean;
     onSelectNode: (id: string) => void;
@@ -38,6 +46,7 @@
     selectedNodeId,
     expandedHubs,
     filters,
+    layoutMode,
     searchMatchIds,
     hintDismissed,
     onSelectNode,
@@ -76,17 +85,22 @@
   let dragStartPanY = 0;
   let backgroundPress: { pointerId: number; x: number; y: number } | null = null;
   let lastFocusId = '';
+  let viewAnimFrame: number | null = null;
 
-  let layout = $derived(layoutRoadmap(model, { expandedHubs, filters }));
+  let layout = $derived(layoutRoadmap(model, { expandedHubs, filters, layoutMode }));
   let nodeById = $derived(new Map(layout.nodes.map((n) => [n.id, n])));
 
-  // Build SVG world bounds covering every node + column headers with generous padding
+  // Build SVG world bounds covering every node + column headers with generous padding.
+  // Keep the top edge stable across hub expansion/collapse and layout switches so
+  // edge path coordinates stay in the same world frame while they animate.
+  const SVG_STABLE_MIN_Y = -500;
   let svgBounds = $derived.by(() => {
     const pad = 120;
     const minX = layout.bounds.minX - pad;
-    const minY = layout.bounds.minY - pad;
+    const stableMinY = Math.min(layout.bounds.minY, SVG_STABLE_MIN_Y);
+    const minY = stableMinY - pad;
     const width = Math.max(400, layout.bounds.maxX - layout.bounds.minX + pad * 2);
-    const height = Math.max(400, layout.bounds.maxY - layout.bounds.minY + pad * 2);
+    const height = Math.max(400, layout.bounds.maxY - stableMinY + pad * 2);
     return { minX, minY, width, height };
   });
 
@@ -133,14 +147,17 @@
     const y1 = src.y;
     const x2 = dst.x - dst.width / 2;
     const y2 = dst.y;
-    const dx = Math.max(44, Math.abs(x2 - x1) * 0.5);
-    const c1x = x1 + dx;
+    // Pull both handles toward the midpoint so hubs fan out smoothly to both
+    // stacked children and crescent cards at steep vertical offsets.
+    const dir = x2 >= x1 ? 1 : -1;
+    const dx = Math.max(18, Math.abs(x2 - x1) * 0.5);
+    const c1x = x1 + dir * dx;
     const c1y = y1;
-    const c2x = x2 - dx;
+    const c2x = x2 - dir * dx;
     const c2y = y2;
     const d = `M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}`;
     const mx = (x1 + 3 * c1x + 3 * c2x + x2) / 8;
-    const my = (c1y + 3 * c1y + 3 * c2y + c2y) / 8;
+    const my = (y1 + 3 * c1y + 3 * c2y + y2) / 8;
     return { d, mx, my };
   }
 
@@ -343,7 +360,59 @@
     `M0 0 H${MINI_W} V${MINI_H} H0 Z M${mini.viewX} ${mini.viewY} H${mini.viewX + mini.viewW} V${mini.viewY + mini.viewH} H${mini.viewX} Z`
   );
 
-  function fitView() {
+  function prefersReducedMotion(): boolean {
+    if (settingsStore.value.reduceMotion) return true;
+    if (document.documentElement.dataset.reducedMotion === 'true') return true;
+    return (
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  function cancelViewAnimation() {
+    if (viewAnimFrame !== null) {
+      cancelAnimationFrame(viewAnimFrame);
+      viewAnimFrame = null;
+    }
+  }
+
+  function animateViewTo(nextZoom: number, nextPanX: number, nextPanY: number) {
+    cancelViewAnimation();
+    if (
+      prefersReducedMotion() ||
+      typeof requestAnimationFrame !== 'function' ||
+      (Math.abs(nextZoom - zoom) < 0.0005 &&
+        Math.abs(nextPanX - panX) < 0.5 &&
+        Math.abs(nextPanY - panY) < 0.5)
+    ) {
+      zoom = nextZoom;
+      panX = nextPanX;
+      panY = nextPanY;
+      return;
+    }
+
+    const startZoom = zoom;
+    const startPanX = panX;
+    const startPanY = panY;
+    const startedAt = performance.now();
+    const duration = 200;
+
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startedAt) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      zoom = startZoom + (nextZoom - startZoom) * eased;
+      panX = startPanX + (nextPanX - startPanX) * eased;
+      panY = startPanY + (nextPanY - startPanY) * eased;
+      if (t < 1) {
+        viewAnimFrame = requestAnimationFrame(step);
+      } else {
+        viewAnimFrame = null;
+      }
+    };
+    viewAnimFrame = requestAnimationFrame(step);
+  }
+
+  function fitView(animate = false) {
     const b = layout.bounds;
     const graphW = Math.max(200, b.maxX - b.minX);
     const graphH = Math.max(160, b.maxY - b.minY);
@@ -353,14 +422,22 @@
     const nextZoom = Math.max(MIN_ZOOM, Math.min(1.04, Math.min(zx, zy)));
     const centerX = (b.minX + b.maxX) / 2;
     const centerY = (b.minY + b.maxY) / 2;
-    zoom = nextZoom;
-    panX = viewportW / 2 - centerX * nextZoom;
-    panY = viewportH / 2 - centerY * nextZoom;
+    const nextPanX = viewportW / 2 - centerX * nextZoom;
+    const nextPanY = viewportH / 2 - centerY * nextZoom;
+    if (animate) {
+      animateViewTo(nextZoom, nextPanX, nextPanY);
+    } else {
+      cancelViewAnimation();
+      zoom = nextZoom;
+      panX = nextPanX;
+      panY = nextPanY;
+    }
   }
 
   function centerFocus() {
     const focusNode = nodeById.get(model.focus.id);
     if (!focusNode) return;
+    cancelViewAnimation();
     const targetZoom = Math.max(0.85, Math.min(1.05, zoom));
     zoom = targetZoom;
     panX = viewportW / 2 - focusNode.x * targetZoom;
@@ -370,6 +447,7 @@
   function centerNode(id: string) {
     const n = nodeById.get(id);
     if (!n) return;
+    cancelViewAnimation();
     panX = viewportW / 2 - n.x * zoom;
     panY = viewportH / 2 - n.y * zoom;
   }
@@ -378,12 +456,14 @@
     const focusNode = nodeById.get(model.focus.id);
     const cx = focusNode?.x ?? 0;
     const cy = focusNode?.y ?? 0;
+    cancelViewAnimation();
     zoom = 1;
     panX = viewportW / 2 - cx;
     panY = viewportH / 2 - cy;
   }
 
   function zoomBy(factor: number, anchorX = viewportW / 2, anchorY = viewportH / 2) {
+    cancelViewAnimation();
     const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * factor));
     const worldX = (anchorX - panX) / zoom;
     const worldY = (anchorY - panY) / zoom;
@@ -391,6 +471,10 @@
     panX = anchorX - worldX * nextZoom;
     panY = anchorY - worldY * nextZoom;
   }
+
+  $effect(() => {
+    return () => cancelViewAnimation();
+  });
 
   $effect(() => {
     const el = viewportEl;
@@ -405,24 +489,31 @@
     return () => ro.disconnect();
   });
 
-  // Auto-fit when switching focus OR when expanding a hub causes nodes to clip off-screen
-  let lastExpandedKey = '';
+  // Auto-fit when switching focus OR when changing branches clips nodes off-screen
+  let lastViewKey = '';
   $effect(() => {
     const fid = model.focus.id;
-    const expKey = Array.from(expandedHubs).sort().join(',');
+    const viewKey = `${layoutMode}:${Array.from(expandedHubs).sort().join(',')}`;
     void viewportW;
     void viewportH;
     if (fid !== lastFocusId && viewportW > 0 && viewportH > 0) {
       lastFocusId = fid;
-      lastExpandedKey = expKey;
+      lastViewKey = viewKey;
       fitView();
-    } else if (expKey !== lastExpandedKey && viewportW > 0 && viewportH > 0) {
-      lastExpandedKey = expKey;
+    } else if (viewKey !== lastViewKey && viewportW > 0 && viewportH > 0) {
+      lastViewKey = viewKey;
       if (expandedHubs.size > 0) {
+        const leftEdge = layout.bounds.minX * zoom + panX;
         const rightEdge = layout.bounds.maxX * zoom + panX;
+        const topEdge = layout.bounds.minY * zoom + panY;
         const bottomEdge = layout.bounds.maxY * zoom + panY;
-        if (rightEdge > viewportW - 24 || bottomEdge > viewportH - 24) {
-          fitView();
+        if (
+          leftEdge < 24 ||
+          rightEdge > viewportW - 24 ||
+          topEdge < 24 ||
+          bottomEdge > viewportH - 24
+        ) {
+          fitView(true);
         }
       }
     }
@@ -445,6 +536,7 @@
     }
     backgroundPress = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
     if (locked) return;
+    cancelViewAnimation();
     isPanning = true;
     dragStartX = e.clientX;
     dragStartY = e.clientY;
@@ -501,6 +593,7 @@
   function panFromMini(e: PointerEvent) {
     const el = miniEl;
     if (!el) return;
+    cancelViewAnimation();
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
     const mx = ((e.clientX - rect.left) / rect.width) * MINI_W;
@@ -652,7 +745,7 @@
       zoomBy(1 / 1.18);
     } else if (e.key === '0') {
       e.preventDefault();
-      fitView();
+      fitView(true);
     } else if (e.key === 'r' || e.key === 'R') {
       if (!selectedNodeId) return;
       const proc = getRoadmapNodeById(selectedNodeId);
@@ -706,7 +799,7 @@
     onpointercancel={handlePointerCancel}
     onwheel={handleWheel}
     ondblclick={(e) => {
-      if (!(e.target as HTMLElement).closest('.pg-node')) fitView();
+      if (!(e.target as HTMLElement).closest('.pg-node')) fitView(true);
     }}
     onkeydown={handleCanvasKeyDown}
   >
@@ -1118,7 +1211,7 @@
         <Icon name="minus" size={14} />
       </button>
       <span class="pg-ctrl-sep" aria-hidden="true"></span>
-      <button type="button" class="pg-ctrl-btn" title="Fit graph (0)" aria-label="Fit graph" onclick={fitView}>
+      <button type="button" class="pg-ctrl-btn" title="Fit graph (0)" aria-label="Fit graph" onclick={() => fitView(true)}>
         <Icon name="fit" size={14} />
       </button>
       <button type="button" class="pg-ctrl-btn" title="Center on focus" aria-label="Center on focus" onclick={centerFocus}>
