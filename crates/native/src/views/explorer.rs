@@ -9,7 +9,7 @@ use egui::{
 use egui_extras::{Column, TableBuilder, TableRow};
 use processlens_core::{
     AccessStatus, DensitySetting, ExplorerCounts, Field, ProcessKey, ProcessRecord, QuickFilter,
-    SensitiveKind, SortColumn, SortDirection, TableDisplayRow, default_sort_direction,
+    SensitiveKind, SortColumn, SortDirection, TableDisplayRow, WhyTarget, default_sort_direction,
     format_bytes, format_cpu, mask_sensitive,
 };
 
@@ -20,12 +20,25 @@ use crate::a11y::{
 use crate::icons::{IconName, draw_icon};
 use crate::os::format_start_time_local;
 use crate::theme::{ThemeTokens, semibold_font, toolbar_chip};
+use crate::views::explorer_details::{
+    CopiedField, ExplorerDetailsAction, SelectionState, render_explorer_details,
+};
 
 const STANDARD_INTERVALS_MS: &[u32] = &[500, 1_000, 2_000, 5_000];
 const HEADER_HEIGHT: f32 = 32.0;
 const CPU_BAR_MIN_THRESHOLD: f32 = 0.05;
 const CPU_BAR_HIGH_THRESHOLD: f32 = 20.0;
 const TREE_INDENT_STEP: f32 = 18.0;
+const SPLITTER_WIDTH: f32 = 5.0;
+
+/// Default width (in px) of the right-hand Explorer Details pane.
+pub const DEFAULT_DETAIL_WIDTH: f32 = 364.0;
+/// Minimum allowed width (in px) of the Explorer Details pane.
+pub const MIN_DETAIL_WIDTH: f32 = 300.0;
+/// Maximum allowed width (in px) of the Explorer Details pane.
+pub const MAX_DETAIL_WIDTH: f32 = 480.0;
+/// Width increment (in px) for `ArrowLeft`/`ArrowRight` on the focused splitter.
+pub const DETAIL_WIDTH_STEP: f32 = 16.0;
 
 struct ColumnSpec {
     key: SortColumn,
@@ -88,6 +101,8 @@ pub struct ExplorerState {
     pub active_row_id: Option<String>,
     pub scroll_to_row: Option<usize>,
     pub focus_search_requested: bool,
+    pub detail_width: f32,
+    pub resizer_drag_start: Option<(f32, f32)>,
 }
 
 impl Default for ExplorerState {
@@ -103,6 +118,8 @@ impl Default for ExplorerState {
             active_row_id: None,
             scroll_to_row: None,
             focus_search_requested: false,
+            detail_width: DEFAULT_DETAIL_WIDTH,
+            resizer_drag_start: None,
         }
     }
 }
@@ -116,8 +133,42 @@ pub enum ExplorerAction {
     TogglePause,
     ManualRefresh,
     RetrySample,
+    Select(ProcessRecord),
     OpenRoadmap(ProcessRecord),
+    ToggleHideSensitive,
+    VerifySignature(ProcessKey),
+    SelectParent(ProcessKey),
+    OpenWhy(WhyTarget),
+    RetryDetail,
+    Copy {
+        field: CopiedField,
+        label: &'static str,
+        value: String,
+    },
     Announce(String),
+}
+
+impl From<ExplorerDetailsAction> for ExplorerAction {
+    fn from(value: ExplorerDetailsAction) -> Self {
+        match value {
+            ExplorerDetailsAction::None => ExplorerAction::None,
+            ExplorerDetailsAction::OpenRoadmap(rec) => ExplorerAction::OpenRoadmap(rec),
+            ExplorerDetailsAction::ToggleHideSensitive => ExplorerAction::ToggleHideSensitive,
+            ExplorerDetailsAction::VerifySignature(key) => ExplorerAction::VerifySignature(key),
+            ExplorerDetailsAction::SelectParent(key) => ExplorerAction::SelectParent(key),
+            ExplorerDetailsAction::OpenWhy(target) => ExplorerAction::OpenWhy(target),
+            ExplorerDetailsAction::RetryDetail => ExplorerAction::RetryDetail,
+            ExplorerDetailsAction::Copy {
+                field,
+                label,
+                value,
+            } => ExplorerAction::Copy {
+                field,
+                label,
+                value,
+            },
+        }
+    }
 }
 
 /// Formats the refresh interval dropdown label, preserving custom values outside `{500, 1000, 2000, 5000}`.
@@ -184,6 +235,7 @@ pub fn handle_explorer_key_nav(
                 state.selected_key = Some(record.key);
                 state.active_row_id = Some(id.clone());
                 state.scroll_to_row = Some(idx);
+                return ExplorerAction::Select(record.clone());
             }
             ExplorerAction::None
         }
@@ -202,6 +254,7 @@ pub fn handle_explorer_key_nav(
                 state.selected_key = Some(record.key);
                 state.active_row_id = Some(id.clone());
                 state.scroll_to_row = Some(idx);
+                return ExplorerAction::Select(record.clone());
             }
             ExplorerAction::None
         }
@@ -231,7 +284,7 @@ pub fn handle_explorer_key_nav(
                     } else {
                         state.selected_key = Some(record.key);
                         state.active_row_id = Some(id.clone());
-                        ExplorerAction::None
+                        ExplorerAction::Select(record.clone())
                     }
                 }
             }
@@ -240,7 +293,7 @@ pub fn handle_explorer_key_nav(
     }
 }
 
-/// Renders the Explorer toolbar, optional tree-mode banner, and virtualized process table.
+/// Renders the Explorer toolbar, resizable split (`ProcessTable | splitter | ExplorerDetails`), and banners.
 #[allow(clippy::too_many_arguments)]
 pub fn render_explorer(
     ui: &mut egui::Ui,
@@ -249,6 +302,8 @@ pub fn render_explorer(
     state: &mut ExplorerState,
     rows: &[TableDisplayRow],
     counts: ExplorerCounts,
+    selected_record: Option<&ProcessRecord>,
+    selection: &SelectionState,
     interval_ms: Option<u32>,
     paused: bool,
     error: Option<&str>,
@@ -313,39 +368,166 @@ pub fn render_explorer(
             });
     }
 
-    // Empty / Error / Table body
-    if let Some(err) = error
-        && rows.is_empty()
-    {
-        if render_error_state(ui, tokens, err) {
-            return ExplorerAction::RetrySample;
-        }
-        return action;
-    }
+    // Resizable vertical split: ProcessTable | 5px splitter | ExplorerDetails
+    let body_rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(body_rect, Sense::hover());
 
-    if rows.is_empty() {
-        if render_empty_state(ui, tokens, &state.search_query) {
-            state.search_query.clear();
-            state.quick_filter = QuickFilter::All;
-            return ExplorerAction::ProjectionChanged;
-        }
-        return action;
-    }
-
-    let table_action = render_table(
-        ui,
-        tokens,
-        density,
-        state,
-        rows,
-        effective_tree_mode,
-        hide_sensitive,
+    let detail_w = state
+        .detail_width
+        .clamp(MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH)
+        .min((body_rect.width() - SPLITTER_WIDTH).max(0.0));
+    let table_w = (body_rect.width() - SPLITTER_WIDTH - detail_w).max(0.0);
+    let table_rect = Rect::from_min_size(body_rect.min, Vec2::new(table_w, body_rect.height()));
+    let splitter_rect = Rect::from_min_size(
+        pos2(table_rect.right(), body_rect.top()),
+        Vec2::new(SPLITTER_WIDTH, body_rect.height()),
     );
-    if action == ExplorerAction::None && table_action != ExplorerAction::None {
-        action = table_action;
-    }
+    let detail_rect = Rect::from_min_size(
+        pos2(splitter_rect.right(), body_rect.top()),
+        Vec2::new(detail_w, body_rect.height()),
+    );
+
+    // Left pane: error / empty / virtualized process table
+    ui.scope_builder(UiBuilder::new().max_rect(table_rect), |ui| {
+        ui.set_clip_rect(table_rect);
+        if let Some(err) = error
+            && rows.is_empty()
+        {
+            if render_error_state(ui, tokens, err) && action == ExplorerAction::None {
+                action = ExplorerAction::RetrySample;
+            }
+        } else if rows.is_empty() {
+            if render_empty_state(ui, tokens, &state.search_query) {
+                state.search_query.clear();
+                state.quick_filter = QuickFilter::All;
+                if action == ExplorerAction::None {
+                    action = ExplorerAction::ProjectionChanged;
+                }
+            }
+        } else {
+            let table_action = render_table(
+                ui,
+                tokens,
+                density,
+                state,
+                rows,
+                effective_tree_mode,
+                hide_sensitive,
+            );
+            if action == ExplorerAction::None && table_action != ExplorerAction::None {
+                action = table_action;
+            }
+        }
+    });
+
+    // Center 5px keyboard-resizable vertical splitter
+    render_splitter(ui, tokens, splitter_rect, state);
+
+    // Right pane: Explorer Details
+    ui.scope_builder(UiBuilder::new().max_rect(detail_rect), |ui| {
+        let details_action = render_explorer_details(
+            ui,
+            tokens,
+            density,
+            selected_record,
+            selection,
+            hide_sensitive,
+        );
+        if action == ExplorerAction::None && details_action != ExplorerDetailsAction::None {
+            action = details_action.into();
+        }
+    });
 
     action
+}
+
+fn render_splitter(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    splitter_rect: Rect,
+    state: &mut ExplorerState,
+) {
+    let id = egui::Id::unique("explorer_split_resizer");
+    let resp = ui
+        .interact(splitter_rect, id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let horizontal_lock = egui::EventFilter {
+        horizontal_arrows: true,
+        ..Default::default()
+    };
+    if resp.clicked() {
+        resp.request_focus();
+        ui.ctx()
+            .memory_mut(|m| m.set_focus_lock_filter(resp.id, horizontal_lock));
+    }
+
+    if resp.drag_started()
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        state.resizer_drag_start = Some((pos.x, state.detail_width));
+    }
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        if let (Some((start_x, start_w)), Some(pos)) =
+            (state.resizer_drag_start, ui.ctx().pointer_latest_pos())
+        {
+            state.detail_width =
+                (start_w + (start_x - pos.x)).clamp(MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH);
+            ui.ctx().request_repaint();
+        }
+    }
+    if resp.drag_stopped() {
+        state.resizer_drag_start = None;
+    }
+
+    if resp.has_focus() && !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open() {
+        ui.ctx()
+            .memory_mut(|m| m.set_focus_lock_filter(resp.id, horizontal_lock));
+        let (left, right) = ui.ctx().input_mut(|i| {
+            let left = i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+            let right = i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
+            (left, right)
+        });
+        if left {
+            state.detail_width = (state.detail_width + DETAIL_WIDTH_STEP).min(MAX_DETAIL_WIDTH);
+            ui.ctx().request_repaint();
+        }
+        if right {
+            state.detail_width = (state.detail_width - DETAIL_WIDTH_STEP).max(MIN_DETAIL_WIDTH);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if ui.is_rect_visible(splitter_rect) {
+        let active = resp.hovered() || resp.dragged() || resp.has_focus();
+        let bg = if active { tokens.paper_3 } else { tokens.paper };
+        ui.painter()
+            .rect_filled(splitter_rect, CornerRadius::ZERO, bg);
+        let stroke_color = if resp.has_focus() {
+            tokens.focus
+        } else if resp.hovered() || resp.dragged() {
+            tokens.signal
+        } else {
+            tokens.rule
+        };
+        let stroke_w = if active { 2.0 } else { 1.0 };
+        ui.painter().vline(
+            splitter_rect.center().x,
+            splitter_rect.y_range(),
+            Stroke::new(stroke_w, stroke_color),
+        );
+    }
+
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_role(egui::accesskit::Role::Splitter);
+        node.set_label("Resize details panel");
+        node.set_orientation(egui::accesskit::Orientation::Vertical);
+        node.set_min_numeric_value(f64::from(MIN_DETAIL_WIDTH));
+        node.set_max_numeric_value(f64::from(MAX_DETAIL_WIDTH));
+        node.set_numeric_value(f64::from(state.detail_width));
+        node.set_numeric_value_step(f64::from(DETAIL_WIDTH_STEP));
+        node.add_action(egui::accesskit::Action::Focus);
+    });
 }
 
 fn handle_shortcuts(
@@ -1328,6 +1510,7 @@ fn render_body_row(
             } else if row_clicked {
                 state.selected_key = Some(record.key);
                 state.active_row_id = Some(id.clone());
+                action = ExplorerAction::Select(record.clone());
                 row_resp.ctx.request_repaint();
             }
         }
@@ -1592,6 +1775,8 @@ mod tests {
                     &mut state,
                     &[],
                     ExplorerCounts::default(),
+                    None,
+                    &SelectionState::default(),
                     Some(10_000),
                     false,
                     None,
@@ -1749,6 +1934,8 @@ mod tests {
                             total_count: 2,
                             restricted_count: 1,
                         },
+                        None,
+                        &SelectionState::default(),
                         Some(1_000),
                         false,
                         None,
@@ -1945,6 +2132,8 @@ mod tests {
                         state,
                         &rows,
                         counts,
+                        None,
+                        &SelectionState::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2076,6 +2265,8 @@ mod tests {
                         state,
                         &[],
                         ExplorerCounts::default(),
+                        None,
+                        &SelectionState::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2135,6 +2326,8 @@ mod tests {
                             state,
                             &[],
                             counts,
+                            None,
+                            &SelectionState::default(),
                             Some(1_000),
                             false,
                             None,
@@ -2265,6 +2458,8 @@ mod tests {
                             total_count: 1,
                             restricted_count: 0,
                         },
+                        None,
+                        &SelectionState::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2319,5 +2514,113 @@ mod tests {
             empty_clickable.is_empty(),
             "found empty-label clickable cell nodes: {empty_clickable:?}"
         );
+    }
+
+    #[test]
+    fn splitter_keyboard_resizes_and_clamps_detail_width() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let mut state = ExplorerState::default();
+        assert_eq!(state.detail_width, 364.0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 880.0));
+
+        let run = |state: &mut ExplorerState, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_explorer(
+                        ui,
+                        &tokens,
+                        DensitySetting::Compact,
+                        state,
+                        &[],
+                        ExplorerCounts::default(),
+                        None,
+                        &SelectionState::default(),
+                        Some(1_000),
+                        false,
+                        None,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run(&mut state, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("explorer_split_resizer")));
+        // Settle focus frame so the splitter installs its horizontal-arrow focus lock filter.
+        let _ = run(&mut state, vec![]);
+
+        // ArrowLeft widens the details pane by 16 px.
+        let _ = run(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            state.detail_width,
+            380.0,
+            "after ArrowLeft focused={:?}",
+            ctx.memory(|m| m.focused())
+        );
+
+        // ArrowRight narrows by 16 px.
+        let _ = run(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            state.detail_width,
+            364.0,
+            "after ArrowRight focused={:?} splitter={:?}",
+            ctx.memory(|m| m.focused()),
+            egui::Id::unique("explorer_split_resizer")
+        );
+
+        // Clamp upper bound at 480 px.
+        state.detail_width = 472.0;
+        let _ = run(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.detail_width, 480.0);
+
+        // Clamp lower bound at 300 px.
+        state.detail_width = 308.0;
+        let _ = run(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(state.detail_width, 300.0);
     }
 }

@@ -8,19 +8,24 @@ use std::time::{Duration, Instant};
 
 use egui::Margin;
 use processlens_core::{
-    AppSettings, DensitySetting, ExplorerCounts, ProcessRecord, SystemInspector, TableDisplayRow,
-    ThemeSetting, TimestampMs, apply_diff_to_map, pick_initial_selection, project_explorer_rows,
+    AppSettings, DensitySetting, ExplorerCounts, ProcessKey, ProcessRecord, SystemInspector,
+    TableDisplayRow, ThemeSetting, TimestampMs, WhyTarget, apply_diff_to_map,
+    pick_initial_selection, project_explorer_rows,
 };
 
 use crate::CliArgs;
 use crate::a11y::Announcer;
-use crate::backend::{Diagnostics, NativeBackend};
-use crate::os::detect_system_dark_mode;
+use crate::backend::{Diagnostics, NativeBackend, WorkerResponse};
+use crate::os::{
+    ClipboardWriter, SystemClipboard, copy_with_feedback, detect_os_reduced_motion,
+    detect_system_dark_mode,
+};
 use crate::persistence::save_to_path;
 use crate::theme::{
     apply_theme, ensure_unicode_fallback, load_windows_fonts, resolve_is_dark, tokens_for,
 };
 use crate::views::explorer::{ExplorerAction, ExplorerState, render_explorer};
+use crate::views::explorer_details::{COPIED_FEEDBACK_SECS, CopiedField, SelectionState};
 use crate::views::status_bar::render_status_bar;
 use crate::views::top_bar::{ActiveView, TopBarAction, render_top_bar};
 
@@ -34,11 +39,14 @@ pub struct ProcessLensApp {
     use_warp: bool,
     adapter_label: Option<String>,
     system_dark: bool,
+    os_reduced_motion: bool,
     last_window_focused: bool,
     last_applied_dark: Option<bool>,
     last_applied_density: Option<DensitySetting>,
     active_view: ActiveView,
     explorer: ExplorerState,
+    selection: SelectionState,
+    why_target: Option<WhyTarget>,
     announcer: Announcer,
     records_by_id: BTreeMap<String, ProcessRecord>,
     projected_rows: Vec<TableDisplayRow>,
@@ -95,6 +103,7 @@ impl ProcessLensApp {
     ) -> Self {
         load_windows_fonts(&egui_ctx);
         let system_dark = detect_system_dark_mode();
+        let os_reduced_motion = detect_os_reduced_motion();
         let is_dark = resolve_is_dark(settings.theme, system_dark);
         let tokens = tokens_for(is_dark);
         apply_theme(&egui_ctx, &tokens, settings.density);
@@ -118,11 +127,14 @@ impl ProcessLensApp {
             use_warp,
             adapter_label,
             system_dark,
+            os_reduced_motion,
             last_window_focused: true,
             last_applied_dark: Some(is_dark),
             last_applied_density: Some(initial_density),
             active_view: ActiveView::Explorer,
             explorer: ExplorerState::default(),
+            selection: SelectionState::default(),
+            why_target: None,
             announcer: Announcer::new(),
             records_by_id: BTreeMap::new(),
             projected_rows: Vec::new(),
@@ -143,6 +155,16 @@ impl ProcessLensApp {
 
     pub fn diagnostics(&self) -> &Arc<Diagnostics> {
         self.backend.diagnostics()
+    }
+
+    /// Returns whether reduced motion is enabled by either user preference or the OS.
+    pub fn reduced_motion(&self) -> bool {
+        self.settings.reduce_motion || self.os_reduced_motion
+    }
+
+    /// Returns the active `Why?` evidence target queued for the provenance modal.
+    pub fn why_target(&self) -> Option<&WhyTarget> {
+        self.why_target.as_ref()
     }
 
     /// Formats a structured single-line diagnostics summary for `--diagnostics` / benchmarks.
@@ -180,11 +202,18 @@ impl ProcessLensApp {
         let window_focused = ctx.input(|i| i.focused);
         if window_focused && !self.last_window_focused {
             self.system_dark = detect_system_dark_mode();
+            self.os_reduced_motion = detect_os_reduced_motion();
         }
         self.last_window_focused = window_focused;
 
         self.consume_pending_snapshot(&ctx);
-        let _ = self.backend.drain_worker_responses();
+        self.consume_worker_responses(&ctx);
+        let now_s = ctx.input(|i| i.time);
+        if self.selection.expire_copied_feedback(now_s) {
+            ctx.request_repaint();
+        } else if let Some(until) = self.selection.copied_until {
+            ctx.request_repaint_after(Duration::from_secs_f64((until - now_s).max(0.01)));
+        }
         if self.needs_projection {
             self.reproject_rows();
         }
@@ -199,11 +228,7 @@ impl ProcessLensApp {
             self.last_applied_density = Some(self.settings.density);
         }
 
-        let selected_record = self
-            .explorer
-            .selected_key
-            .as_ref()
-            .and_then(|k| self.records_by_id.get(&k.id()));
+        let selected_record = self.selection.current_record(&self.records_by_id);
         let roadmap_label = selected_record.map(|r| r.name.as_str());
         let roadmap_pid = selected_record.map(|r| r.key.pid);
 
@@ -245,21 +270,14 @@ impl ProcessLensApp {
             })
             .inner;
         if toggle_sensitive {
-            self.settings.hide_sensitive_values = !self.settings.hide_sensitive_values;
-            self.persist_settings();
-            self.announcer
-                .announce(if self.settings.hide_sensitive_values {
-                    "Sensitive values hidden."
-                } else {
-                    "Sensitive values shown."
-                });
-            ctx.request_repaint();
+            self.toggle_hide_sensitive(&ctx);
         }
 
         // Main workspace panel
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(tokens.paper))
             .show(ui, |ui| {
+                let selected_record = self.selection.current_record(&self.records_by_id);
                 let explorer_action = render_explorer(
                     ui,
                     &tokens,
@@ -267,6 +285,8 @@ impl ProcessLensApp {
                     &mut self.explorer,
                     &self.projected_rows,
                     self.counts,
+                    selected_record,
+                    &self.selection,
                     self.active_interval_ms,
                     self.paused,
                     self.last_error.as_deref(),
@@ -310,6 +330,17 @@ impl ProcessLensApp {
             self.sampled_at_ms = Some(update.sampled_at_ms);
             self.last_error = update.last_error;
             let diff_result = apply_diff_to_map(&mut self.records_by_id, &update.diff);
+            if !update.diff.removed.is_empty() {
+                let removed_ids: Vec<String> =
+                    update.diff.removed.iter().map(|r| r.id.clone()).collect();
+                if let Some(msg) = self
+                    .selection
+                    .handle_process_removed(&removed_ids, update.sampled_at_ms)
+                {
+                    self.announcer.announce(msg);
+                }
+            }
+            self.selection.sync_pinned_snapshot(&self.records_by_id);
             if diff_result.topology_changed
                 || diff_result.metrics_changed
                 || self.projected_rows.is_empty()
@@ -328,6 +359,23 @@ impl ProcessLensApp {
         }
     }
 
+    fn consume_worker_responses(&mut self, _ctx: &egui::Context) {
+        for response in self.backend.drain_worker_responses() {
+            match response {
+                WorkerResponse::Detail { r#gen, key, result } => {
+                    let _ = self.selection.handle_detail_response(r#gen, key, result);
+                }
+                WorkerResponse::Signature { r#gen, key, result } => {
+                    if let Some(msg) = self.selection.handle_signature_response(r#gen, key, result)
+                    {
+                        self.announcer.announce(msg);
+                    }
+                }
+                WorkerResponse::Roadmap { .. } => {}
+            }
+        }
+    }
+
     fn reproject_rows(&mut self) {
         let (rows, counts) = project_explorer_rows(
             &self.records_by_id,
@@ -342,12 +390,69 @@ impl ProcessLensApp {
         self.counts = counts;
         self.needs_projection = false;
 
-        if self.explorer.selected_key.is_none()
+        if self.selection.selected_key.is_none()
             && let Some(initial) = pick_initial_selection(&self.projected_rows)
+            && let Some(record) = self.records_by_id.get(&initial.id()).cloned()
         {
-            self.explorer.selected_key = Some(initial);
-            self.explorer.active_row_id = Some(initial.id());
+            self.select_record(record);
         }
+    }
+
+    fn select_record(&mut self, record: ProcessRecord) {
+        let key = record.key;
+        self.explorer.selected_key = Some(key);
+        self.explorer.active_row_id = Some(key.id());
+        if self.selection.select(record) {
+            self.selection.detail_gen = self.backend.request_detail(key);
+        }
+    }
+
+    fn toggle_hide_sensitive(&mut self, ctx: &egui::Context) {
+        self.settings.hide_sensitive_values = !self.settings.hide_sensitive_values;
+        self.persist_settings();
+        self.announcer
+            .announce(if self.settings.hide_sensitive_values {
+                "Sensitive values hidden."
+            } else {
+                "Sensitive values shown."
+            });
+        ctx.request_repaint();
+    }
+
+    fn copy_with_writer(
+        &mut self,
+        ctx: &egui::Context,
+        writer: &mut dyn ClipboardWriter,
+        field: CopiedField,
+        label: &'static str,
+        value: &str,
+    ) {
+        let (ok, msg) = copy_with_feedback(writer, label, value);
+        if ok {
+            let now_s = ctx.input(|i| i.time);
+            self.selection.mark_copied(field, now_s);
+            ctx.request_repaint_after(Duration::from_secs_f64(COPIED_FEEDBACK_SECS));
+        }
+        self.announcer.announce(msg);
+        ctx.request_repaint();
+    }
+
+    fn select_parent_exact(&mut self, parent_key: ProcessKey) -> bool {
+        let Some(matched_key) = self
+            .selection
+            .select_parent(parent_key, &self.records_by_id)
+        else {
+            return false;
+        };
+        let matched_id = matched_key.id();
+        self.explorer.selected_key = Some(matched_key);
+        self.explorer.active_row_id = Some(matched_id.clone());
+        self.explorer.scroll_to_row = self.projected_rows.iter().position(|row| match row {
+            TableDisplayRow::Process { id, .. } => id == &matched_id,
+            TableDisplayRow::Group { .. } => false,
+        });
+        self.selection.detail_gen = self.backend.request_detail(matched_key);
+        true
     }
 
     fn handle_top_bar_action(
@@ -444,13 +549,45 @@ impl ProcessLensApp {
                 self.backend.trigger_manual_sample();
                 self.announcer.announce("Sampling processes.");
             }
+            ExplorerAction::Select(record) => {
+                self.select_record(record);
+            }
             ExplorerAction::OpenRoadmap(record) => {
-                self.explorer.selected_key = Some(record.key);
-                self.explorer.active_row_id = Some(record.key.id());
+                let name = record.name.clone();
+                self.select_record(record);
                 self.announcer.announce(format!(
-                    "Process Graph for {} arrives in the next milestone.",
-                    record.name
+                    "Process Graph for {name} arrives in the next milestone."
                 ));
+            }
+            ExplorerAction::ToggleHideSensitive => {
+                self.toggle_hide_sensitive(ctx);
+                return;
+            }
+            ExplorerAction::VerifySignature(key) => {
+                let request_gen = self.backend.request_signature(key);
+                self.selection.begin_signature_request(key, request_gen);
+            }
+            ExplorerAction::SelectParent(parent_key) => {
+                let _ = self.select_parent_exact(parent_key);
+            }
+            ExplorerAction::OpenWhy(target) => {
+                self.why_target = Some(target);
+            }
+            ExplorerAction::RetryDetail => {
+                if let Some(key) = self.selection.selected_key {
+                    self.selection.detail_loading = true;
+                    self.selection.detail_error = None;
+                    self.selection.detail_gen = self.backend.request_detail(key);
+                }
+            }
+            ExplorerAction::Copy {
+                field,
+                label,
+                value,
+            } => {
+                let mut clipboard = SystemClipboard;
+                self.copy_with_writer(ctx, &mut clipboard, field, label, &value);
+                return;
             }
             ExplorerAction::Announce(msg) => {
                 self.needs_projection = true;
@@ -515,8 +652,9 @@ mod tests {
         );
 
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
-        // Settle initial startup passes (egui sizing pass, widget state init, scroll bar fade-in).
-        for settle_t in [0.0, 0.2, 0.5] {
+        // Settle initial startup passes including the one-shot startup quick_detail fetch.
+        let mut settle_t = 0.0_f64;
+        for _ in 0..40 {
             let mut warm = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -526,12 +664,23 @@ mod tests {
                 |ui| app.render_ui(ui),
             );
             warm.textures_delta.clear();
+            let delay = warm
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::ZERO);
+            if app.selection.detail.is_some() && delay == Duration::MAX {
+                break;
+            }
+            settle_t += 0.1;
+            std::thread::sleep(Duration::from_millis(5));
         }
         let baseline_repaints = app.diagnostics().repaint_count.load(Ordering::Relaxed);
         let baseline_wakes = wake_count.load(Ordering::Acquire);
 
         // Run 3 idle frames after startup with paused monitoring.
-        for idle_t in [1.0, 2.0, 3.0] {
+        for idle_offset in [1.0, 2.0, 3.0] {
+            let idle_t = settle_t + idle_offset;
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -699,21 +848,35 @@ mod tests {
             o.textures_delta.clear();
             o
         };
-        let _ = settle_pause(&ctx, &mut app, 0.2);
-        let idle = settle_pause(&ctx, &mut app, 0.5);
+        let mut settle_t = 0.0_f64;
+        let mut idle = settle_pause(&ctx, &mut app, settle_t);
+        for _ in 0..40 {
+            let delay = idle
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::ZERO);
+            if app.selection.detail.is_some() && delay == Duration::MAX {
+                break;
+            }
+            settle_t += 0.1;
+            std::thread::sleep(Duration::from_millis(5));
+            idle = settle_pause(&ctx, &mut app, settle_t);
+        }
         assert_eq!(
             idle.viewport_output
                 .get(&egui::ViewportId::ROOT)
                 .map(|v| v.repaint_delay),
             Some(Duration::MAX),
-            "app must be idle before action"
+            "app must be idle before action; causes={:?}",
+            ctx.repaint_causes()
         );
 
         // Explorer Pause toggle while paused must request an immediate follow-up frame.
         let mut out_pause = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(1.0),
+                time: Some(settle_t + 1.0),
                 ..Default::default()
             },
             |ui| {
@@ -736,7 +899,7 @@ mod tests {
         let mut out_filter = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(1.1),
+                time: Some(settle_t + 1.1),
                 ..Default::default()
             },
             |ui| {
@@ -755,8 +918,8 @@ mod tests {
         assert!(app.needs_projection);
 
         // Clicking "Hide sensitive values" in StatusBar while paused must request immediate repaint.
-        let _ = settle_pause(&ctx, &mut app, 1.2);
-        let a11y_frame = settle_pause(&ctx, &mut app, 1.5);
+        let _ = settle_pause(&ctx, &mut app, settle_t + 1.2);
+        let a11y_frame = settle_pause(&ctx, &mut app, settle_t + 1.5);
         let sensitive_rect = a11y_frame
             .platform_output
             .accesskit_update
@@ -775,7 +938,7 @@ mod tests {
         let mut out_click = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(2.0),
+                time: Some(settle_t + 2.0),
                 events: vec![
                     egui::Event::PointerMoved(click_pos),
                     egui::Event::PointerButton {
@@ -805,5 +968,83 @@ mod tests {
             Some(Duration::ZERO),
             "toggling Hide sensitive values while paused must schedule immediate repaint"
         );
+    }
+
+    #[test]
+    fn app_wires_why_target_copy_feedback_and_reduced_motion() {
+        struct StubClipboard(Result<(), String>);
+        impl ClipboardWriter for StubClipboard {
+            fn write_text(&mut self, _text: &str) -> Result<(), String> {
+                self.0.clone()
+            }
+        }
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let settings = AppSettings {
+            start_paused: true,
+            reduce_motion: false,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            settings,
+            std::env::temp_dir().join("processlens_unused_task9_app.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let _ = app.reduced_motion();
+        let target = WhyTarget {
+            title: "Parent link for test.exe".to_string(),
+            subtitle: Some("Reported PPID 4".to_string()),
+            state: processlens_core::RelationState::ReportedByWindows,
+            inference: None,
+            evidence: processlens_core::Evidence {
+                source: "Toolhelp32".to_string(),
+                observed_at_ms: 1_700_000_000_000,
+                note: "matched".to_string(),
+                limit: "snapshot".to_string(),
+                technical_detail: None,
+            },
+            exited_at_ms: None,
+        };
+        app.handle_explorer_action(&ctx, ExplorerAction::OpenWhy(target.clone()));
+        assert_eq!(app.why_target(), Some(&target));
+
+        let mut fail_clip = StubClipboard(Err("busy".to_string()));
+        app.copy_with_writer(
+            &ctx,
+            &mut fail_clip,
+            CopiedField::ImagePath,
+            "Image path",
+            r"C:\Windows\notepad.exe",
+        );
+        assert_eq!(app.selection.copied_field, None);
+        assert_eq!(app.announcer.last_message(), "Could not copy Image path.");
+
+        let mut ok_clip = StubClipboard(Ok(()));
+        app.copy_with_writer(
+            &ctx,
+            &mut ok_clip,
+            CopiedField::CommandLine,
+            "Command line",
+            "notepad.exe",
+        );
+        assert_eq!(app.selection.copied_field, Some(CopiedField::CommandLine));
+        assert_eq!(app.announcer.last_message(), "Command line copied.");
+
+        // Missing parent with reused PID must not jump in ProcessLensApp either.
+        let before = app.selection.selected_key;
+        let reused_pid = before.expect("initial selection").pid;
+        assert!(!app.select_parent_exact(ProcessKey {
+            pid: reused_pid,
+            creation_time_ms: Some(123),
+        }));
+        assert_eq!(app.selection.selected_key, before);
     }
 }
