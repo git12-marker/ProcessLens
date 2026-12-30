@@ -866,7 +866,7 @@ mod tests {
             Some(50),
             true,
             Arc::new(move || {
-                wake_ref.fetch_add(1, Ordering::Relaxed);
+                wake_ref.fetch_add(1, Ordering::AcqRel);
             }),
         );
 
@@ -887,15 +887,26 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Pause so we can assert against a stable latest seq without racing another tick.
+        // Pause and wait until any in-flight tick has finished updating shared state and waking.
         backend.set_monitoring(Some(50), true);
         thread::sleep(Duration::from_millis(20));
-
-        let ticks = backend.diagnostics().tick_count.load(Ordering::Acquire);
-        let polls = backend.diagnostics().poll_count.load(Ordering::Acquire);
-        assert!(ticks >= 3, "expected >= 3 ticks, got {ticks}");
+        let settle_deadline = Instant::now() + Duration::from_secs(1);
+        let (ticks, polls, wakes) = loop {
+            let p1 = backend.diagnostics().poll_count.load(Ordering::Acquire);
+            let t = backend.diagnostics().tick_count.load(Ordering::Acquire);
+            let w = wake_count.load(Ordering::Acquire);
+            let p2 = backend.diagnostics().poll_count.load(Ordering::Acquire);
+            if t >= 3 && p1 == p2 && p1 == 1 + t && w >= t {
+                break (t, p1, w);
+            }
+            assert!(
+                Instant::now() < settle_deadline,
+                "timed out waiting for paused sampler to settle (p1={p1}, p2={p2}, t={t}, w={w})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(polls, 1 + ticks);
-        assert!(wake_count.load(Ordering::Acquire) >= 3);
+        assert!(wakes >= 3);
 
         let coalesced = backend
             .take_pending_snapshot()
@@ -906,14 +917,14 @@ mod tests {
         assert_eq!(coalesced.diff.added[0].key.pid, 200);
         assert!(backend.take_pending_snapshot().is_none());
 
-        // Manual sample works even while paused.
-        let wakes_before = wake_count.load(Ordering::Acquire);
+        // Manual sample works even while paused; wait on tick_count (published after pending_update).
+        let wakes_before = wakes;
         backend.trigger_manual_sample();
         let manual_deadline = Instant::now() + Duration::from_secs(1);
-        while backend.diagnostics().poll_count.load(Ordering::Acquire) < polls + 1 {
+        while backend.diagnostics().tick_count.load(Ordering::Acquire) < ticks + 1 {
             assert!(
                 Instant::now() < manual_deadline,
-                "timed out waiting for manual sample"
+                "timed out waiting for manual sample tick"
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -921,7 +932,13 @@ mod tests {
             .take_pending_snapshot()
             .expect("manual sample snapshot");
         assert_eq!(manual.seq, coalesced.seq + 1);
-        assert!(wake_count.load(Ordering::Acquire) > wakes_before);
+        while wake_count.load(Ordering::Acquire) <= wakes_before {
+            assert!(
+                Instant::now() < manual_deadline,
+                "timed out waiting for manual sample wake"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
 
         backend.shutdown(Duration::from_millis(100));
     }
@@ -1059,7 +1076,7 @@ mod tests {
             cvar.notify_all();
         }
         let sample_deadline = Instant::now() + Duration::from_secs(1);
-        while backend.diagnostics().poll_count.load(Ordering::Acquire) < 2 {
+        while backend.diagnostics().tick_count.load(Ordering::Acquire) < 1 {
             assert!(Instant::now() < sample_deadline);
             thread::sleep(Duration::from_millis(5));
         }
