@@ -6,6 +6,7 @@
 
 pub mod availability;
 pub mod detail;
+pub mod explorer;
 pub mod format;
 pub mod highlight;
 pub mod identity;
@@ -23,6 +24,11 @@ pub use detail::{
     ElevationLevel, EndpointList, FileMetadata, ModuleEntry, ModuleList, NetProtocol,
     NetworkEndpoint, ParentLinkSummary, QuickDetail, ServiceEntry, ServiceList, SignatureInfo,
     SignatureStatus,
+};
+pub use explorer::{
+    DiffApplyResult, ExplorerCounts, ORPHAN_GROUP_ID, QuickFilter, SortColumn, SortDirection,
+    TableDisplayRow, apply_diff_to_map, default_sort_direction, pick_initial_selection,
+    project_explorer_rows,
 };
 pub use format::{
     elevation_label, format_base_address, format_bytes, format_cpu, inference_label,

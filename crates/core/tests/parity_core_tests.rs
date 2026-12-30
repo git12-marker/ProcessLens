@@ -1,16 +1,19 @@
 use processlens_core::{
-    AppSettings, DensitySetting, ElevationLevel, Evidence, Field, FileMetadata, GraphLayoutMode,
-    HubKind, HubPreviewItem, HubState, InferenceReason, LaunchFacts, LayoutEdge, LayoutFilters,
-    LayoutNode, LayoutNodeKind, LayoutOptions, LayoutRegion, LayoutResult, MAX_ANCESTOR_DEPTH,
-    MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH, MIN_REFRESH_INTERVAL_MS, ModuleEntry,
-    NetworkEndpoint, NodeKind, NodeRole, ProcessKey, RelationState, ResourceHub, RoadmapEdge,
-    RoadmapMode, RoadmapModel, RoadmapNode, SensitiveKind, ServiceEntry, SettingsError,
-    SignatureStatus, ThemeSetting, UnavailableReason, build_relationship_graph,
-    compute_relationship_highlight, elevation_label, format_base_address, format_bytes, format_cpu,
-    inference_label, layout_constants, layout_roadmap, mask_sensitive, resolve_highlight_anchor,
+    AccessStatus, AppSettings, DensitySetting, DiffApplyResult, ElevationLevel, Evidence,
+    ExplorerCounts, Field, FileMetadata, GraphLayoutMode, HubKind, HubPreviewItem, HubState,
+    InferenceReason, LaunchFacts, LayoutEdge, LayoutFilters, LayoutNode, LayoutNodeKind,
+    LayoutOptions, LayoutRegion, LayoutResult, MAX_ANCESTOR_DEPTH, MAX_REFRESH_INTERVAL_MS,
+    MIN_ANCESTOR_DEPTH, MIN_REFRESH_INTERVAL_MS, MetricDelta, ModuleEntry, NetworkEndpoint,
+    NodeKind, NodeRole, ORPHAN_GROUP_ID, ProcessKey, ProcessRecord, QuickFilter, RelationState,
+    RemovedRow, ResourceHub, RoadmapEdge, RoadmapMode, RoadmapModel, RoadmapNode, SensitiveKind,
+    ServiceEntry, SettingsError, SignatureStatus, SnapshotDiff, SortColumn, SortDirection,
+    TableDisplayRow, ThemeSetting, UnavailableReason, apply_diff_to_map, build_relationship_graph,
+    compute_relationship_highlight, default_sort_direction, elevation_label, format_base_address,
+    format_bytes, format_cpu, inference_label, layout_constants, layout_roadmap, mask_sensitive,
+    pick_initial_selection, project_explorer_rows, resolve_highlight_anchor,
     signature_status_label, state_label, unavailable_text,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SETTINGS_V012_FIXTURE: &str = include_str!("fixtures/settings_v012.json");
 
@@ -1640,4 +1643,783 @@ fn highlight_handles_empty_graph_and_none_anchor() {
     );
     assert_eq!(compute_relationship_highlight(&empty, Some("a")), None);
     assert_eq!(compute_relationship_highlight(&empty, None), None);
+}
+
+// ---------------------------------------------------------------------------
+// Task 3: Pure Explorer Projection, Quick Filters, Tree Mode & Diff Helpers
+// ---------------------------------------------------------------------------
+
+fn make_explorer_proc(
+    pid: u32,
+    creation_time_ms: Option<i64>,
+    ppid: u32,
+    name: &str,
+    cpu: Field<f32>,
+    access: AccessStatus,
+) -> ProcessRecord {
+    ProcessRecord {
+        key: ProcessKey {
+            pid,
+            creation_time_ms,
+        },
+        ppid,
+        name: name.to_string(),
+        image_path: Field::Available(format!("C:\\{name}")),
+        private_working_set_bytes: Field::Available(1024 * 1024),
+        working_set_bytes: Field::Available(2 * 1024 * 1024),
+        cpu_percent: cpu,
+        access,
+        identity_verified: creation_time_ms.is_some(),
+        thread_count: 4,
+    }
+}
+
+fn by_id_from(records: Vec<ProcessRecord>) -> BTreeMap<String, ProcessRecord> {
+    records.into_iter().map(|r| (r.key.id(), r)).collect()
+}
+
+#[test]
+fn explorer_apply_diff_separates_metrics_only_from_topology() {
+    let p1 = make_explorer_proc(
+        100,
+        Some(1_000),
+        1,
+        "alpha.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let id1 = p1.key.id();
+    let mut map = by_id_from(vec![p1]);
+
+    let res: DiffApplyResult = apply_diff_to_map(
+        &mut map,
+        &SnapshotDiff {
+            added: Vec::new(),
+            removed: Vec::new(),
+            topology_changed: Vec::new(),
+            metrics_updated: vec![MetricDelta {
+                id: id1.clone(),
+                cpu_percent: Field::Available(4.5),
+                private_working_set_bytes: Field::Available(3 * 1024 * 1024),
+                working_set_bytes: Field::Available(4 * 1024 * 1024),
+                thread_count: 6,
+            }],
+        },
+    );
+
+    assert!(!res.topology_changed);
+    assert!(res.metrics_changed);
+    assert!(res.removed_ids.is_empty());
+    assert!(res.added_ids.is_empty());
+    assert_eq!(map[&id1].cpu_percent, Field::Available(4.5));
+    assert_eq!(map[&id1].thread_count, 6);
+}
+
+#[test]
+fn explorer_apply_diff_handles_add_remove_and_pid_reuse() {
+    let old_proc = make_explorer_proc(
+        555,
+        Some(1_000),
+        1,
+        "old.exe",
+        Field::Available(0.5),
+        AccessStatus::Accessible,
+    );
+    let old_id = old_proc.key.id();
+    let mut map = by_id_from(vec![old_proc.clone()]);
+
+    let reused_proc = make_explorer_proc(
+        555,
+        Some(9_000),
+        1,
+        "new.exe",
+        Field::Available(0.5),
+        AccessStatus::Accessible,
+    );
+    let reused_id = reused_proc.key.id();
+
+    let res = apply_diff_to_map(
+        &mut map,
+        &SnapshotDiff {
+            added: vec![reused_proc],
+            removed: vec![RemovedRow {
+                id: old_id.clone(),
+                key: old_proc.key,
+                name: old_proc.name,
+            }],
+            topology_changed: Vec::new(),
+            metrics_updated: Vec::new(),
+        },
+    );
+
+    assert!(res.topology_changed);
+    assert!(!res.metrics_changed);
+    assert_eq!(res.removed_ids, vec![old_id.clone()]);
+    assert_eq!(res.added_ids, vec![reused_id.clone()]);
+    assert!(!map.contains_key(&old_id));
+    assert_eq!(map[&reused_id].name, "new.exe");
+}
+
+#[test]
+fn explorer_apply_diff_detects_topology_changed_and_ignores_missing_delta() {
+    let mut p1 = make_explorer_proc(
+        200,
+        Some(2_000),
+        1,
+        "worker.exe",
+        Field::Available(0.5),
+        AccessStatus::Accessible,
+    );
+    let id1 = p1.key.id();
+    let mut map = by_id_from(vec![p1.clone()]);
+
+    p1.ppid = 400;
+    let res = apply_diff_to_map(
+        &mut map,
+        &SnapshotDiff {
+            added: Vec::new(),
+            removed: Vec::new(),
+            topology_changed: vec![p1],
+            metrics_updated: Vec::new(),
+        },
+    );
+    assert!(res.topology_changed);
+    assert_eq!(map[&id1].ppid, 400);
+
+    let noop = apply_diff_to_map(
+        &mut map,
+        &SnapshotDiff {
+            added: Vec::new(),
+            removed: vec![RemovedRow {
+                id: "999:999".to_string(),
+                key: ProcessKey {
+                    pid: 999,
+                    creation_time_ms: Some(999),
+                },
+                name: "gone.exe".to_string(),
+            }],
+            topology_changed: Vec::new(),
+            metrics_updated: vec![MetricDelta {
+                id: "888:888".to_string(),
+                cpu_percent: Field::Available(1.0),
+                private_working_set_bytes: Field::Available(1),
+                working_set_bytes: Field::Available(1),
+                thread_count: 1,
+            }],
+        },
+    );
+    assert!(!noop.topology_changed);
+    assert!(!noop.metrics_changed);
+}
+
+#[test]
+fn explorer_tree_pid_reuse_routes_to_orphans() {
+    let child = make_explorer_proc(
+        300,
+        Some(1_000),
+        200,
+        "child.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    // Newer process reusing ppid 200 started at 5000 (> 1000 + 1000).
+    let reused_ppid_proc = make_explorer_proc(
+        200,
+        Some(5_000),
+        0,
+        "reused.exe",
+        Field::Available(2.0),
+        AccessStatus::Accessible,
+    );
+    let by_id = by_id_from(vec![child.clone(), reused_ppid_proc.clone()]);
+
+    let (rows, _counts) = project_explorer_rows(
+        &by_id,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::StartTime,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+
+    // reused_ppid_proc is a root at depth 0, child must be inside ORPHAN_GROUP_ID at depth 1.
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(
+        &rows[0],
+        TableDisplayRow::Process { id, depth: 0, has_children: false, .. }
+            if id == &reused_ppid_proc.key.id()
+    ));
+    assert!(matches!(
+        &rows[1],
+        TableDisplayRow::Group { id, count: 1, expanded: true, .. }
+            if id == ORPHAN_GROUP_ID
+    ));
+    assert!(matches!(
+        &rows[2],
+        TableDisplayRow::Process { id, depth: 1, .. }
+            if id == &child.key.id()
+    ));
+}
+
+#[test]
+fn explorer_tree_search_promotes_child_when_parent_filtered() {
+    let parent = make_explorer_proc(
+        100,
+        Some(500),
+        0,
+        "explorer.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let child = make_explorer_proc(
+        200,
+        Some(2_000),
+        100,
+        "target-worker.exe",
+        Field::Available(3.0),
+        AccessStatus::Accessible,
+    );
+    let by_id = by_id_from(vec![parent, child.clone()]);
+
+    let (rows, counts) = project_explorer_rows(
+        &by_id,
+        "target-worker",
+        QuickFilter::All,
+        true,
+        SortColumn::Name,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+
+    assert_eq!(counts.total_count, 2);
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        &rows[0],
+        TableDisplayRow::Process { id, depth: 0, has_children: false, .. }
+            if id == &child.key.id()
+    ));
+}
+
+#[test]
+fn explorer_quick_filter_flattens_depth_to_zero() {
+    let parent = make_explorer_proc(
+        100,
+        Some(500),
+        0,
+        "parent.exe",
+        Field::Available(0.05),
+        AccessStatus::Accessible,
+    );
+    let active_child = make_explorer_proc(
+        200,
+        Some(2_000),
+        100,
+        "busy-child.exe",
+        Field::Available(0.1),
+        AccessStatus::Accessible,
+    );
+    let orphan_active = make_explorer_proc(
+        300,
+        Some(3_000),
+        999,
+        "busy-orphan.exe",
+        Field::Available(12.5),
+        AccessStatus::Accessible,
+    );
+    let by_id = by_id_from(vec![parent, active_child.clone(), orphan_active.clone()]);
+
+    let (rows, _counts) = project_explorer_rows(
+        &by_id,
+        "",
+        QuickFilter::ActiveCpu,
+        true,
+        SortColumn::Cpu,
+        SortDirection::Desc,
+        &BTreeSet::new(),
+    );
+
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!(matches!(
+            row,
+            TableDisplayRow::Process {
+                depth: 0,
+                has_children: false,
+                expanded: false,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        &rows[0],
+        TableDisplayRow::Process { id, .. } if id == &orphan_active.key.id()
+    ));
+    assert!(matches!(
+        &rows[1],
+        TableDisplayRow::Process { id, .. } if id == &active_child.key.id()
+    ));
+}
+
+#[test]
+fn explorer_restricted_count_is_post_search() {
+    let ok_match = make_explorer_proc(
+        101,
+        Some(1_000),
+        0,
+        "worker-ok.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let denied_match = make_explorer_proc(
+        102,
+        Some(1_000),
+        0,
+        "worker-denied.exe",
+        Field::Unavailable(UnavailableReason::AccessDenied),
+        AccessStatus::AccessDenied,
+    );
+    let denied_other = make_explorer_proc(
+        103,
+        Some(1_000),
+        0,
+        "system-other.exe",
+        Field::Unavailable(UnavailableReason::ProtectedProcess),
+        AccessStatus::AccessDenied,
+    );
+    let exited_match = make_explorer_proc(
+        104,
+        Some(1_000),
+        0,
+        "worker-exited.exe",
+        Field::Unavailable(UnavailableReason::ProcessExited),
+        AccessStatus::ExitedDuringEnumeration,
+    );
+    let by_id = by_id_from(vec![ok_match, denied_match, denied_other, exited_match]);
+
+    let (rows, counts) = project_explorer_rows(
+        &by_id,
+        "worker",
+        QuickFilter::Inspectable,
+        false,
+        SortColumn::Name,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        counts,
+        ExplorerCounts {
+            total_count: 4,
+            restricted_count: 2,
+        }
+    );
+}
+
+#[test]
+fn explorer_sort_unavailable_positions_and_ascii_tie_break() {
+    // CPU unavailable (-1.0) sorts first in Asc.
+    let cpu_unavail = make_explorer_proc(
+        10,
+        Some(1_000),
+        0,
+        "a.exe",
+        Field::Unavailable(UnavailableReason::AccessDenied),
+        AccessStatus::AccessDenied,
+    );
+    let cpu_zero = make_explorer_proc(
+        20,
+        Some(1_000),
+        0,
+        "b.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let by_cpu = by_id_from(vec![cpu_zero.clone(), cpu_unavail.clone()]);
+    let (cpu_rows, _) = project_explorer_rows(
+        &by_cpu,
+        "",
+        QuickFilter::All,
+        false,
+        SortColumn::Cpu,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert!(matches!(
+        &cpu_rows[0],
+        TableDisplayRow::Process { id, .. } if id == &cpu_unavail.key.id()
+    ));
+    assert!(matches!(
+        &cpu_rows[1],
+        TableDisplayRow::Process { id, .. } if id == &cpu_zero.key.id()
+    ));
+
+    // Memory unavailable (-1) sorts first in Asc; falls back to working_set_bytes.
+    let mut mem_unavail = cpu_unavail.clone();
+    mem_unavail.private_working_set_bytes = Field::Unavailable(UnavailableReason::AccessDenied);
+    mem_unavail.working_set_bytes = Field::Unavailable(UnavailableReason::AccessDenied);
+    let mut mem_fallback = cpu_zero.clone();
+    mem_fallback.private_working_set_bytes = Field::Unavailable(UnavailableReason::AccessDenied);
+    mem_fallback.working_set_bytes = Field::Available(512);
+    let by_mem = by_id_from(vec![mem_fallback.clone(), mem_unavail.clone()]);
+    let (mem_rows, _) = project_explorer_rows(
+        &by_mem,
+        "",
+        QuickFilter::All,
+        false,
+        SortColumn::Memory,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert!(matches!(
+        &mem_rows[0],
+        TableDisplayRow::Process { id, .. } if id == &mem_unavail.key.id()
+    ));
+    assert!(matches!(
+        &mem_rows[1],
+        TableDisplayRow::Process { id, .. } if id == &mem_fallback.key.id()
+    ));
+
+    // Missing creation_time_ms sorts as i64::MAX (last in Asc).
+    let no_start = make_explorer_proc(
+        10,
+        None,
+        0,
+        "nostart.exe",
+        Field::Available(0.0),
+        AccessStatus::AccessDenied,
+    );
+    let has_start = make_explorer_proc(
+        20,
+        Some(1_000),
+        0,
+        "started.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let by_start = by_id_from(vec![no_start.clone(), has_start.clone()]);
+    let (start_rows, _) = project_explorer_rows(
+        &by_start,
+        "",
+        QuickFilter::All,
+        false,
+        SortColumn::StartTime,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert!(matches!(
+        &start_rows[0],
+        TableDisplayRow::Process { id, .. } if id == &has_start.key.id()
+    ));
+    assert!(matches!(
+        &start_rows[1],
+        TableDisplayRow::Process { id, .. } if id == &no_start.key.id()
+    ));
+
+    // Name uses ASCII case-insensitive comparison with ascending PID tie-break even in Desc.
+    let upper_high_pid = make_explorer_proc(
+        300,
+        Some(1_000),
+        0,
+        "App.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let lower_low_pid = make_explorer_proc(
+        50,
+        Some(1_000),
+        0,
+        "app.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let zed = make_explorer_proc(
+        10,
+        Some(1_000),
+        0,
+        "zed.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let by_name = by_id_from(vec![
+        upper_high_pid.clone(),
+        lower_low_pid.clone(),
+        zed.clone(),
+    ]);
+    let (name_desc, _) = project_explorer_rows(
+        &by_name,
+        "",
+        QuickFilter::All,
+        false,
+        SortColumn::Name,
+        SortDirection::Desc,
+        &BTreeSet::new(),
+    );
+    assert!(matches!(
+        &name_desc[0],
+        TableDisplayRow::Process { id, .. } if id == &zed.key.id()
+    ));
+    assert!(matches!(
+        &name_desc[1],
+        TableDisplayRow::Process { id, .. } if id == &lower_low_pid.key.id()
+    ));
+    assert!(matches!(
+        &name_desc[2],
+        TableDisplayRow::Process { id, .. } if id == &upper_high_pid.key.id()
+    ));
+
+    assert_eq!(default_sort_direction(SortColumn::Name), SortDirection::Asc);
+    assert_eq!(default_sort_direction(SortColumn::Pid), SortDirection::Asc);
+    assert_eq!(default_sort_direction(SortColumn::Ppid), SortDirection::Asc);
+    assert_eq!(default_sort_direction(SortColumn::Cpu), SortDirection::Desc);
+    assert_eq!(
+        default_sort_direction(SortColumn::Memory),
+        SortDirection::Desc
+    );
+    assert_eq!(
+        default_sort_direction(SortColumn::StartTime),
+        SortDirection::Desc
+    );
+}
+
+#[test]
+fn explorer_pick_initial_selection_skips_system_and_denied() {
+    let idle = make_explorer_proc(
+        0,
+        Some(0),
+        0,
+        "System Idle Process",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let system = make_explorer_proc(
+        4,
+        Some(10),
+        0,
+        "System",
+        Field::Available(0.1),
+        AccessStatus::Accessible,
+    );
+    let denied = make_explorer_proc(
+        500,
+        Some(100),
+        4,
+        "csrss.exe",
+        Field::Unavailable(UnavailableReason::ProtectedProcess),
+        AccessStatus::AccessDenied,
+    );
+    let explorer = make_explorer_proc(
+        1200,
+        Some(200),
+        4,
+        "explorer.exe",
+        Field::Available(1.5),
+        AccessStatus::Accessible,
+    );
+
+    let to_row = |record: &ProcessRecord| TableDisplayRow::Process {
+        id: record.key.id(),
+        depth: 0,
+        has_children: false,
+        expanded: false,
+        record: record.clone(),
+    };
+
+    let rows = vec![
+        TableDisplayRow::Group {
+            id: ORPHAN_GROUP_ID.to_string(),
+            label: "Parent exited or unknown".to_string(),
+            count: 1,
+            expanded: true,
+        },
+        to_row(&idle),
+        to_row(&system),
+        to_row(&denied),
+        to_row(&explorer),
+    ];
+    assert_eq!(pick_initial_selection(&rows), Some(explorer.key));
+
+    // Falls back to first process row when no accessible pid > 4 exists.
+    let fallback_rows = vec![to_row(&idle), to_row(&denied)];
+    assert_eq!(pick_initial_selection(&fallback_rows), Some(idle.key));
+    assert_eq!(pick_initial_selection(&[]), None);
+}
+
+#[test]
+fn explorer_tree_depth_clamp_collapse_and_search_fields() {
+    // 13-node chain: root at depth 0, last node clamped at depth 10.
+    let mut chain = Vec::new();
+    for i in 0..13u32 {
+        let pid = 100 + i;
+        let ppid = if i == 0 { 0 } else { pid - 1 };
+        chain.push(make_explorer_proc(
+            pid,
+            Some(1_000 + i64::from(i) * 2_000),
+            ppid,
+            &format!("node-{i:02}.exe"),
+            Field::Available(0.0),
+            AccessStatus::Accessible,
+        ));
+    }
+    // Add an orphan so we also verify orphan group collapse.
+    let orphan = make_explorer_proc(
+        900,
+        Some(5_000),
+        9999,
+        "orphan.exe",
+        Field::Unavailable(UnavailableReason::AccessDenied),
+        AccessStatus::AccessDenied,
+    );
+    chain.push(orphan.clone());
+
+    let by_id = by_id_from(chain.clone());
+    let (rows, _) = project_explorer_rows(
+        &by_id,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert_eq!(rows.len(), 15);
+    assert!(matches!(
+        &rows[10],
+        TableDisplayRow::Process { depth: 10, .. }
+    ));
+    assert!(matches!(
+        &rows[11],
+        TableDisplayRow::Process { depth: 10, .. }
+    ));
+    assert!(matches!(
+        &rows[12],
+        TableDisplayRow::Process { depth: 10, .. }
+    ));
+
+    // Collapse node-01 (pid 101) and ORPHAN_GROUP_ID.
+    let collapsed = BTreeSet::from([chain[1].key.id(), ORPHAN_GROUP_ID.to_string()]);
+    let (collapsed_rows, counts) = project_explorer_rows(
+        &by_id,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &collapsed,
+    );
+    assert_eq!(
+        counts,
+        ExplorerCounts {
+            total_count: 14,
+            restricted_count: 1,
+        }
+    );
+    // Visible: node-00 (0), node-01 (1, collapsed), orphan group (0, collapsed).
+    assert_eq!(collapsed_rows.len(), 3);
+    assert!(matches!(
+        &collapsed_rows[1],
+        TableDisplayRow::Process {
+            has_children: true,
+            expanded: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &collapsed_rows[2],
+        TableDisplayRow::Group {
+            id,
+            count: 1,
+            expanded: false,
+            ..
+        } if id == ORPHAN_GROUP_ID
+    ));
+
+    // Search matches by image_path, pid, and ppid; QuickFilter::Protected keeps non-accessible.
+    let (by_path, _) = project_explorer_rows(
+        &by_id,
+        "c:\\orphan.exe",
+        QuickFilter::Protected,
+        true,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert_eq!(by_path.len(), 1);
+    assert!(matches!(
+        &by_path[0],
+        TableDisplayRow::Process { id, depth: 0, .. } if id == &orphan.key.id()
+    ));
+
+    let (by_ppid, _) = project_explorer_rows(
+        &by_id,
+        "9999",
+        QuickFilter::All,
+        false,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert_eq!(by_ppid.len(), 1);
+    assert!(matches!(
+        &by_ppid[0],
+        TableDisplayRow::Process { id, .. } if id == &orphan.key.id()
+    ));
+}
+
+#[test]
+fn explorer_tree_first_record_wins_for_duplicate_pid() {
+    // Two records with pid 200 in BTreeMap order: "200:1000" precedes "200:9000".
+    // Child started at 2000 with ppid 200: first-record-wins links to 200:1000 (valid),
+    // rather than 200:9000 (which would have falsely triggered PID reuse).
+    let older_parent = make_explorer_proc(
+        200,
+        Some(1_000),
+        0,
+        "older.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let newer_dup = make_explorer_proc(
+        200,
+        Some(9_000),
+        0,
+        "newer.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let child = make_explorer_proc(
+        300,
+        Some(2_000),
+        200,
+        "child.exe",
+        Field::Available(0.0),
+        AccessStatus::Accessible,
+    );
+    let by_id = by_id_from(vec![older_parent.clone(), newer_dup.clone(), child.clone()]);
+    let (rows, _) = project_explorer_rows(
+        &by_id,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::StartTime,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(
+        &rows[0],
+        TableDisplayRow::Process { id, depth: 0, has_children: true, .. }
+            if id == &older_parent.key.id()
+    ));
+    assert!(matches!(
+        &rows[1],
+        TableDisplayRow::Process { id, depth: 1, .. } if id == &child.key.id()
+    ));
+    assert!(matches!(
+        &rows[2],
+        TableDisplayRow::Process { id, depth: 0, has_children: false, .. }
+            if id == &newer_dup.key.id()
+    ));
 }
