@@ -643,32 +643,34 @@ fn render_table(
                 .header(HEADER_HEIGHT, |mut header| {
                     for col in COLUMNS {
                         let sort = (state.sort_column == col.key).then_some(state.sort_direction);
-                        header.col(|ui| {
-                            let resp = draw_header_button(ui, tokens, col, sort);
-                            annotate_table_header(&resp, col.label, sort);
-                            if resp.clicked() {
-                                if state.sort_column == col.key {
-                                    state.sort_direction = match state.sort_direction {
-                                        SortDirection::Asc => SortDirection::Desc,
-                                        SortDirection::Desc => SortDirection::Asc,
-                                    };
-                                } else {
-                                    state.sort_column = col.key;
-                                    state.sort_direction = default_sort_direction(col.key);
-                                }
-                                let dir_text = match state.sort_direction {
-                                    SortDirection::Asc => "ascending",
-                                    SortDirection::Desc => "descending",
-                                };
-                                action = ExplorerAction::Announce(format!(
-                                    "Sorted by {}, {dir_text}.",
-                                    col.label
-                                ));
-                                // Projection rebuild must run alongside sort update.
-                                // Keep announce message directly in state or trigger both?
-                                // Return ProjectionChanged after recording sort announcement in app!
-                            }
+                        let (_, col_resp) = header.col(|ui| {
+                            draw_header_button(ui, tokens, col, sort);
                         });
+                        let resp = if let Some(tip) = col.tooltip {
+                            col_resp.on_hover_text(tip)
+                        } else {
+                            col_resp
+                        };
+                        annotate_table_header(&resp, col.label, sort);
+                        if resp.clicked() {
+                            if state.sort_column == col.key {
+                                state.sort_direction = match state.sort_direction {
+                                    SortDirection::Asc => SortDirection::Desc,
+                                    SortDirection::Desc => SortDirection::Asc,
+                                };
+                            } else {
+                                state.sort_column = col.key;
+                                state.sort_direction = default_sort_direction(col.key);
+                            }
+                            let dir_text = match state.sort_direction {
+                                SortDirection::Asc => "ascending",
+                                SortDirection::Desc => "descending",
+                            };
+                            action = ExplorerAction::Announce(format!(
+                                "Sorted by {}, {dir_text}.",
+                                col.label
+                            ));
+                        }
                     }
                 })
                 .body(|body| {
@@ -703,9 +705,9 @@ fn draw_header_button(
     tokens: &ThemeTokens,
     col: &ColumnSpec,
     sort: Option<SortDirection>,
-) -> Response {
-    let size = ui.available_size();
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+) {
+    let rect = ui.max_rect();
+    let response = ui.response();
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let active = sort.is_some();
@@ -758,11 +760,6 @@ fn draw_header_button(
             draw_icon(ui.painter(), arrow_rect, icon, fg);
         }
     }
-    if let Some(tip) = col.tooltip {
-        response.on_hover_text(tip)
-    } else {
-        response
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,11 +783,10 @@ fn render_body_row(
             expanded,
         } => {
             let mut toggled = false;
-            row.col(|ui| {
-                let size = ui.available_size();
-                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            let (_, first_resp) = row.col(|ui| {
+                let rect = ui.max_rect();
                 if ui.is_rect_visible(rect) {
-                    let bg = if resp.hovered() {
+                    let bg = if ui.response().hovered() {
                         tokens.paper_hover
                     } else {
                         tokens.paper_2
@@ -854,22 +850,18 @@ fn render_body_row(
                         tokens.ink_2,
                     );
                 }
-                if resp.clicked() {
-                    toggled = true;
-                }
             });
-            for _ in 1..COLUMNS.len() {
-                row.col(|ui| {
-                    let size = ui.available_size();
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            toggled |= first_resp.clicked();
+            for col_idx in 1..COLUMNS.len() {
+                let (_, cell_resp) = row.col(|ui| {
+                    let rect = ui.max_rect();
                     if ui.is_rect_visible(rect) {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::ZERO, tokens.paper_2);
                     }
-                    if resp.clicked() {
-                        toggled = true;
-                    }
                 });
+                toggled |= cell_resp.clicked();
+                annotate_table_cell(&cell_resp, row_index, col_idx, "");
             }
 
             let row_resp = row.response();
@@ -882,8 +874,15 @@ fn render_body_row(
             );
             if toggled || row_resp.clicked() {
                 state.active_row_id = Some(id.clone());
-                toggle_group(&mut state.collapsed_groups, id);
-                action = ExplorerAction::ProjectionChanged;
+                let now_expanded = toggle_group(&mut state.collapsed_groups, id);
+                action = ExplorerAction::Announce(format!(
+                    "{} {label}.",
+                    if now_expanded {
+                        "Expanded"
+                    } else {
+                        "Collapsed"
+                    }
+                ));
             }
         }
         TableDisplayRow::Process {
@@ -912,9 +911,10 @@ fn render_body_row(
             let mut row_double_clicked = false;
 
             // Col 0: Name (+ tree guides, chevron, lock icon, masked hover tooltip)
-            row.col(|ui| {
-                let size = ui.available_size();
-                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            // TableRow::col already creates the cell Ui with Sense::click(); paint directly inside
+            // ui.max_rect() so no duplicate inner clickable AccessKit node overlaps the row.
+            let (_, name_resp) = row.col(|ui| {
+                let rect = ui.max_rect();
                 if ui.is_rect_visible(rect) {
                     let painter = ui.painter();
                     if selected {
@@ -1003,47 +1003,34 @@ fn render_body_row(
                         draw_icon(painter, lock_rect, IconName::Lock, tokens.unavailable);
                     }
                 }
-                let resp = resp.on_hover_text(if access_denied {
-                    format!(
-                        "{tooltip_text}\nLimited visibility — access denied or protected process"
-                    )
-                } else {
-                    tooltip_text
-                });
-                if resp.double_clicked() {
-                    row_double_clicked = true;
-                } else if resp.clicked() {
-                    row_clicked = true;
-                }
             });
+            let name_resp = name_resp.on_hover_text(if access_denied {
+                format!("{tooltip_text}\nLimited visibility — access denied or protected process")
+            } else {
+                tooltip_text
+            });
+            row_double_clicked |= name_resp.double_clicked();
+            row_clicked |= name_resp.clicked();
 
             // Col 1: PID
             let (_, pid_resp) = row.col(|ui| {
-                let (c_clicked, c_dbl) = draw_right_mono_cell(
-                    ui,
-                    &record.key.pid.to_string(),
-                    tokens.ink_3,
-                    tokens,
-                    None,
-                );
-                row_clicked |= c_clicked;
-                row_double_clicked |= c_dbl;
+                draw_right_mono_cell(ui, &record.key.pid.to_string(), tokens.ink_3, tokens);
             });
+            row_double_clicked |= pid_resp.double_clicked();
+            row_clicked |= pid_resp.clicked();
             annotate_table_cell(&pid_resp, row_index, 1, &record.key.pid.to_string());
 
             // Col 2: PPID
             let (_, ppid_resp) = row.col(|ui| {
-                let (c_clicked, c_dbl) =
-                    draw_right_mono_cell(ui, &record.ppid.to_string(), tokens.ink_3, tokens, None);
-                row_clicked |= c_clicked;
-                row_double_clicked |= c_dbl;
+                draw_right_mono_cell(ui, &record.ppid.to_string(), tokens.ink_3, tokens);
             });
+            row_double_clicked |= ppid_resp.double_clicked();
+            row_clicked |= ppid_resp.clicked();
             annotate_table_cell(&ppid_resp, row_index, 2, &record.ppid.to_string());
 
             // Col 3: CPU % with inline right-anchored bar (> 0.05%, high >= 20%)
             let (_, cpu_resp) = row.col(|ui| {
-                let size = ui.available_size();
-                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                let rect = ui.max_rect();
                 if ui.is_rect_visible(rect) {
                     if let Some(val) = cpu_val
                         && val > CPU_BAR_MIN_THRESHOLD
@@ -1084,13 +1071,10 @@ fn render_body_row(
                         tokens.ink,
                     );
                 }
-                let resp = resp.on_hover_text("CPU is per total logical capacity");
-                if resp.double_clicked() {
-                    row_double_clicked = true;
-                } else if resp.clicked() {
-                    row_clicked = true;
-                }
             });
+            let cpu_resp = cpu_resp.on_hover_text("CPU is per total logical capacity");
+            row_double_clicked |= cpu_resp.double_clicked();
+            row_clicked |= cpu_resp.clicked();
             annotate_table_cell(&cpu_resp, row_index, 3, &cpu_text);
 
             // Col 4: Memory
@@ -1099,20 +1083,19 @@ fn render_body_row(
                 Field::Unavailable(_) => "Working set",
             };
             let (_, mem_resp) = row.col(|ui| {
-                let (c_clicked, c_dbl) =
-                    draw_right_mono_cell(ui, &mem_text, tokens.ink, tokens, Some(mem_tip));
-                row_clicked |= c_clicked;
-                row_double_clicked |= c_dbl;
+                draw_right_mono_cell(ui, &mem_text, tokens.ink, tokens);
             });
+            let mem_resp = mem_resp.on_hover_text(mem_tip);
+            row_double_clicked |= mem_resp.double_clicked();
+            row_clicked |= mem_resp.clicked();
             annotate_table_cell(&mem_resp, row_index, 4, &mem_text);
 
             // Col 5: Start time
             let (_, start_resp) = row.col(|ui| {
-                let (c_clicked, c_dbl) =
-                    draw_right_mono_cell(ui, &start_text, tokens.ink_3, tokens, None);
-                row_clicked |= c_clicked;
-                row_double_clicked |= c_dbl;
+                draw_right_mono_cell(ui, &start_text, tokens.ink_3, tokens);
             });
+            row_double_clicked |= start_resp.double_clicked();
+            row_clicked |= start_resp.clicked();
             annotate_table_cell(&start_resp, row_index, 5, &start_text);
 
             let row_resp = row.response();
@@ -1148,15 +1131,8 @@ fn render_body_row(
     action
 }
 
-fn draw_right_mono_cell(
-    ui: &mut egui::Ui,
-    text: &str,
-    color: Color32,
-    tokens: &ThemeTokens,
-    tooltip: Option<&str>,
-) -> (bool, bool) {
-    let size = ui.available_size();
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+fn draw_right_mono_cell(ui: &mut egui::Ui, text: &str, color: Color32, tokens: &ThemeTokens) {
+    let rect = ui.max_rect();
     if ui.is_rect_visible(rect) {
         let galley =
             ui.painter()
@@ -1170,11 +1146,6 @@ fn draw_right_mono_cell(
             color,
         );
     }
-    let resp = match tooltip {
-        Some(tip) => resp.on_hover_text(tip),
-        None => resp,
-    };
-    (resp.clicked(), resp.double_clicked())
 }
 
 fn draw_toolbar_button(
@@ -1608,6 +1579,54 @@ mod tests {
             .filter(|(_, n)| n.role() == accesskit::Role::ColumnHeader)
             .count();
         assert_eq!(header_count, 6, "expected 6 ColumnHeader nodes");
+
+        let row_count = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == accesskit::Role::Row)
+            .count();
+        assert_eq!(row_count, 2, "expected 2 Row nodes");
+
+        let cell_count = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == accesskit::Role::Cell)
+            .count();
+        assert_eq!(
+            cell_count, 10,
+            "expected 5 annotated Cell nodes per row (cols 1..=5)"
+        );
+
+        // Verify there are no unlabeled duplicate clickable nodes nested under the table.
+        let table_node_id = update
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == accesskit::Role::Table && n.label() == Some("Running processes")
+            })
+            .map(|(id, _)| *id)
+            .expect("table node id");
+        let node_map: std::collections::HashMap<_, _> =
+            update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut stack = vec![table_node_id];
+        let mut unlabeled_clickable = Vec::new();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = node_map.get(&id) {
+                if id != table_node_id
+                    && node.supports_action(accesskit::Action::Click)
+                    && node.label().is_none_or(|l| l.is_empty())
+                {
+                    unlabeled_clickable.push((id, node.role()));
+                }
+                for &child_id in node.children() {
+                    stack.push(child_id);
+                }
+            }
+        }
+        assert!(
+            unlabeled_clickable.is_empty(),
+            "found unlabeled duplicate clickable nodes under table: {unlabeled_clickable:?}"
+        );
 
         let cpu_hdr = update
             .nodes

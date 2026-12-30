@@ -11,7 +11,7 @@ pub mod theme;
 pub mod views;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu;
@@ -203,6 +203,7 @@ fn create_inspector(mock_mode: bool) -> Arc<dyn SystemInspector> {
 }
 
 fn main() -> eframe::Result {
+    let process_started_at = Instant::now();
     let cli = parse_cli_args(std::env::args().skip(1));
     let settings_path = os::resolve_settings_path();
     let settings = persistence::load_from_path(&settings_path);
@@ -217,9 +218,15 @@ fn main() -> eframe::Result {
                 APP_TITLE,
                 options,
                 Box::new(move |cc| {
+                    let adapter_label = cc.wgpu_render_state.as_ref().map(|rs| {
+                        let info = rs.adapter.get_info();
+                        format!("{} ({:?}/{:?})", info.name, info.backend, info.device_type)
+                    });
                     Ok(Box::new(ProcessLensApp::new(
                         create_inspector(cli_clone.mock_mode),
                         policy.force_fallback_adapter,
+                        adapter_label,
+                        process_started_at,
                         settings_clone,
                         settings_path_clone,
                         cli_clone,

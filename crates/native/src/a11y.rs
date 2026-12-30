@@ -184,18 +184,25 @@ pub fn annotate_table_cell(
     });
 }
 
-/// Annotates a top-bar navigation tab with `Role::Tab`, selection state, and `aria-current=page`.
-pub fn annotate_nav_tab(response: &egui::Response, label: &str, active: bool) {
+/// Annotates a top-bar navigation tab with `Role::Tab`, selection state, enabled state, and `aria-current=page`.
+pub fn annotate_nav_tab(response: &egui::Response, label: &str, active: bool, enabled: bool) {
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(accesskit::Role::Tab);
         node.set_label(label);
-        node.set_selected(active);
-        if active {
-            node.set_aria_current(accesskit::AriaCurrent::Page);
+        if enabled {
+            node.set_selected(active);
+            if active {
+                node.set_aria_current(accesskit::AriaCurrent::Page);
+            } else {
+                node.clear_aria_current();
+            }
+            node.add_action(accesskit::Action::Click);
         } else {
+            node.set_selected(false);
             node.clear_aria_current();
+            node.set_disabled();
+            node.remove_action(accesskit::Action::Click);
         }
-        node.add_action(accesskit::Action::Click);
     });
 }
 

@@ -80,7 +80,12 @@ pub fn render_top_bar(
                     active_view == ActiveView::Explorer,
                     true,
                 );
-                annotate_nav_tab(&explorer_resp, "Explorer", active_view == ActiveView::Explorer);
+                annotate_nav_tab(
+                    &explorer_resp,
+                    "Explorer",
+                    active_view == ActiveView::Explorer,
+                    true,
+                );
                 if explorer_resp.clicked() {
                     action = TopBarAction::NavigateExplorer;
                 }
@@ -95,20 +100,28 @@ pub fn render_top_bar(
                     || "Select a process to open its Process Graph".to_string(),
                     |label| format!("Open Process Graph for {label}"),
                 );
-                let graph_resp = draw_nav_tab(
-                    ui,
-                    tokens,
-                    IconName::Map,
-                    &graph_text,
-                    active_view == ActiveView::Roadmap,
-                    graph_enabled,
-                )
-                .on_hover_text(graph_tooltip.clone())
-                .on_disabled_hover_text(graph_tooltip);
+                let graph_resp = ui
+                    .add_enabled_ui(graph_enabled, |ui| {
+                        draw_nav_tab(
+                            ui,
+                            tokens,
+                            IconName::Map,
+                            &graph_text,
+                            active_view == ActiveView::Roadmap,
+                            graph_enabled,
+                        )
+                    })
+                    .inner;
+                let graph_resp = if graph_enabled {
+                    graph_resp.on_hover_text(graph_tooltip)
+                } else {
+                    graph_resp.on_disabled_hover_text(graph_tooltip)
+                };
                 annotate_nav_tab(
                     &graph_resp,
                     &graph_text,
                     active_view == ActiveView::Roadmap,
+                    graph_enabled,
                 );
                 if graph_resp.clicked() && graph_enabled {
                     action = TopBarAction::NavigateRoadmap;
@@ -288,4 +301,82 @@ fn truncate_to_width(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -
     }
     out.push_str(ellipsis);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit;
+
+    use crate::theme::tokens_for;
+
+    use super::*;
+
+    #[test]
+    fn disabled_process_graph_tab_has_disabled_accesskit_semantics() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+
+        let mut out_disabled = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 60.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_top_bar(ui, &tokens, ActiveView::Explorer, None, None);
+            },
+        );
+        out_disabled.textures_delta.clear();
+        let update = out_disabled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let disabled_tab = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::Tab && n.label() == Some("Process Graph"))
+            .map(|(_, n)| n)
+            .expect("Process Graph tab node");
+        assert!(
+            disabled_tab.is_disabled(),
+            "disabled Process Graph tab must set is_disabled()"
+        );
+        assert!(
+            !disabled_tab.supports_action(accesskit::Action::Click),
+            "disabled Process Graph tab must not advertise Action::Click"
+        );
+
+        let mut out_enabled = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 60.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_top_bar(
+                    ui,
+                    &tokens,
+                    ActiveView::Explorer,
+                    Some("explorer.exe"),
+                    Some(4200),
+                );
+            },
+        );
+        out_enabled.textures_delta.clear();
+        let update = out_enabled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let enabled_tab = update
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == accesskit::Role::Tab && n.label() == Some("Graph: explorer.exe (4200)")
+            })
+            .map(|(_, n)| n)
+            .expect("enabled Process Graph tab node");
+        assert!(!enabled_tab.is_disabled());
+        assert!(enabled_tab.supports_action(accesskit::Action::Click));
+    }
 }

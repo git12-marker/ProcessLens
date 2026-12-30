@@ -133,6 +133,10 @@ fn live_pill(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) -> Response {
             tokens.reported,
         );
     }
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_label(text);
+    });
     response
 }
 

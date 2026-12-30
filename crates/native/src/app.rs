@@ -29,8 +29,10 @@ pub struct ProcessLensApp {
     backend: NativeBackend,
     settings_path: PathBuf,
     settings: AppSettings,
+    active_interval_ms: Option<u32>,
     paused: bool,
     use_warp: bool,
+    adapter_label: Option<String>,
     system_dark: bool,
     last_applied_dark: Option<bool>,
     last_applied_density: Option<DensitySetting>,
@@ -44,7 +46,8 @@ pub struct ProcessLensApp {
     last_error: Option<String>,
     needs_projection: bool,
     diagnostics_enabled: bool,
-    diagnostics_printed: bool,
+    first_frame_reported: bool,
+    exit_diagnostics_printed: bool,
     first_populated_frame_ms: Option<f64>,
     bench_exit_after: Option<Duration>,
     started_at: Instant,
@@ -52,9 +55,12 @@ pub struct ProcessLensApp {
 
 impl ProcessLensApp {
     /// Creates a new `ProcessLensApp`, loading static fonts and consuming the baseline snapshot.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         inspector: Arc<dyn SystemInspector>,
         use_warp: bool,
+        adapter_label: Option<String>,
+        process_started_at: Instant,
         settings: AppSettings,
         settings_path: PathBuf,
         cli: CliArgs,
@@ -64,6 +70,8 @@ impl ProcessLensApp {
         Self::new_with_wake(
             inspector,
             use_warp,
+            adapter_label,
+            process_started_at,
             settings,
             settings_path,
             cli,
@@ -72,16 +80,18 @@ impl ProcessLensApp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_wake(
         inspector: Arc<dyn SystemInspector>,
         use_warp: bool,
+        adapter_label: Option<String>,
+        process_started_at: Instant,
         settings: AppSettings,
         settings_path: PathBuf,
         cli: CliArgs,
         egui_ctx: egui::Context,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let started_at = Instant::now();
         load_windows_fonts(&egui_ctx);
         let system_dark = detect_system_dark_mode();
         let is_dark = resolve_is_dark(settings.theme, system_dark);
@@ -95,14 +105,17 @@ impl ProcessLensApp {
             wake,
         );
         let paused = settings.start_paused || settings.refresh_interval_ms.is_none();
+        let active_interval_ms = settings.refresh_interval_ms;
         let initial_density = settings.density;
 
         let mut app = Self {
             backend,
             settings_path,
             settings,
+            active_interval_ms,
             paused,
             use_warp,
+            adapter_label,
             system_dark,
             last_applied_dark: Some(is_dark),
             last_applied_density: Some(initial_density),
@@ -116,10 +129,11 @@ impl ProcessLensApp {
             last_error: None,
             needs_projection: false,
             diagnostics_enabled: cli.diagnostics,
-            diagnostics_printed: false,
+            first_frame_reported: false,
+            exit_diagnostics_printed: false,
             first_populated_frame_ms: None,
             bench_exit_after: cli.bench_exit_after,
-            started_at,
+            started_at: process_started_at,
         };
         app.consume_pending_snapshot(&egui_ctx);
         app
@@ -131,19 +145,24 @@ impl ProcessLensApp {
 
     /// Formats a structured single-line diagnostics summary for `--diagnostics` / benchmarks.
     pub fn diagnostics_summary(&self) -> String {
+        self.diagnostics_summary_with_phase("summary")
+    }
+
+    /// Formats a structured single-line diagnostics summary tagged with `phase`.
+    pub fn diagnostics_summary_with_phase(&self, phase: &str) -> String {
         let diag = self.backend.diagnostics();
         let cold_start_ms = self
             .first_populated_frame_ms
             .unwrap_or_else(|| self.started_at.elapsed().as_secs_f64() * 1_000.0);
-        let adapter = if self.use_warp {
+        let adapter = self.adapter_label.as_deref().unwrap_or(if self.use_warp {
             "WARP"
         } else if cfg!(windows) {
             "DX12"
         } else {
             "Vulkan"
-        };
+        });
         format!(
-            "ProcessLens diagnostics: cold_start_ms={cold_start_ms:.1} adapter={adapter} processes={} repaints={} ticks={} polls={} last_sample_us={} worker_skipped={}",
+            "ProcessLens diagnostics [{phase}]: cold_start_ms={cold_start_ms:.1} adapter=\"{adapter}\" processes={} repaints={} ticks={} polls={} last_sample_us={} worker_skipped={}",
             self.counts.total_count,
             diag.repaint_count.load(Ordering::Relaxed),
             diag.tick_count.load(Ordering::Relaxed),
@@ -208,7 +227,7 @@ impl ProcessLensApp {
                     &tokens,
                     self.counts.total_count,
                     self.paused,
-                    self.settings.refresh_interval_ms,
+                    self.active_interval_ms,
                     self.sampled_at_ms,
                     self.backend.capabilities().is_elevated,
                     self.settings.hide_sensitive_values,
@@ -239,7 +258,7 @@ impl ProcessLensApp {
                     &mut self.explorer,
                     &self.projected_rows,
                     self.counts,
-                    self.settings.refresh_interval_ms,
+                    self.active_interval_ms,
                     self.paused,
                     self.last_error.as_deref(),
                     self.settings.hide_sensitive_values,
@@ -254,18 +273,21 @@ impl ProcessLensApp {
 
         if self.first_populated_frame_ms.is_none() && self.counts.total_count > 0 {
             self.first_populated_frame_ms = Some(self.started_at.elapsed().as_secs_f64() * 1_000.0);
-            if self.diagnostics_enabled && !self.diagnostics_printed {
-                eprintln!("{}", self.diagnostics_summary());
-                self.diagnostics_printed = true;
+            if self.diagnostics_enabled && !self.first_frame_reported {
+                eprintln!(
+                    "{}",
+                    self.diagnostics_summary_with_phase("first_populated_frame")
+                );
+                self.first_frame_reported = true;
             }
         }
 
         if let Some(limit) = self.bench_exit_after {
             let elapsed = self.started_at.elapsed();
             if elapsed >= limit {
-                if self.diagnostics_enabled && !self.diagnostics_printed {
-                    eprintln!("{}", self.diagnostics_summary());
-                    self.diagnostics_printed = true;
+                if self.diagnostics_enabled && !self.exit_diagnostics_printed {
+                    eprintln!("{}", self.diagnostics_summary_with_phase("exit"));
+                    self.exit_diagnostics_printed = true;
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
@@ -366,6 +388,7 @@ impl ProcessLensApp {
             ExplorerAction::SetInterval(next_ms) => match next_ms {
                 Some(ms) => {
                     self.settings.refresh_interval_ms = Some(ms);
+                    self.active_interval_ms = Some(ms);
                     self.paused = false;
                     self.backend.set_monitoring(Some(ms), false);
                     self.persist_settings();
@@ -376,20 +399,25 @@ impl ProcessLensApp {
                 }
                 None => {
                     self.paused = true;
-                    self.backend
-                        .set_monitoring(self.settings.refresh_interval_ms, true);
+                    self.backend.set_monitoring(self.active_interval_ms, true);
                     self.announcer.announce("Monitoring paused.");
                 }
             },
             ExplorerAction::TogglePause => {
-                self.paused = !self.paused;
-                self.backend
-                    .set_monitoring(self.settings.refresh_interval_ms, self.paused);
-                self.announcer.announce(if self.paused {
-                    "Monitoring paused."
+                if self.paused {
+                    let resume_ms = self
+                        .active_interval_ms
+                        .or(self.settings.refresh_interval_ms)
+                        .unwrap_or(1_000);
+                    self.active_interval_ms = Some(resume_ms);
+                    self.paused = false;
+                    self.backend.set_monitoring(Some(resume_ms), false);
+                    self.announcer.announce("Monitoring resumed.");
                 } else {
-                    "Monitoring resumed."
-                });
+                    self.paused = true;
+                    self.backend.set_monitoring(self.active_interval_ms, true);
+                    self.announcer.announce("Monitoring paused.");
+                }
             }
             ExplorerAction::ManualRefresh | ExplorerAction::RetrySample => {
                 self.backend.trigger_manual_sample();
@@ -417,9 +445,9 @@ impl ProcessLensApp {
 
 impl Drop for ProcessLensApp {
     fn drop(&mut self) {
-        if self.diagnostics_enabled && !self.diagnostics_printed {
-            eprintln!("{}", self.diagnostics_summary());
-            self.diagnostics_printed = true;
+        if self.diagnostics_enabled && !self.exit_diagnostics_printed {
+            eprintln!("{}", self.diagnostics_summary_with_phase("exit"));
+            self.exit_diagnostics_printed = true;
         }
         self.backend.shutdown(Duration::from_millis(250));
     }
@@ -453,6 +481,8 @@ mod tests {
         let mut app = ProcessLensApp::new_with_wake(
             Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
             false,
+            None,
+            Instant::now(),
             settings,
             std::env::temp_dir().join("processlens_unused_settings_task8.json"),
             CliArgs::default(),
@@ -524,6 +554,83 @@ mod tests {
         assert!(
             app.diagnostics_summary().contains("cold_start_ms="),
             "expected structured diagnostics summary"
+        );
+    }
+
+    #[test]
+    fn app_resume_from_none_interval_uses_1000ms_without_mutating_settings() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let settings = AppSettings {
+            refresh_interval_ms: None,
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            Some("Intel Graphics (Dx12/IntegratedGpu)".to_string()),
+            Instant::now(),
+            settings,
+            std::env::temp_dir().join("processlens_unused_resume_none_task8.json"),
+            CliArgs {
+                diagnostics: true,
+                ..CliArgs::default()
+            },
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        assert!(app.paused);
+        assert_eq!(app.active_interval_ms, None);
+        assert_eq!(app.settings.refresh_interval_ms, None);
+
+        app.handle_explorer_action(ExplorerAction::TogglePause);
+        assert!(!app.paused);
+        assert_eq!(app.active_interval_ms, Some(1_000));
+        assert_eq!(
+            app.settings.refresh_interval_ms, None,
+            "persisted settings.refresh_interval_ms must remain None until user selects an interval"
+        );
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::ComboBox
+                    && n.label().is_some_and(|l| l.contains("Refresh 1 s"))
+            }),
+            "expected Explorer dropdown to reflect 1000 ms resume interval"
+        );
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Live · 1/s")),
+            "expected StatusBar to reflect Live · 1/s after resuming from None"
+        );
+        assert!(
+            app.diagnostics_summary_with_phase("exit")
+                .contains("adapter=\"Intel Graphics (Dx12/IntegratedGpu)\""),
+            "expected diagnostics summary to report real adapter metadata"
+        );
+        assert!(app.first_frame_reported);
+        assert!(
+            !app.exit_diagnostics_printed,
+            "first_populated_frame log must not suppress final exit summary"
         );
     }
 }
