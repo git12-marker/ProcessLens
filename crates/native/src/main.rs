@@ -1,15 +1,19 @@
 //! ProcessLens native desktop application (`egui` + `eframe` + `wgpu` DX12/WARP).
 
+pub mod backend;
 pub mod demo_mock;
 pub mod os;
 pub mod persistence;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu;
-use processlens_core::{AppSettings, Capabilities, SystemInspector};
+use processlens_core::{AppSettings, SystemInspector};
 
+use crate::backend::NativeBackend;
 use crate::demo_mock::DemoMockInspector;
 
 const APP_TITLE: &str = "ProcessLens";
@@ -143,36 +147,112 @@ pub fn build_native_options(use_warp: bool) -> eframe::NativeOptions {
     }
 }
 
+/// Parsed command-line flags for `processlens-native`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CliArgs {
+    pub mock_mode: bool,
+    pub diagnostics: bool,
+    pub bench_exit_after: Option<Duration>,
+}
+
+/// Parses ProcessLens CLI flags (`--mock`, `--demo`, `--diagnostics`,
+/// `--bench-exit-after <secs>` / `--bench-exit-after=<secs>`).
+pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> CliArgs {
+    let mut parsed = CliArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--mock" | "--demo" => parsed.mock_mode = true,
+            "--diagnostics" => parsed.diagnostics = true,
+            "--bench-exit-after" => {
+                if let Some(val) = iter.next() {
+                    parsed.bench_exit_after = parse_bench_secs(&val);
+                }
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--bench-exit-after=") {
+                    parsed.bench_exit_after = parse_bench_secs(val);
+                }
+            }
+        }
+    }
+    parsed
+}
+
+fn parse_bench_secs(raw: &str) -> Option<Duration> {
+    let secs = raw.parse::<f64>().ok()?;
+    Duration::try_from_secs_f64(secs).ok()
+}
+
 struct BootstrapApp {
-    capabilities: Capabilities,
+    backend: NativeBackend,
     process_count: usize,
     use_warp: bool,
     settings: AppSettings,
+    diagnostics_enabled: bool,
+    bench_exit_after: Option<Duration>,
+    started_at: Instant,
 }
 
 impl BootstrapApp {
-    fn new(inspector: Box<dyn SystemInspector>, use_warp: bool, settings: AppSettings) -> Self {
-        let capabilities = inspector.capabilities();
-        let process_count = inspector
-            .sample_processes()
-            .map(|rows| rows.len())
+    fn new(
+        inspector: Arc<dyn SystemInspector>,
+        use_warp: bool,
+        settings: AppSettings,
+        cli: CliArgs,
+        egui_ctx: egui::Context,
+    ) -> Self {
+        let wake_ctx = egui_ctx;
+        let backend = NativeBackend::new(
+            inspector,
+            settings.refresh_interval_ms,
+            settings.start_paused,
+            Arc::new(move || wake_ctx.request_repaint()),
+        );
+        let process_count = backend
+            .take_pending_snapshot()
+            .map(|update| update.rows.len())
             .unwrap_or(0);
         Self {
-            capabilities,
+            backend,
             process_count,
             use_warp,
             settings,
+            diagnostics_enabled: cli.diagnostics,
+            bench_exit_after: cli.bench_exit_after,
+            started_at: Instant::now(),
         }
+    }
+}
+
+impl Drop for BootstrapApp {
+    fn drop(&mut self) {
+        self.backend.shutdown(Duration::from_millis(250));
     }
 }
 
 impl eframe::App for BootstrapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(update) = self.backend.take_pending_snapshot() {
+            self.process_count = update.rows.len();
+        }
+        let diag = self.backend.diagnostics();
+        diag.repaint_count.fetch_add(1, Ordering::Relaxed);
+
+        if let Some(limit) = self.bench_exit_after {
+            let elapsed = self.started_at.elapsed();
+            if elapsed >= limit {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ui.ctx().request_repaint_after(limit - elapsed);
+            }
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading(APP_TITLE);
             ui.label(format!(
                 "Backend: {} | Adapter: {} | Processes sampled: {} | Theme: {:?}",
-                self.capabilities.platform,
+                self.backend.capabilities().platform,
                 if self.use_warp {
                     "WARP (software)"
                 } else {
@@ -181,26 +261,36 @@ impl eframe::App for BootstrapApp {
                 self.process_count,
                 self.settings.theme
             ));
+            if self.diagnostics_enabled {
+                ui.label(format!(
+                    "polls={} ticks={} sample_us={} skipped_jobs={} repaints={}",
+                    diag.poll_count.load(Ordering::Relaxed),
+                    diag.tick_count.load(Ordering::Relaxed),
+                    diag.last_sample_duration_us.load(Ordering::Relaxed),
+                    diag.worker_skipped_jobs.load(Ordering::Relaxed),
+                    diag.repaint_count.load(Ordering::Relaxed),
+                ));
+            }
         });
     }
 }
 
-fn create_inspector(demo_mode: bool) -> Box<dyn SystemInspector> {
-    if demo_mode {
-        return Box::new(DemoMockInspector::new());
+fn create_inspector(mock_mode: bool) -> Arc<dyn SystemInspector> {
+    if mock_mode {
+        return Arc::new(DemoMockInspector::new());
     }
     #[cfg(windows)]
     {
-        Box::new(processlens_windows::WindowsInspector::new())
+        Arc::new(processlens_windows::WindowsInspector::new())
     }
     #[cfg(not(windows))]
     {
-        Box::new(DemoMockInspector::new())
+        Arc::new(DemoMockInspector::new())
     }
 }
 
 fn main() -> eframe::Result {
-    let demo_mode = std::env::args().any(|arg| arg == "--demo");
+    let cli = parse_cli_args(std::env::args().skip(1));
     let settings_path = os::resolve_settings_path();
     let settings = persistence::load_from_path(&settings_path);
 
@@ -208,14 +298,17 @@ fn main() -> eframe::Result {
         |policy| {
             let options = build_native_options(policy.force_fallback_adapter);
             let settings_clone = settings.clone();
+            let cli_clone = cli.clone();
             eframe::run_native(
                 APP_TITLE,
                 options,
-                Box::new(move |_cc| {
+                Box::new(move |cc| {
                     Ok(Box::new(BootstrapApp::new(
-                        create_inspector(demo_mode),
+                        create_inspector(cli_clone.mock_mode),
                         policy.force_fallback_adapter,
                         settings_clone,
+                        cli_clone,
+                        cc.egui_ctx.clone(),
                     )))
                 }),
             )
@@ -361,5 +454,38 @@ mod tests {
         } else {
             panic!("expected WgpuSetup::CreateNew");
         }
+    }
+
+    #[test]
+    fn parse_cli_args_handles_mock_diagnostics_and_bench_exit() {
+        let parsed = parse_cli_args([
+            "--mock".to_string(),
+            "--diagnostics".to_string(),
+            "--bench-exit-after".to_string(),
+            "2.5".to_string(),
+        ]);
+        assert!(parsed.mock_mode);
+        assert!(parsed.diagnostics);
+        assert_eq!(parsed.bench_exit_after, Some(Duration::from_secs_f64(2.5)));
+
+        let eq_form = parse_cli_args(["--demo".to_string(), "--bench-exit-after=1.25".to_string()]);
+        assert!(eq_form.mock_mode);
+        assert!(!eq_form.diagnostics);
+        assert_eq!(
+            eq_form.bench_exit_after,
+            Some(Duration::from_secs_f64(1.25))
+        );
+
+        let invalid = parse_cli_args(["--bench-exit-after".to_string(), "-1".to_string()]);
+        assert_eq!(invalid.bench_exit_after, None);
+
+        let non_finite = parse_cli_args(["--bench-exit-after=NaN".to_string()]);
+        assert_eq!(non_finite.bench_exit_after, None);
+
+        let overflow = parse_cli_args(["--bench-exit-after=1e308".to_string()]);
+        assert_eq!(overflow.bench_exit_after, None);
+
+        let missing = parse_cli_args(["--bench-exit-after".to_string()]);
+        assert_eq!(missing.bench_exit_after, None);
     }
 }
