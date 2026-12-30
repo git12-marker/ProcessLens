@@ -7,8 +7,10 @@
 pub mod availability;
 pub mod detail;
 pub mod format;
+pub mod highlight;
 pub mod identity;
 pub mod inspector;
+pub mod layout;
 pub mod roadmap;
 pub mod settings;
 pub mod tree;
@@ -26,11 +28,19 @@ pub use format::{
     elevation_label, format_base_address, format_bytes, format_cpu, inference_label,
     signature_status_label, state_label, unavailable_text,
 };
+pub use highlight::{
+    RelationshipGraph, RelationshipHighlight, build_relationship_graph,
+    compute_relationship_highlight, resolve_highlight_anchor,
+};
 pub use identity::{
     AccessStatus, CPU_DELTA_DEADBAND, CpuTracker, MEMORY_DELTA_DEADBAND_BYTES, MetricDelta,
     ProcessKey, ProcessRecord, RemovedRow, SnapshotDiff, cpu_percent, diff_rows,
 };
 pub use inspector::{Capabilities, MockInspector, SystemInspector};
+pub use layout::{
+    GraphLayoutMode, LayoutBounds, LayoutColumns, LayoutEdge, LayoutFilters, LayoutNode,
+    LayoutNodeKind, LayoutOptions, LayoutRegion, LayoutResult, layout_constants, layout_roadmap,
+};
 pub use roadmap::{
     DEFAULT_ANCESTOR_DEPTH, DEFAULT_MAX_CHILDREN, HubKind, HubPreviewItem, HubState, LaunchFacts,
     MAX_HUB_PREVIEW_ITEMS, NodeKind, NodeRole, ResourceHub, RoadmapEdge, RoadmapError,
