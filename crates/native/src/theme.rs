@@ -720,6 +720,10 @@ pub fn state_chip(
         let text_pos = egui::pos2(cursor_x, rect.center().y - galley.size().y * 0.5);
         painter.galley(text_pos, galley, fg);
     }
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_label(text);
+    });
     response
 }
 

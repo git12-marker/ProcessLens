@@ -169,7 +169,15 @@ impl SelectionState {
     }
 
     /// Marks offline signature verification in flight for `key`.
+    ///
+    /// Clears `loading` on any other key because `NativeBackend` supersedes earlier
+    /// queued signature jobs under a single generation counter without emitting a response.
     pub fn begin_signature_request(&mut self, key: ProcessKey, request_gen: u64) {
+        for (existing_key, state) in &mut self.signatures {
+            if *existing_key != key {
+                state.loading = false;
+            }
+        }
         let entry = self.signatures.entry(key).or_default();
         entry.loading = true;
         entry.error = None;
@@ -1718,9 +1726,16 @@ mod tests {
                 .any(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Copy"))
         );
 
-        // Signature state is strictly isolated per ProcessKey even when PID matches.
+        // Signature state is strictly isolated per ProcessKey even when PID matches,
+        // and superseding k1 with k2 clears k1.loading so it never sticks on "Checking…".
         selection.begin_signature_request(k1, 1);
+        assert!(selection.signatures.get(&k1).unwrap().loading);
         selection.begin_signature_request(k2, 2);
+        assert!(
+            !selection.signatures.get(&k1).unwrap().loading,
+            "superseded signature request k1 must clear loading"
+        );
+        assert!(selection.signatures.get(&k2).unwrap().loading);
         let sig_k2 = SignatureInfo {
             status: SignatureStatus::EmbeddedVerified,
             signer: Field::Available("Signer K2".to_string()),
@@ -1741,7 +1756,7 @@ mod tests {
             selection.signatures.get(&k2).unwrap().info.as_ref(),
             Some(&sig_k2)
         );
-        // Stale gen for k1 is ignored.
+        // Stale gen for k1 is ignored and leaves k1 non-loading with no verdict/error.
         assert_eq!(
             selection.handle_signature_response(
                 99,
@@ -1750,7 +1765,41 @@ mod tests {
             ),
             None
         );
-        assert!(selection.signatures.get(&k1).unwrap().loading);
+        assert!(!selection.signatures.get(&k1).unwrap().loading);
+        assert!(selection.signatures.get(&k1).unwrap().info.is_none());
+        assert!(selection.signatures.get(&k1).unwrap().error.is_none());
+
+        // Parent relation and signature verdict state_chips expose AccessKit Role::Label text.
+        selection.begin_signature_request(k1, 3);
+        let sig_k1 = SignatureInfo {
+            status: SignatureStatus::EmbeddedVerified,
+            signer: Field::Available("Signer K1".to_string()),
+            subject: None,
+            issuer: None,
+            checked_at_ms: 1_700_000_010_000,
+            cache_only: true,
+            note: "Cached".to_string(),
+            technical_code: Some(0),
+        };
+        assert_eq!(
+            selection.handle_signature_response(3, k1, Ok(Field::Available(sig_k1))),
+            Some("Signature check completed.".to_string())
+        );
+        let (_, chip_out) = run_details_frame(&ctx, Some(&rec1), &selection, false, vec![]);
+        let chip_update = chip_out.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            chip_update.nodes.iter().any(|(_, n)| {
+                n.role() == accesskit::Role::Label && n.label() == Some("Reported by Windows")
+            }),
+            "expected parent relation state_chip with AccessKit Role::Label 'Reported by Windows'"
+        );
+        assert!(
+            chip_update.nodes.iter().any(|(_, n)| {
+                n.role() == accesskit::Role::Label
+                    && n.label() == Some("Signed (embedded) — Signer K1")
+            }),
+            "expected signature verdict state_chip with AccessKit Role::Label 'Signed (embedded) — Signer K1'"
+        );
 
         // Copied feedback expires after 1.6s.
         selection.copied_field = Some(CopiedField::CommandLine);

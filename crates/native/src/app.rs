@@ -554,7 +554,9 @@ impl ProcessLensApp {
             }
             ExplorerAction::OpenRoadmap(record) => {
                 let name = record.name.clone();
-                self.select_record(record);
+                if self.selection.selected_key != Some(record.key) {
+                    self.select_record(record);
+                }
                 self.announcer.announce(format!(
                     "Process Graph for {name} arrives in the next milestone."
                 ));
@@ -1046,5 +1048,72 @@ mod tests {
             creation_time_ms: Some(123),
         }));
         assert_eq!(app.selection.selected_key, before);
+    }
+
+    #[test]
+    fn open_roadmap_preserves_pinned_exit_state_and_detail() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            settings,
+            std::env::temp_dir().join("processlens_unused_task9_open_roadmap.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let initial_rec = app
+            .selection
+            .current_record(&app.records_by_id)
+            .expect("initial selected record")
+            .clone();
+        let detail = processlens_core::QuickDetail {
+            key: initial_rec.key,
+            observed_at_ms: 1_700_000_005_000,
+            image_path: initial_rec.image_path.clone(),
+            command_line: processlens_core::Field::Available("test.exe --flag".to_string()),
+            user: processlens_core::Field::Unavailable(
+                processlens_core::UnavailableReason::AccessDenied,
+            ),
+            session_id: processlens_core::Field::Available(1),
+            elevation: processlens_core::Field::Available(
+                processlens_core::ElevationLevel::Standard,
+            ),
+            parent_link: None,
+            signature: None,
+            file_metadata: processlens_core::Field::Unavailable(
+                processlens_core::UnavailableReason::AccessDenied,
+            ),
+            working_set_bytes: initial_rec.working_set_bytes.clone(),
+            private_working_set_bytes: initial_rec.private_working_set_bytes.clone(),
+            commit_bytes: processlens_core::Field::Available(42 * 1024 * 1024),
+        };
+        app.selection.detail = Some(detail.clone());
+        app.selection.detail_loading = false;
+        let gen_before = app.selection.detail_gen;
+
+        // Simulate exit of the selected process.
+        app.records_by_id.remove(&initial_rec.key.id());
+        let exit_ts = 1_700_000_010_000;
+        assert!(
+            app.selection
+                .handle_process_removed(&[initial_rec.key.id()], exit_ts)
+                .is_some()
+        );
+
+        app.handle_explorer_action(&ctx, ExplorerAction::OpenRoadmap(initial_rec.clone()));
+        assert_eq!(app.selection.exited_at_ms, Some(exit_ts));
+        assert_eq!(app.selection.pinned_record.as_ref(), Some(&initial_rec));
+        assert_eq!(app.selection.detail.as_ref(), Some(&detail));
+        assert!(!app.selection.detail_loading);
+        assert_eq!(app.selection.detail_gen, gen_before);
     }
 }
