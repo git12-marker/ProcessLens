@@ -48,21 +48,31 @@ pub fn adapter_request_config(use_warp: bool) -> AdapterRequestConfig {
     }
 }
 
+/// Returns `true` only when `err` originates from `wgpu` adapter, device, or surface init.
+pub fn is_wgpu_error(err: &eframe::Error) -> bool {
+    matches!(err, eframe::Error::Wgpu(_))
+}
+
 /// Attempts hardware adapter initialization first, explicitly retrying with
-/// `force_fallback_adapter = true` (WARP on Windows) if hardware init fails.
+/// `force_fallback_adapter = true` (WARP on Windows) only when `should_retry`
+/// returns `true` for the hardware error.
 pub fn run_with_adapter_fallback<T, E>(
     mut init: impl FnMut(AdapterRequestConfig) -> Result<T, E>,
+    should_retry: impl FnOnce(&E) -> bool,
+    on_fallback: impl FnOnce(&E),
 ) -> (Result<T, E>, Vec<AdapterAttempt>) {
     let mut attempts = Vec::new();
     let hw_cfg = adapter_request_config(false);
     match init(hw_cfg) {
         Ok(value) => (Ok(value), attempts),
-        Err(_) => {
+        Err(err) if should_retry(&err) => {
             attempts.push(AdapterAttempt::HardwareFailed);
             attempts.push(AdapterAttempt::WarpFallback);
+            on_fallback(&err);
             let warp_cfg = adapter_request_config(true);
             (init(warp_cfg), attempts)
         }
+        Err(err) => (Err(err), attempts),
     }
 }
 
@@ -194,21 +204,30 @@ fn main() -> eframe::Result {
     let settings_path = os::resolve_settings_path();
     let settings = persistence::load_from_path(&settings_path);
 
-    let (result, _attempts) = run_with_adapter_fallback(|policy| {
-        let options = build_native_options(policy.force_fallback_adapter);
-        let settings_clone = settings.clone();
-        eframe::run_native(
-            APP_TITLE,
-            options,
-            Box::new(move |_cc| {
-                Ok(Box::new(BootstrapApp::new(
-                    create_inspector(demo_mode),
-                    policy.force_fallback_adapter,
-                    settings_clone,
-                )))
-            }),
-        )
-    });
+    let (result, _attempts) = run_with_adapter_fallback(
+        |policy| {
+            let options = build_native_options(policy.force_fallback_adapter);
+            let settings_clone = settings.clone();
+            eframe::run_native(
+                APP_TITLE,
+                options,
+                Box::new(move |_cc| {
+                    Ok(Box::new(BootstrapApp::new(
+                        create_inspector(demo_mode),
+                        policy.force_fallback_adapter,
+                        settings_clone,
+                    )))
+                }),
+            )
+        },
+        is_wgpu_error,
+        |err| {
+            eprintln!(
+                "ProcessLens: hardware {} initialization failed ({err}); retrying with software WARP fallback.",
+                if cfg!(windows) { "DX12" } else { "wgpu" }
+            );
+        },
+    );
     result
 }
 
@@ -218,31 +237,56 @@ mod tests {
 
     #[test]
     fn wgpu_adapter_fallback_policy() {
+        use eframe::egui_wgpu::WgpuError;
+
+        let make_wgpu_err = |msg: &str| {
+            eframe::Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError(
+                msg.to_string(),
+            ))
+        };
+
         // Hardware succeeds -> no fallback attempted
         let mut seen = Vec::new();
-        let (res, attempts) = run_with_adapter_fallback(|cfg| {
-            seen.push(cfg);
-            Ok::<_, String>("hw-ok")
-        });
+        let mut fallback_logged = None;
+        let (res, attempts) = run_with_adapter_fallback(
+            |cfg| {
+                seen.push(cfg);
+                Ok::<_, eframe::Error>("hw-ok")
+            },
+            is_wgpu_error,
+            |err| fallback_logged = Some(err.to_string()),
+        );
         assert_eq!(res.unwrap(), "hw-ok");
         assert!(attempts.is_empty());
+        assert!(fallback_logged.is_none());
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].force_fallback_adapter);
 
-        // Hardware fails -> explicit retry with force_fallback_adapter = true
+        // WGPU error -> explicit retry with force_fallback_adapter = true and diagnostic emitted
         let mut seen_fallback = Vec::new();
-        let (res, attempts) = run_with_adapter_fallback(|cfg| {
-            seen_fallback.push(cfg);
-            if !cfg.force_fallback_adapter {
-                Err("dx12 hardware device lost".to_string())
-            } else {
-                Ok("warp-ok")
-            }
-        });
+        let mut fallback_logged = None;
+        let (res, attempts) = run_with_adapter_fallback(
+            |cfg| {
+                seen_fallback.push(cfg);
+                if !cfg.force_fallback_adapter {
+                    Err(make_wgpu_err("dx12 hardware device lost"))
+                } else {
+                    Ok("warp-ok")
+                }
+            },
+            is_wgpu_error,
+            |err| fallback_logged = Some(err.to_string()),
+        );
         assert_eq!(res.unwrap(), "warp-ok");
         assert_eq!(
             attempts,
             vec![AdapterAttempt::HardwareFailed, AdapterAttempt::WarpFallback]
+        );
+        assert!(
+            fallback_logged
+                .as_deref()
+                .is_some_and(|msg| msg.contains("dx12 hardware device lost")),
+            "expected fallback diagnostic with hardware error, got {fallback_logged:?}"
         );
         assert_eq!(seen_fallback.len(), 2);
         assert!(!seen_fallback[0].force_fallback_adapter);
@@ -254,10 +298,42 @@ mod tests {
             assert_eq!(seen_fallback[1].backends, wgpu::Backends::DX12);
         }
 
-        // Both fail -> returns WARP error and preserves attempt trace
-        let (res, attempts) =
-            run_with_adapter_fallback(|_cfg| Err::<(), _>("no adapter".to_string()));
-        assert_eq!(res.unwrap_err(), "no adapter");
+        // Non-WGPU error -> must NOT retry with WARP and must preserve original error
+        let mut seen_non_wgpu = Vec::new();
+        let mut non_wgpu_fallback_logged = false;
+        let (res, attempts) = run_with_adapter_fallback(
+            |cfg| {
+                seen_non_wgpu.push(cfg);
+                Err::<(), _>(eframe::Error::AppCreation("bad app init".into()))
+            },
+            is_wgpu_error,
+            |_err| non_wgpu_fallback_logged = true,
+        );
+        assert_eq!(seen_non_wgpu.len(), 1);
+        assert!(!seen_non_wgpu[0].force_fallback_adapter);
+        assert!(attempts.is_empty());
+        assert!(!non_wgpu_fallback_logged);
+        assert!(
+            matches!(res, Err(eframe::Error::AppCreation(_))),
+            "expected original AppCreation error without retry"
+        );
+
+        // Both fail on WGPU error -> returns WARP error and preserves attempt trace
+        let (res, attempts) = run_with_adapter_fallback(
+            |cfg| {
+                if !cfg.force_fallback_adapter {
+                    Err::<(), _>(make_wgpu_err("hw adapter failed"))
+                } else {
+                    Err(make_wgpu_err("no warp adapter"))
+                }
+            },
+            is_wgpu_error,
+            |_err| {},
+        );
+        assert!(
+            res.unwrap_err().to_string().contains("no warp adapter"),
+            "expected WARP error to be returned when both attempts fail"
+        );
         assert_eq!(
             attempts,
             vec![AdapterAttempt::HardwareFailed, AdapterAttempt::WarpFallback]
