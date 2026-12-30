@@ -1,21 +1,23 @@
 //! ProcessLens native desktop application (`egui` + `eframe` + `wgpu` DX12/WARP).
 
+pub mod a11y;
+pub mod app;
 pub mod backend;
 pub mod demo_mock;
 pub mod icons;
 pub mod os;
 pub mod persistence;
 pub mod theme;
+pub mod views;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu;
-use processlens_core::{AppSettings, SystemInspector};
+use processlens_core::SystemInspector;
 
-use crate::backend::NativeBackend;
+use crate::app::ProcessLensApp;
 use crate::demo_mock::DemoMockInspector;
 
 const APP_TITLE: &str = "ProcessLens";
@@ -186,97 +188,6 @@ fn parse_bench_secs(raw: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(secs).ok()
 }
 
-struct BootstrapApp {
-    backend: NativeBackend,
-    process_count: usize,
-    use_warp: bool,
-    settings: AppSettings,
-    diagnostics_enabled: bool,
-    bench_exit_after: Option<Duration>,
-    started_at: Instant,
-}
-
-impl BootstrapApp {
-    fn new(
-        inspector: Arc<dyn SystemInspector>,
-        use_warp: bool,
-        settings: AppSettings,
-        cli: CliArgs,
-        egui_ctx: egui::Context,
-    ) -> Self {
-        let wake_ctx = egui_ctx;
-        let backend = NativeBackend::new(
-            inspector,
-            settings.refresh_interval_ms,
-            settings.start_paused,
-            Arc::new(move || wake_ctx.request_repaint()),
-        );
-        let process_count = backend
-            .take_pending_snapshot()
-            .map(|update| update.rows.len())
-            .unwrap_or(0);
-        Self {
-            backend,
-            process_count,
-            use_warp,
-            settings,
-            diagnostics_enabled: cli.diagnostics,
-            bench_exit_after: cli.bench_exit_after,
-            started_at: Instant::now(),
-        }
-    }
-}
-
-impl Drop for BootstrapApp {
-    fn drop(&mut self) {
-        self.backend.shutdown(Duration::from_millis(250));
-    }
-}
-
-impl eframe::App for BootstrapApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Some(update) = self.backend.take_pending_snapshot() {
-            self.process_count = update.rows.len();
-        }
-        let diag = self.backend.diagnostics();
-        diag.repaint_count.fetch_add(1, Ordering::Relaxed);
-
-        if let Some(limit) = self.bench_exit_after {
-            let elapsed = self.started_at.elapsed();
-            if elapsed >= limit {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                ui.ctx().request_repaint_after(limit - elapsed);
-            }
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading(APP_TITLE);
-            ui.label(format!(
-                "Backend: {} | Adapter: {} | Processes sampled: {} | Theme: {:?}",
-                self.backend.capabilities().platform,
-                if self.use_warp {
-                    "WARP (software)"
-                } else {
-                    "Hardware DX12"
-                },
-                self.process_count,
-                self.settings.theme
-            ));
-            if self.diagnostics_enabled {
-                ui.label(format!(
-                    "polls={} ticks={} sample_us={} skipped_jobs={} repaints={}",
-                    diag.poll_count.load(Ordering::Relaxed),
-                    diag.tick_count.load(Ordering::Relaxed),
-                    diag.last_sample_duration_us.load(Ordering::Relaxed),
-                    diag.worker_skipped_jobs.load(Ordering::Relaxed),
-                    diag.repaint_count.load(Ordering::Relaxed),
-                ));
-            }
-        });
-    }
-}
-
 fn create_inspector(mock_mode: bool) -> Arc<dyn SystemInspector> {
     if mock_mode {
         return Arc::new(DemoMockInspector::new());
@@ -300,15 +211,17 @@ fn main() -> eframe::Result {
         |policy| {
             let options = build_native_options(policy.force_fallback_adapter);
             let settings_clone = settings.clone();
+            let settings_path_clone = settings_path.clone();
             let cli_clone = cli.clone();
             eframe::run_native(
                 APP_TITLE,
                 options,
                 Box::new(move |cc| {
-                    Ok(Box::new(BootstrapApp::new(
+                    Ok(Box::new(ProcessLensApp::new(
                         create_inspector(cli_clone.mock_mode),
                         policy.force_fallback_adapter,
                         settings_clone,
+                        settings_path_clone,
                         cli_clone,
                         cc.egui_ctx.clone(),
                     )))

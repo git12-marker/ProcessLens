@@ -1,0 +1,1637 @@
+//! Explorer toolbar and virtualized process table mirroring `ExplorerView.svelte` / `ProcessTable.svelte`.
+
+use std::collections::BTreeSet;
+
+use egui::{
+    Align, Color32, ComboBox, CornerRadius, FontId, Key, Layout, Margin, Rect, Response, Sense,
+    Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, pos2,
+};
+use egui_extras::{Column, TableBuilder, TableRow};
+use processlens_core::{
+    AccessStatus, DensitySetting, ExplorerCounts, Field, ProcessKey, ProcessRecord, QuickFilter,
+    SensitiveKind, SortColumn, SortDirection, TableDisplayRow, default_sort_direction,
+    format_bytes, format_cpu, mask_sensitive,
+};
+
+use crate::a11y::{
+    annotate_group_row, annotate_named_button, annotate_table_cell, annotate_table_container,
+    annotate_table_header, annotate_table_row, annotate_toggle_button, format_process_row_summary,
+};
+use crate::icons::{IconName, draw_icon};
+use crate::os::format_start_time_local;
+use crate::theme::{ThemeTokens, semibold_font, toolbar_chip};
+
+const STANDARD_INTERVALS_MS: &[u32] = &[500, 1_000, 2_000, 5_000];
+const HEADER_HEIGHT: f32 = 32.0;
+const CPU_BAR_MIN_THRESHOLD: f32 = 0.05;
+const CPU_BAR_HIGH_THRESHOLD: f32 = 20.0;
+const TREE_INDENT_STEP: f32 = 18.0;
+
+struct ColumnSpec {
+    key: SortColumn,
+    label: &'static str,
+    right_aligned: bool,
+    tooltip: Option<&'static str>,
+}
+
+const COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        key: SortColumn::Name,
+        label: "Name",
+        right_aligned: false,
+        tooltip: None,
+    },
+    ColumnSpec {
+        key: SortColumn::Pid,
+        label: "PID",
+        right_aligned: true,
+        tooltip: None,
+    },
+    ColumnSpec {
+        key: SortColumn::Ppid,
+        label: "PPID",
+        right_aligned: true,
+        tooltip: None,
+    },
+    ColumnSpec {
+        key: SortColumn::Cpu,
+        label: "CPU %",
+        right_aligned: true,
+        tooltip: Some(
+            "CPU is per total logical capacity; Task Manager’s overall CPU uses a different counter basis.",
+        ),
+    },
+    ColumnSpec {
+        key: SortColumn::Memory,
+        label: "Memory",
+        right_aligned: true,
+        tooltip: Some("Private working set (falls back to working set when unavailable)."),
+    },
+    ColumnSpec {
+        key: SortColumn::StartTime,
+        label: "Start time",
+        right_aligned: true,
+        tooltip: None,
+    },
+];
+
+/// Interactive state owned by the Explorer view across frames.
+#[derive(Debug, Clone)]
+pub struct ExplorerState {
+    pub search_query: String,
+    pub quick_filter: QuickFilter,
+    pub tree_mode: bool,
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+    pub collapsed_groups: BTreeSet<String>,
+    pub selected_key: Option<ProcessKey>,
+    pub active_row_id: Option<String>,
+    pub scroll_to_row: Option<usize>,
+    pub focus_search_requested: bool,
+}
+
+impl Default for ExplorerState {
+    fn default() -> Self {
+        Self {
+            search_query: String::new(),
+            quick_filter: QuickFilter::All,
+            tree_mode: false,
+            sort_column: SortColumn::Cpu,
+            sort_direction: SortDirection::Desc,
+            collapsed_groups: BTreeSet::new(),
+            selected_key: None,
+            active_row_id: None,
+            scroll_to_row: None,
+            focus_search_requested: false,
+        }
+    }
+}
+
+/// Event produced by the Explorer view for the owning application shell.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExplorerAction {
+    None,
+    ProjectionChanged,
+    SetInterval(Option<u32>),
+    TogglePause,
+    ManualRefresh,
+    RetrySample,
+    OpenRoadmap(ProcessRecord),
+    Announce(String),
+}
+
+/// Formats the refresh interval dropdown label, preserving custom values outside `{500, 1000, 2000, 5000}`.
+pub fn format_interval_label(interval_ms: Option<u32>, paused: bool) -> String {
+    if paused {
+        return "Paused".to_string();
+    }
+    let Some(ms) = interval_ms else {
+        return "Paused".to_string();
+    };
+    if ms.is_multiple_of(1_000) {
+        format!("Refresh {} s", ms / 1_000)
+    } else {
+        let secs = ms as f64 / 1_000.0;
+        let formatted = format!("{secs:.1}");
+        format!("Refresh {} s", formatted.trim_end_matches(".0"))
+    }
+}
+
+/// Returns the masked hover tooltip text for a process row.
+pub fn process_row_tooltip(record: &ProcessRecord, hide_sensitive: bool) -> String {
+    match &record.image_path {
+        Field::Available(path) => mask_sensitive(path, SensitiveKind::Path, hide_sensitive),
+        Field::Unavailable(_) => record.name.clone(),
+    }
+}
+
+/// Applies keyboard navigation (`ArrowUp`/`ArrowDown` skipping group rows, `Enter`/`Space` toggling groups).
+pub fn handle_explorer_key_nav(
+    state: &mut ExplorerState,
+    rows: &[TableDisplayRow],
+    tree_mode: bool,
+    key: Key,
+    ctrl_held: bool,
+) -> ExplorerAction {
+    if rows.is_empty() {
+        return ExplorerAction::None;
+    }
+
+    let current_idx = state
+        .active_row_id
+        .as_deref()
+        .and_then(|active_id| rows.iter().position(|r| row_id(r) == active_id))
+        .or_else(|| {
+            state.selected_key.as_ref().and_then(|sel| {
+                let sel_id = sel.id();
+                rows.iter().position(|r| row_id(r) == sel_id)
+            })
+        });
+
+    match key {
+        Key::ArrowDown => {
+            let start = current_idx.map_or(0, |i| (i + 1).min(rows.len() - 1));
+            let target = (start..rows.len())
+                .find(|&i| matches!(rows[i], TableDisplayRow::Process { .. }))
+                .or_else(|| {
+                    (0..=start)
+                        .rev()
+                        .find(|&i| matches!(rows[i], TableDisplayRow::Process { .. }))
+                });
+            if let Some(idx) = target
+                && let TableDisplayRow::Process { id, record, .. } = &rows[idx]
+            {
+                state.selected_key = Some(record.key);
+                state.active_row_id = Some(id.clone());
+                state.scroll_to_row = Some(idx);
+            }
+            ExplorerAction::None
+        }
+        Key::ArrowUp => {
+            let start = current_idx.map_or(0, |i| i.saturating_sub(1));
+            let target = (0..=start)
+                .rev()
+                .find(|&i| matches!(rows[i], TableDisplayRow::Process { .. }))
+                .or_else(|| {
+                    (start..rows.len())
+                        .find(|&i| matches!(rows[i], TableDisplayRow::Process { .. }))
+                });
+            if let Some(idx) = target
+                && let TableDisplayRow::Process { id, record, .. } = &rows[idx]
+            {
+                state.selected_key = Some(record.key);
+                state.active_row_id = Some(id.clone());
+                state.scroll_to_row = Some(idx);
+            }
+            ExplorerAction::None
+        }
+        Key::Enter | Key::Space => {
+            let Some(idx) = current_idx else {
+                return ExplorerAction::None;
+            };
+            match &rows[idx] {
+                TableDisplayRow::Group { id, label, .. } => {
+                    let expanded = toggle_group(&mut state.collapsed_groups, id);
+                    ExplorerAction::Announce(format!(
+                        "{} {label}.",
+                        if expanded { "Expanded" } else { "Collapsed" }
+                    ))
+                }
+                TableDisplayRow::Process {
+                    id,
+                    has_children,
+                    record,
+                    ..
+                } => {
+                    if key == Key::Enter && ctrl_held {
+                        ExplorerAction::OpenRoadmap(record.clone())
+                    } else if tree_mode && *has_children {
+                        toggle_group(&mut state.collapsed_groups, id);
+                        ExplorerAction::ProjectionChanged
+                    } else {
+                        state.selected_key = Some(record.key);
+                        state.active_row_id = Some(id.clone());
+                        ExplorerAction::None
+                    }
+                }
+            }
+        }
+        _ => ExplorerAction::None,
+    }
+}
+
+/// Renders the Explorer toolbar, optional tree-mode banner, and virtualized process table.
+#[allow(clippy::too_many_arguments)]
+pub fn render_explorer(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    density: DensitySetting,
+    state: &mut ExplorerState,
+    rows: &[TableDisplayRow],
+    counts: ExplorerCounts,
+    interval_ms: Option<u32>,
+    paused: bool,
+    error: Option<&str>,
+    hide_sensitive: bool,
+) -> ExplorerAction {
+    let mut action = ExplorerAction::None;
+    let effective_tree_mode = state.tree_mode && state.quick_filter == QuickFilter::All;
+
+    // Keyboard shortcuts when the search field (or another text input) does not own keyboard focus.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        let shortcut_action = handle_shortcuts(ui.ctx(), state, rows, effective_tree_mode);
+        if shortcut_action != ExplorerAction::None {
+            action = shortcut_action;
+        }
+    }
+
+    // Toolbar
+    let toolbar_action = render_toolbar(ui, tokens, state, counts, interval_ms, paused);
+    if action == ExplorerAction::None && toolbar_action != ExplorerAction::None {
+        action = toolbar_action;
+    }
+
+    // Tree mode informational strip
+    if effective_tree_mode {
+        egui::Frame::new()
+            .fill(tokens.paper_2)
+            .inner_margin(Margin::symmetric(tokens.space_3 as i8, 4))
+            .show(ui, |ui| {
+                let note_rect = ui.available_rect_before_wrap();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Tree mode — parent links verified using creation times in the same snapshot.",
+                        )
+                        .font(FontId::proportional(tokens.text_xs))
+                        .color(tokens.ink_3),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("Sorted inside each group")
+                                .font(FontId::proportional(tokens.text_xs))
+                                .color(tokens.ink_3),
+                        );
+                    });
+                });
+                let bottom = ui.min_rect().bottom();
+                ui.painter().hline(
+                    note_rect.x_range(),
+                    bottom,
+                    Stroke::new(1.0, tokens.rule),
+                );
+            });
+    }
+
+    // Empty / Error / Table body
+    if let Some(err) = error
+        && rows.is_empty()
+    {
+        if render_error_state(ui, tokens, err) {
+            return ExplorerAction::RetrySample;
+        }
+        return action;
+    }
+
+    if rows.is_empty() {
+        if render_empty_state(ui, tokens, &state.search_query) {
+            state.search_query.clear();
+            state.quick_filter = QuickFilter::All;
+            return ExplorerAction::ProjectionChanged;
+        }
+        return action;
+    }
+
+    let table_action = render_table(
+        ui,
+        tokens,
+        density,
+        state,
+        rows,
+        effective_tree_mode,
+        hide_sensitive,
+    );
+    if action == ExplorerAction::None && table_action != ExplorerAction::None {
+        action = table_action;
+    }
+
+    action
+}
+
+fn handle_shortcuts(
+    ctx: &egui::Context,
+    state: &mut ExplorerState,
+    rows: &[TableDisplayRow],
+    effective_tree_mode: bool,
+) -> ExplorerAction {
+    let (slash, ctrl_r, down, up, enter, space, ctrl_held) = ctx.input(|i| {
+        let ctrl = i.modifiers.ctrl || i.modifiers.command;
+        (
+            i.key_pressed(Key::Slash) && !ctrl && !i.modifiers.alt,
+            i.key_pressed(Key::R) && ctrl && !i.modifiers.alt,
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::Enter),
+            i.key_pressed(Key::Space),
+            ctrl,
+        )
+    });
+
+    if ctrl_r {
+        return ExplorerAction::TogglePause;
+    }
+    if slash {
+        state.focus_search_requested = true;
+        return ExplorerAction::None;
+    }
+    if down {
+        return handle_explorer_key_nav(
+            state,
+            rows,
+            effective_tree_mode,
+            Key::ArrowDown,
+            ctrl_held,
+        );
+    }
+    if up {
+        return handle_explorer_key_nav(state, rows, effective_tree_mode, Key::ArrowUp, ctrl_held);
+    }
+    if enter {
+        return handle_explorer_key_nav(state, rows, effective_tree_mode, Key::Enter, ctrl_held);
+    }
+    if space {
+        return handle_explorer_key_nav(state, rows, effective_tree_mode, Key::Space, ctrl_held);
+    }
+    ExplorerAction::None
+}
+
+fn render_toolbar(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    state: &mut ExplorerState,
+    counts: ExplorerCounts,
+    interval_ms: Option<u32>,
+    paused: bool,
+) -> ExplorerAction {
+    let mut action = ExplorerAction::None;
+
+    let frame = egui::Frame::new()
+        .fill(tokens.paper_2)
+        .inner_margin(Margin::symmetric(
+            tokens.space_3 as i8,
+            tokens.space_2 as i8,
+        ));
+    let frame_resp = frame.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(tokens.space_2, tokens.space_2);
+
+            // Search box
+            let search_w = (ui.available_width() * 0.28).clamp(210.0, 340.0);
+            let search_frame = egui::Frame::new()
+                .fill(tokens.paper)
+                .stroke(Stroke::new(1.0, tokens.rule))
+                .corner_radius(CornerRadius::same(tokens.radius_sm as u8))
+                .inner_margin(Margin::symmetric(8, 4));
+            search_frame.show(ui, |ui| {
+                ui.set_width(search_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    draw_icon(ui.painter(), icon_rect, IconName::Search, tokens.ink_3);
+
+                    let has_query = !state.search_query.is_empty();
+                    let edit_w =
+                        (ui.available_width() - if has_query { 22.0 } else { 0.0 }).max(80.0);
+                    let edit_resp = ui.add(
+                        TextEdit::singleline(&mut state.search_query)
+                            .desired_width(edit_w)
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::proportional(tokens.text_sm))
+                            .hint_text("Search name, PID, path… (/)"),
+                    );
+                    ui.ctx().accesskit_node_builder(edit_resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::SearchInput);
+                        node.set_label("Search processes");
+                    });
+                    if state.focus_search_requested {
+                        edit_resp.request_focus();
+                        state.focus_search_requested = false;
+                    }
+                    if edit_resp.changed() {
+                        action = ExplorerAction::ProjectionChanged;
+                    }
+
+                    if has_query {
+                        let (clear_rect, clear_resp) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                        let fg = if clear_resp.hovered() {
+                            tokens.ink
+                        } else {
+                            tokens.ink_3
+                        };
+                        draw_icon(
+                            ui.painter(),
+                            Rect::from_center_size(clear_rect.center(), Vec2::splat(12.0)),
+                            IconName::Close,
+                            fg,
+                        );
+                        annotate_named_button(&clear_resp, "Clear search");
+                        if clear_resp.on_hover_text("Clear search").clicked() {
+                            state.search_query.clear();
+                            action = ExplorerAction::ProjectionChanged;
+                        }
+                    }
+                });
+            });
+
+            // 4 Quick filter chips
+            let filters: [(QuickFilter, &str, Option<IconName>, Option<usize>); 4] = [
+                (QuickFilter::All, "All", None, Some(counts.total_count)),
+                (QuickFilter::ActiveCpu, "Active CPU", None, None),
+                (QuickFilter::Inspectable, "Inspectable", None, None),
+                (
+                    QuickFilter::Protected,
+                    "Protected",
+                    Some(IconName::Lock),
+                    (counts.restricted_count > 0).then_some(counts.restricted_count),
+                ),
+            ];
+            for (preset, label, icon, count) in filters {
+                let active = state.quick_filter == preset;
+                let resp = toolbar_chip(ui, tokens, icon, label, count, active);
+                annotate_toggle_button(&resp, label, active);
+                if resp.clicked() && !active {
+                    state.quick_filter = preset;
+                    action = ExplorerAction::ProjectionChanged;
+                }
+            }
+
+            // Right-aligned controls
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = tokens.space_2;
+
+                // Manual refresh icon button
+                let refresh_resp =
+                    draw_toolbar_icon_btn(ui, tokens, IconName::Refresh, "Sample once now");
+                annotate_named_button(&refresh_resp, "Refresh process list now");
+                if refresh_resp.clicked() {
+                    action = ExplorerAction::ManualRefresh;
+                }
+
+                // Pause / Resume button
+                let pause_label = if paused { "Resume" } else { "Pause" };
+                let pause_icon = if paused {
+                    IconName::Play
+                } else {
+                    IconName::Pause
+                };
+                let pause_tip = if paused {
+                    "Resume (Ctrl+R)"
+                } else {
+                    "Pause (Ctrl+R)"
+                };
+                let pause_a11y = if paused {
+                    "Resume live updates"
+                } else {
+                    "Pause live updates"
+                };
+                let pause_resp = draw_toolbar_button(ui, tokens, pause_icon, pause_label)
+                    .on_hover_text(pause_tip);
+                annotate_named_button(&pause_resp, pause_a11y);
+                if pause_resp.clicked() {
+                    action = ExplorerAction::TogglePause;
+                }
+
+                // Refresh interval dropdown (including custom value outside {500, 1000, 2000, 5000})
+                let selected_label = format_interval_label(interval_ms, paused);
+                let combo_resp = ComboBox::from_id_salt("refresh_interval")
+                    .width(124.0)
+                    .selected_text(selected_label.clone())
+                    .show_ui(ui, |ui| {
+                        for &ms in STANDARD_INTERVALS_MS {
+                            let is_selected = !paused && interval_ms == Some(ms);
+                            if ui
+                                .selectable_label(
+                                    is_selected,
+                                    format_interval_label(Some(ms), false),
+                                )
+                                .clicked()
+                            {
+                                action = ExplorerAction::SetInterval(Some(ms));
+                            }
+                        }
+                        if let Some(custom_ms) = interval_ms
+                            && !STANDARD_INTERVALS_MS.contains(&custom_ms)
+                        {
+                            let is_selected = !paused;
+                            if ui
+                                .selectable_label(
+                                    is_selected,
+                                    format_interval_label(Some(custom_ms), false),
+                                )
+                                .clicked()
+                            {
+                                action = ExplorerAction::SetInterval(Some(custom_ms));
+                            }
+                        }
+                        let is_paused_sel = paused || interval_ms.is_none();
+                        if ui.selectable_label(is_paused_sel, "Paused").clicked() {
+                            action = ExplorerAction::SetInterval(None);
+                        }
+                    })
+                    .response;
+                ui.ctx().accesskit_node_builder(combo_resp.id, |node| {
+                    node.set_role(egui::accesskit::Role::ComboBox);
+                    node.set_label(format!("Refresh interval, {selected_label}"));
+                });
+
+                // Tree mode checkbox
+                let tree_resp = ui.checkbox(&mut state.tree_mode, "Tree mode");
+                if tree_resp.changed() {
+                    action = ExplorerAction::ProjectionChanged;
+                }
+            });
+        });
+    });
+
+    let rect = frame_resp.response.rect;
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, tokens.rule),
+    );
+    action
+}
+
+fn render_table(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    density: DensitySetting,
+    state: &mut ExplorerState,
+    rows: &[TableDisplayRow],
+    effective_tree_mode: bool,
+    hide_sensitive: bool,
+) -> ExplorerAction {
+    let mut action = ExplorerAction::None;
+    let row_height = tokens.row_height(density);
+    let row_inner_height = (row_height - 1.0).max(20.0);
+
+    let table_scope = ui.scope_builder(
+        UiBuilder::new()
+            .id_salt("explorer_process_table_root")
+            .accessibility_role(egui::accesskit::Role::Table)
+            .accessibility_label("Running processes"),
+        |ui| {
+            let table_node_id = ui.unique_id();
+            annotate_table_container(
+                ui.ctx(),
+                table_node_id,
+                "Running processes",
+                rows.len(),
+                COLUMNS.len(),
+            );
+
+            ui.style_mut().visuals.table.striped = false;
+            ui.style_mut().visuals.table.header_fill = tokens.paper_2;
+            ui.style_mut().visuals.table.hovered_row_fill = Some(tokens.paper_hover);
+            ui.style_mut().visuals.table.selected_row_fill = Some(tokens.signal_soft);
+            ui.style_mut().visuals.table.row_stroke = Stroke::new(1.0, tokens.rule);
+            ui.style_mut().visuals.table.header_stroke = Stroke::new(1.0, tokens.rule);
+            ui.style_mut().visuals.table.column_stroke = Stroke::NONE;
+            ui.style_mut().visuals.table.outer_stroke = Stroke::NONE;
+            ui.style_mut().visuals.table.corner_radius = CornerRadius::ZERO;
+            ui.style_mut().visuals.table.cell_margin = Margin::ZERO;
+
+            let mut builder = TableBuilder::new(ui)
+                .id_salt("explorer_process_table")
+                .striped(false)
+                .resizable(false)
+                .sense(Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::remainder().at_least(220.0).clip(true))
+                .column(Column::exact(74.0).clip(true))
+                .column(Column::exact(74.0).clip(true))
+                .column(Column::exact(86.0).clip(true))
+                .column(Column::exact(96.0).clip(true))
+                .column(Column::exact(86.0).clip(true));
+
+            if let Some(target_row) = state.scroll_to_row.take() {
+                builder = builder.scroll_to_row(target_row, None);
+            }
+
+            builder
+                .header(HEADER_HEIGHT, |mut header| {
+                    for col in COLUMNS {
+                        let sort = (state.sort_column == col.key).then_some(state.sort_direction);
+                        header.col(|ui| {
+                            let resp = draw_header_button(ui, tokens, col, sort);
+                            annotate_table_header(&resp, col.label, sort);
+                            if resp.clicked() {
+                                if state.sort_column == col.key {
+                                    state.sort_direction = match state.sort_direction {
+                                        SortDirection::Asc => SortDirection::Desc,
+                                        SortDirection::Desc => SortDirection::Asc,
+                                    };
+                                } else {
+                                    state.sort_column = col.key;
+                                    state.sort_direction = default_sort_direction(col.key);
+                                }
+                                let dir_text = match state.sort_direction {
+                                    SortDirection::Asc => "ascending",
+                                    SortDirection::Desc => "descending",
+                                };
+                                action = ExplorerAction::Announce(format!(
+                                    "Sorted by {}, {dir_text}.",
+                                    col.label
+                                ));
+                                // Projection rebuild must run alongside sort update.
+                                // Keep announce message directly in state or trigger both?
+                                // Return ProjectionChanged after recording sort announcement in app!
+                            }
+                        });
+                    }
+                })
+                .body(|body| {
+                    let total_rows = rows.len();
+                    body.rows(row_inner_height, total_rows, |mut row| {
+                        let row_index = row.index();
+                        let display_row = &rows[row_index];
+                        let row_action = render_body_row(
+                            &mut row,
+                            tokens,
+                            state,
+                            display_row,
+                            row_index,
+                            total_rows,
+                            effective_tree_mode,
+                            hide_sensitive,
+                        );
+                        if action == ExplorerAction::None && row_action != ExplorerAction::None {
+                            action = row_action;
+                        }
+                    });
+                });
+        },
+    );
+    let _ = table_scope;
+
+    action
+}
+
+fn draw_header_button(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    col: &ColumnSpec,
+    sort: Option<SortDirection>,
+) -> Response {
+    let size = ui.available_size();
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let active = sort.is_some();
+        let bg = if hovered {
+            tokens.paper_hover
+        } else {
+            tokens.paper_2
+        };
+        let fg = if active {
+            tokens.signal
+        } else if hovered {
+            tokens.ink
+        } else {
+            tokens.ink_2
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(2.0, tokens.focus),
+                StrokeKind::Inside,
+            );
+        }
+
+        let font = semibold_font(tokens.text_xs);
+        let galley = ui.painter().layout_no_wrap(col.label.to_string(), font, fg);
+        let arrow_w = if sort.is_some() { 15.0 } else { 0.0 };
+        let content_w = galley.size().x + arrow_w;
+        let pad_x = 10.0;
+        let start_x = if col.right_aligned {
+            (rect.right() - pad_x - content_w).max(rect.left() + 4.0)
+        } else {
+            rect.left() + pad_x
+        };
+        ui.painter().galley(
+            pos2(start_x, rect.center().y - galley.size().y * 0.5),
+            galley.clone(),
+            fg,
+        );
+        if let Some(dir) = sort {
+            let icon = match dir {
+                SortDirection::Asc => IconName::ArrowUp,
+                SortDirection::Desc => IconName::ArrowDown,
+            };
+            let arrow_rect = Rect::from_center_size(
+                pos2(start_x + galley.size().x + 9.0, rect.center().y),
+                Vec2::splat(11.0),
+            );
+            draw_icon(ui.painter(), arrow_rect, icon, fg);
+        }
+    }
+    if let Some(tip) = col.tooltip {
+        response.on_hover_text(tip)
+    } else {
+        response
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_body_row(
+    row: &mut TableRow<'_, '_>,
+    tokens: &ThemeTokens,
+    state: &mut ExplorerState,
+    display_row: &TableDisplayRow,
+    row_index: usize,
+    total_rows: usize,
+    effective_tree_mode: bool,
+    hide_sensitive: bool,
+) -> ExplorerAction {
+    let mut action = ExplorerAction::None;
+
+    match display_row {
+        TableDisplayRow::Group {
+            id,
+            label,
+            count,
+            expanded,
+        } => {
+            let mut toggled = false;
+            row.col(|ui| {
+                let size = ui.available_size();
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let bg = if resp.hovered() {
+                        tokens.paper_hover
+                    } else {
+                        tokens.paper_2
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+                    let mut x = rect.left() + 10.0;
+                    let chev = if *expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    draw_icon(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(x + 6.5, rect.center().y), Vec2::splat(13.0)),
+                        chev,
+                        tokens.ink_3,
+                    );
+                    x += 20.0;
+                    draw_icon(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(x + 6.5, rect.center().y), Vec2::splat(13.0)),
+                        IconName::Help,
+                        tokens.ink_2,
+                    );
+                    x += 20.0;
+                    let galley = ui.painter().layout_no_wrap(
+                        label.clone(),
+                        semibold_font(tokens.text_sm),
+                        tokens.ink_2,
+                    );
+                    ui.painter().galley(
+                        pos2(x, rect.center().y - galley.size().y * 0.5),
+                        galley.clone(),
+                        tokens.ink_2,
+                    );
+                    x += galley.size().x + 8.0;
+
+                    let badge_text = count.to_string();
+                    let b_galley = ui.painter().layout_no_wrap(
+                        badge_text,
+                        FontId::monospace(10.5),
+                        tokens.ink_2,
+                    );
+                    let b_rect = Rect::from_min_size(
+                        pos2(x, rect.center().y - 9.0),
+                        Vec2::new(b_galley.size().x + 12.0, 18.0),
+                    );
+                    ui.painter().rect(
+                        b_rect,
+                        CornerRadius::same(9),
+                        tokens.paper_3,
+                        Stroke::new(1.0, tokens.rule),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            b_rect.left() + 6.0,
+                            b_rect.center().y - b_galley.size().y * 0.5,
+                        ),
+                        b_galley,
+                        tokens.ink_2,
+                    );
+                }
+                if resp.clicked() {
+                    toggled = true;
+                }
+            });
+            for _ in 1..COLUMNS.len() {
+                row.col(|ui| {
+                    let size = ui.available_size();
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::ZERO, tokens.paper_2);
+                    }
+                    if resp.clicked() {
+                        toggled = true;
+                    }
+                });
+            }
+
+            let row_resp = row.response();
+            annotate_group_row(
+                &row_resp,
+                row_index,
+                total_rows,
+                *expanded,
+                &format!("{label}, {count} processes"),
+            );
+            if toggled || row_resp.clicked() {
+                state.active_row_id = Some(id.clone());
+                toggle_group(&mut state.collapsed_groups, id);
+                action = ExplorerAction::ProjectionChanged;
+            }
+        }
+        TableDisplayRow::Process {
+            id,
+            depth,
+            has_children,
+            expanded,
+            record,
+        } => {
+            let selected = state.selected_key.as_ref().is_some_and(|k| k.id() == *id);
+            row.set_selected(selected);
+
+            let cpu_val = match record.cpu_percent {
+                Field::Available(v) if v.is_finite() => Some(v),
+                _ => None,
+            };
+            let mem_val = memory_bytes(record);
+            let cpu_text = format_cpu(cpu_val);
+            let mem_text = format_bytes(mem_val);
+            let start_text = format_start_time_local(record.key.creation_time_ms);
+            let access_denied = record.access == AccessStatus::AccessDenied;
+            let tooltip_text = process_row_tooltip(record, hide_sensitive);
+
+            let mut chevron_clicked = false;
+            let mut row_clicked = false;
+            let mut row_double_clicked = false;
+
+            // Col 0: Name (+ tree guides, chevron, lock icon, masked hover tooltip)
+            row.col(|ui| {
+                let size = ui.available_size();
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let painter = ui.painter();
+                    if selected {
+                        let accent =
+                            Rect::from_min_size(rect.left_top(), Vec2::new(2.0, rect.height()));
+                        painter.rect_filled(accent, CornerRadius::ZERO, tokens.signal);
+                    }
+
+                    if effective_tree_mode && *depth > 0 {
+                        for lvl in 0..*depth {
+                            let gx = rect.left() + 15.0 + lvl as f32 * TREE_INDENT_STEP;
+                            painter.vline(gx, rect.y_range(), Stroke::new(1.0, tokens.rule_strong));
+                        }
+                    }
+
+                    let mut x = rect.left() + 10.0 + *depth as f32 * TREE_INDENT_STEP;
+                    if effective_tree_mode {
+                        if *has_children {
+                            let chev_rect = Rect::from_center_size(
+                                pos2(x + 9.0, rect.center().y),
+                                Vec2::splat(18.0),
+                            );
+                            let chev_resp = ui.interact(
+                                chev_rect,
+                                ui.scope_id().with(("chev", id.as_str())),
+                                Sense::click(),
+                            );
+                            if chev_resp.hovered() {
+                                painter.rect_filled(
+                                    chev_rect,
+                                    CornerRadius::same(tokens.radius_xs as u8),
+                                    tokens.paper_3,
+                                );
+                            }
+                            let icon = if *expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            };
+                            draw_icon(
+                                painter,
+                                Rect::from_center_size(chev_rect.center(), Vec2::splat(13.0)),
+                                icon,
+                                if chev_resp.hovered() {
+                                    tokens.ink
+                                } else {
+                                    tokens.ink_3
+                                },
+                            );
+                            annotate_named_button(
+                                &chev_resp,
+                                &if *expanded {
+                                    format!("Collapse {}", record.name)
+                                } else {
+                                    format!("Expand {}", record.name)
+                                },
+                            );
+                            if chev_resp.clicked() {
+                                chevron_clicked = true;
+                            }
+                        }
+                        x += 22.0;
+                    }
+
+                    let lock_reserve = if access_denied { 22.0 } else { 0.0 };
+                    let name_max_w = (rect.right() - x - 10.0 - lock_reserve).max(20.0);
+                    let fg = if access_denied {
+                        tokens.ink_2
+                    } else {
+                        tokens.ink
+                    };
+                    let name_font = semibold_font(tokens.text_sm);
+                    let truncated = truncate_name(ui, &record.name, &name_font, name_max_w);
+                    let name_galley = painter.layout_no_wrap(truncated, name_font, fg);
+                    painter.galley(
+                        pos2(x, rect.center().y - name_galley.size().y * 0.5),
+                        name_galley.clone(),
+                        fg,
+                    );
+                    if access_denied {
+                        let lock_x = (x + name_galley.size().x + 8.0).min(rect.right() - 16.0);
+                        let lock_rect = Rect::from_center_size(
+                            pos2(lock_x, rect.center().y),
+                            Vec2::splat(12.0),
+                        );
+                        draw_icon(painter, lock_rect, IconName::Lock, tokens.unavailable);
+                    }
+                }
+                let resp = resp.on_hover_text(if access_denied {
+                    format!(
+                        "{tooltip_text}\nLimited visibility — access denied or protected process"
+                    )
+                } else {
+                    tooltip_text
+                });
+                if resp.double_clicked() {
+                    row_double_clicked = true;
+                } else if resp.clicked() {
+                    row_clicked = true;
+                }
+            });
+
+            // Col 1: PID
+            let (_, pid_resp) = row.col(|ui| {
+                let (c_clicked, c_dbl) = draw_right_mono_cell(
+                    ui,
+                    &record.key.pid.to_string(),
+                    tokens.ink_3,
+                    tokens,
+                    None,
+                );
+                row_clicked |= c_clicked;
+                row_double_clicked |= c_dbl;
+            });
+            annotate_table_cell(&pid_resp, row_index, 1, &record.key.pid.to_string());
+
+            // Col 2: PPID
+            let (_, ppid_resp) = row.col(|ui| {
+                let (c_clicked, c_dbl) =
+                    draw_right_mono_cell(ui, &record.ppid.to_string(), tokens.ink_3, tokens, None);
+                row_clicked |= c_clicked;
+                row_double_clicked |= c_dbl;
+            });
+            annotate_table_cell(&ppid_resp, row_index, 2, &record.ppid.to_string());
+
+            // Col 3: CPU % with inline right-anchored bar (> 0.05%, high >= 20%)
+            let (_, cpu_resp) = row.col(|ui| {
+                let size = ui.available_size();
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                if ui.is_rect_visible(rect) {
+                    if let Some(val) = cpu_val
+                        && val > CPU_BAR_MIN_THRESHOLD
+                    {
+                        let frac = (val / 100.0).clamp(0.0, 1.0);
+                        let bar_w = (rect.width() * frac).max(1.0);
+                        let bar_rect = Rect::from_min_max(
+                            pos2(rect.right() - bar_w, rect.top() + 2.0),
+                            pos2(rect.right(), rect.bottom() - 2.0),
+                        );
+                        let bar_fill = if val >= CPU_BAR_HIGH_THRESHOLD {
+                            tokens.cpu_bar_high
+                        } else {
+                            tokens.cpu_bar
+                        };
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            CornerRadius {
+                                nw: 2,
+                                sw: 2,
+                                ne: 0,
+                                se: 0,
+                            },
+                            bar_fill,
+                        );
+                    }
+                    let galley = ui.painter().layout_no_wrap(
+                        cpu_text.clone(),
+                        FontId::monospace(tokens.text_sm),
+                        tokens.ink,
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            rect.right() - 10.0 - galley.size().x,
+                            rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        tokens.ink,
+                    );
+                }
+                let resp = resp.on_hover_text("CPU is per total logical capacity");
+                if resp.double_clicked() {
+                    row_double_clicked = true;
+                } else if resp.clicked() {
+                    row_clicked = true;
+                }
+            });
+            annotate_table_cell(&cpu_resp, row_index, 3, &cpu_text);
+
+            // Col 4: Memory
+            let mem_tip = match record.private_working_set_bytes {
+                Field::Available(_) => "Private working set",
+                Field::Unavailable(_) => "Working set",
+            };
+            let (_, mem_resp) = row.col(|ui| {
+                let (c_clicked, c_dbl) =
+                    draw_right_mono_cell(ui, &mem_text, tokens.ink, tokens, Some(mem_tip));
+                row_clicked |= c_clicked;
+                row_double_clicked |= c_dbl;
+            });
+            annotate_table_cell(&mem_resp, row_index, 4, &mem_text);
+
+            // Col 5: Start time
+            let (_, start_resp) = row.col(|ui| {
+                let (c_clicked, c_dbl) =
+                    draw_right_mono_cell(ui, &start_text, tokens.ink_3, tokens, None);
+                row_clicked |= c_clicked;
+                row_double_clicked |= c_dbl;
+            });
+            annotate_table_cell(&start_resp, row_index, 5, &start_text);
+
+            let row_resp = row.response();
+            let summary = format_process_row_summary(
+                &record.name,
+                record.key.pid,
+                record.ppid,
+                &cpu_text,
+                &mem_text,
+                &start_text,
+                access_denied,
+                selected,
+            );
+            // TableRow::response() carries column 0's node ID, so patching it as Role::Row
+            // keeps the full readable process summary without overwriting it with Role::Cell.
+            annotate_table_row(&row_resp, row_index, total_rows, selected, &summary);
+
+            if chevron_clicked {
+                toggle_group(&mut state.collapsed_groups, id);
+                state.active_row_id = Some(id.clone());
+                action = ExplorerAction::ProjectionChanged;
+            } else if row_double_clicked {
+                state.selected_key = Some(record.key);
+                state.active_row_id = Some(id.clone());
+                action = ExplorerAction::OpenRoadmap(record.clone());
+            } else if row_clicked {
+                state.selected_key = Some(record.key);
+                state.active_row_id = Some(id.clone());
+            }
+        }
+    }
+
+    action
+}
+
+fn draw_right_mono_cell(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    tokens: &ThemeTokens,
+    tooltip: Option<&str>,
+) -> (bool, bool) {
+    let size = ui.available_size();
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text.to_string(), FontId::monospace(tokens.text_sm), color);
+        ui.painter().galley(
+            pos2(
+                rect.right() - 10.0 - galley.size().x,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            color,
+        );
+    }
+    let resp = match tooltip {
+        Some(tip) => resp.on_hover_text(tip),
+        None => resp,
+    };
+    (resp.clicked(), resp.double_clicked())
+}
+
+fn draw_toolbar_button(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    icon: IconName,
+    label: &str,
+) -> Response {
+    let font = semibold_font(tokens.text_sm);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tokens.ink);
+    let w = (10.0 + 13.0 + 6.0 + galley.size().x + 10.0).ceil();
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if hovered {
+            tokens.paper_hover
+        } else {
+            tokens.paper_3
+        };
+        let border = if hovered {
+            tokens.rule_strong
+        } else {
+            tokens.rule
+        };
+        let radius = CornerRadius::same(tokens.radius_sm as u8);
+        ui.painter().rect(
+            rect,
+            radius,
+            bg,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 16.5, rect.center().y), Vec2::splat(13.0));
+        draw_icon(ui.painter(), icon_rect, icon, tokens.ink);
+        ui.painter().galley(
+            pos2(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            tokens.ink,
+        );
+    }
+    resp
+}
+
+fn draw_toolbar_icon_btn(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    icon: IconName,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if hovered {
+            tokens.paper_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if hovered { tokens.ink } else { tokens.ink_2 };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(tokens.radius_sm as u8), bg);
+        draw_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+            icon,
+            fg,
+        );
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn render_error_state(ui: &mut egui::Ui, tokens: &ThemeTokens, error: &str) -> bool {
+    let mut retry = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(72.0);
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+        draw_icon(ui.painter(), icon_rect, IconName::Alert, tokens.danger);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("ProcessLens could not read the process list.")
+                .font(semibold_font(tokens.text_md))
+                .color(tokens.ink),
+        );
+        ui.label(
+            egui::RichText::new(error)
+                .font(FontId::proportional(tokens.text_sm))
+                .color(tokens.ink_2),
+        );
+        ui.add_space(8.0);
+        if ui.button("Try again").clicked() {
+            retry = true;
+        }
+    });
+    retry
+}
+
+fn render_empty_state(ui: &mut egui::Ui, tokens: &ThemeTokens, query: &str) -> bool {
+    let mut clear = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(72.0);
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+        draw_icon(ui.painter(), icon_rect, IconName::Search, tokens.ink_3);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("No processes match.")
+                .font(semibold_font(tokens.text_md))
+                .color(tokens.ink),
+        );
+        if !query.trim().is_empty() {
+            ui.label(
+                egui::RichText::new(format!("Nothing matched “{}”.", query.trim()))
+                    .font(FontId::proportional(tokens.text_sm))
+                    .color(tokens.ink_2),
+            );
+            ui.add_space(8.0);
+            if ui.button("Clear search").clicked() {
+                clear = true;
+            }
+        }
+    });
+    clear
+}
+
+fn toggle_group(collapsed: &mut BTreeSet<String>, id: &str) -> bool {
+    if collapsed.remove(id) {
+        true
+    } else {
+        collapsed.insert(id.to_string());
+        false
+    }
+}
+
+fn row_id(row: &TableDisplayRow) -> &str {
+    match row {
+        TableDisplayRow::Process { id, .. } | TableDisplayRow::Group { id, .. } => id.as_str(),
+    }
+}
+
+fn memory_bytes(record: &ProcessRecord) -> Option<u64> {
+    match record.private_working_set_bytes {
+        Field::Available(v) => Some(v),
+        Field::Unavailable(_) => match record.working_set_bytes {
+            Field::Available(v) => Some(v),
+            Field::Unavailable(_) => None,
+        },
+    }
+}
+
+fn truncate_name(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -> String {
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push_str(ellipsis);
+        if ui
+            .painter()
+            .layout_no_wrap(candidate, font.clone(), Color32::WHITE)
+            .size()
+            .x
+            > max_width
+        {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ellipsis);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit;
+    use processlens_core::{ORPHAN_GROUP_ID, UnavailableReason};
+
+    use crate::theme::tokens_for;
+
+    use super::*;
+
+    fn make_proc(pid: u32, ppid: u32, name: &str, path: &str, cpu: f32) -> ProcessRecord {
+        ProcessRecord {
+            key: ProcessKey {
+                pid,
+                creation_time_ms: Some(1_700_000_000_000 + i64::from(pid)),
+            },
+            ppid,
+            name: name.to_string(),
+            image_path: Field::Available(path.to_string()),
+            private_working_set_bytes: Field::Available(32 * 1024 * 1024),
+            working_set_bytes: Field::Available(48 * 1024 * 1024),
+            cpu_percent: Field::Available(cpu),
+            access: if pid == 4 {
+                AccessStatus::AccessDenied
+            } else {
+                AccessStatus::Accessible
+            },
+            identity_verified: pid != 4,
+            thread_count: 8,
+        }
+    }
+
+    #[test]
+    fn explorer_custom_interval_renders_in_dropdown_state() {
+        assert_eq!(format_interval_label(Some(10_000), false), "Refresh 10 s");
+        assert_eq!(format_interval_label(Some(500), false), "Refresh 0.5 s");
+        assert_eq!(format_interval_label(Some(1_000), false), "Refresh 1 s");
+        assert_eq!(format_interval_label(Some(2_000), false), "Refresh 2 s");
+        assert_eq!(format_interval_label(Some(5_000), false), "Refresh 5 s");
+        assert_eq!(format_interval_label(Some(10_000), true), "Paused");
+        assert_eq!(format_interval_label(None, false), "Paused");
+
+        // Verify the rendered ComboBox carries the custom label in AccessKit.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let mut state = ExplorerState::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    Vec2::new(1360.0, 880.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                render_explorer(
+                    ui,
+                    &tokens,
+                    DensitySetting::Compact,
+                    &mut state,
+                    &[],
+                    ExplorerCounts::default(),
+                    Some(10_000),
+                    false,
+                    None,
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == accesskit::Role::ComboBox
+                    && n.label().is_some_and(|l| l.contains("Refresh 10 s"))
+            }),
+            "expected ComboBox with 'Refresh 10 s' label in AccessKit tree"
+        );
+    }
+
+    #[test]
+    fn explorer_keyboard_skips_groups_and_toggles_collapse() {
+        let p1 = make_proc(100, 0, "init.exe", r"C:\Windows\init.exe", 1.2);
+        let p2 = make_proc(200, 9999, "orphan.exe", r"C:\Temp\orphan.exe", 2.5);
+        let rows = vec![
+            TableDisplayRow::Process {
+                id: p1.key.id(),
+                depth: 0,
+                has_children: false,
+                expanded: true,
+                record: p1.clone(),
+            },
+            TableDisplayRow::Group {
+                id: ORPHAN_GROUP_ID.to_string(),
+                label: "Parent exited or unknown".to_string(),
+                count: 1,
+                expanded: true,
+            },
+            TableDisplayRow::Process {
+                id: p2.key.id(),
+                depth: 1,
+                has_children: false,
+                expanded: true,
+                record: p2.clone(),
+            },
+        ];
+
+        let mut state = ExplorerState {
+            selected_key: Some(p1.key),
+            active_row_id: Some(p1.key.id()),
+            tree_mode: true,
+            ..Default::default()
+        };
+
+        handle_explorer_key_nav(&mut state, &rows, true, Key::ArrowDown, false);
+        assert_eq!(
+            state.selected_key,
+            Some(p2.key),
+            "ArrowDown must skip group row"
+        );
+        assert_eq!(state.scroll_to_row, Some(2));
+
+        handle_explorer_key_nav(&mut state, &rows, true, Key::ArrowUp, false);
+        assert_eq!(
+            state.selected_key,
+            Some(p1.key),
+            "ArrowUp must skip group row"
+        );
+        assert_eq!(state.scroll_to_row, Some(0));
+
+        // Focusing a group row and pressing Enter/Space toggles collapse and announces state.
+        state.active_row_id = Some(ORPHAN_GROUP_ID.to_string());
+        assert_eq!(
+            handle_explorer_key_nav(&mut state, &rows, true, Key::Enter, false),
+            ExplorerAction::Announce("Collapsed Parent exited or unknown.".to_string())
+        );
+        assert!(state.collapsed_groups.contains(ORPHAN_GROUP_ID));
+        assert_eq!(
+            handle_explorer_key_nav(&mut state, &rows, true, Key::Space, false),
+            ExplorerAction::Announce("Expanded Parent exited or unknown.".to_string())
+        );
+        assert!(!state.collapsed_groups.contains(ORPHAN_GROUP_ID));
+    }
+
+    #[test]
+    fn explorer_masked_tooltip_hides_full_path() {
+        let proc_rec = make_proc(
+            300,
+            4,
+            "secret.exe",
+            r"C:\Users\alice\Private\secret.exe",
+            4.2,
+        );
+        assert_eq!(
+            process_row_tooltip(&proc_rec, false),
+            r"C:\Users\alice\Private\secret.exe"
+        );
+        assert_eq!(process_row_tooltip(&proc_rec, true), r"…\secret.exe");
+
+        let denied = ProcessRecord {
+            image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+            ..proc_rec
+        };
+        assert_eq!(process_row_tooltip(&denied, true), "secret.exe");
+    }
+
+    #[test]
+    fn explorer_table_emits_accesskit_table_headers_and_rows() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let p1 = make_proc(100, 4, "explorer.exe", r"C:\Windows\explorer.exe", 24.5);
+        let p2 = make_proc(4, 0, "System", "", 0.3);
+        let rows = vec![
+            TableDisplayRow::Process {
+                id: p1.key.id(),
+                depth: 0,
+                has_children: false,
+                expanded: true,
+                record: p1.clone(),
+            },
+            TableDisplayRow::Process {
+                id: p2.key.id(),
+                depth: 0,
+                has_children: false,
+                expanded: true,
+                record: p2,
+            },
+        ];
+        let mut state = ExplorerState {
+            selected_key: Some(p1.key),
+            active_row_id: Some(p1.key.id()),
+            ..Default::default()
+        };
+
+        let run_frame = |ctx: &egui::Context, state: &mut ExplorerState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        Vec2::new(1360.0, 880.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_explorer(
+                        ui,
+                        &tokens,
+                        DensitySetting::Compact,
+                        state,
+                        &rows,
+                        ExplorerCounts {
+                            total_count: 2,
+                            restricted_count: 1,
+                        },
+                        Some(1_000),
+                        false,
+                        None,
+                        true,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // First pass sizes table columns; second pass has settled widths and full visible rows.
+        let _ = run_frame(&ctx, &mut state);
+        let out = run_frame(&ctx, &mut state);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == accesskit::Role::Table
+                    && n.label() == Some("Running processes")
+                    && n.row_count() == Some(2)
+                    && n.column_count() == Some(6)
+            }),
+            "expected Table node with row_count=2, column_count=6"
+        );
+        let header_count = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == accesskit::Role::ColumnHeader)
+            .count();
+        assert_eq!(header_count, 6, "expected 6 ColumnHeader nodes");
+
+        let cpu_hdr = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::ColumnHeader && n.label() == Some("CPU %"))
+            .map(|(_, n)| n)
+            .expect("CPU % header");
+        assert_eq!(
+            cpu_hdr.sort_direction(),
+            Some(accesskit::SortDirection::Descending)
+        );
+
+        let selected_row = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::Row && n.is_selected() == Some(true))
+            .map(|(_, n)| n)
+            .expect("selected Row node");
+        let summary = selected_row.label().expect("row summary");
+        for token in ["explorer.exe", "100", "4", "24.5%"] {
+            assert!(
+                summary.contains(token),
+                "expected row summary '{summary}' to contain '{token}'"
+            );
+        }
+    }
+}
