@@ -2,8 +2,10 @@
 
 pub mod backend;
 pub mod demo_mock;
+pub mod icons;
 pub mod os;
 pub mod persistence;
+pub mod theme;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
