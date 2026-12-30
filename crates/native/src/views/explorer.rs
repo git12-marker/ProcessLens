@@ -101,6 +101,7 @@ pub struct ExplorerState {
     pub active_row_id: Option<String>,
     pub scroll_to_row: Option<usize>,
     pub focus_search_requested: bool,
+    pub search_input_id: Option<egui::Id>,
     pub detail_width: f32,
     pub resizer_drag_start: Option<(f32, f32)>,
 }
@@ -118,6 +119,7 @@ impl Default for ExplorerState {
             active_row_id: None,
             scroll_to_row: None,
             focus_search_requested: false,
+            search_input_id: None,
             detail_width: DEFAULT_DETAIL_WIDTH,
             resizer_drag_start: None,
         }
@@ -316,7 +318,7 @@ pub fn render_explorer(
     let text_input_focused = ui.ctx().text_edit_focused();
     let popup_open = ui.ctx().any_popup_open();
     let any_widget_focused = ui.ctx().memory(|m| m.focused().is_some());
-    if !text_input_focused {
+    if !text_input_focused && !crate::shortcuts::is_modal_open(ui.ctx()) {
         let shortcut_action = handle_shortcuts(
             ui.ctx(),
             state,
@@ -556,8 +558,10 @@ fn handle_shortcuts(
             {
                 let ctrl = modifiers.ctrl || modifiers.command;
                 match key {
-                    Key::Slash if !ctrl && !modifiers.alt => slash = true,
-                    Key::R if ctrl && !modifiers.alt => ctrl_r = true,
+                    Key::Slash if !ctrl && !modifiers.alt && !modifiers.shift && !popup_open => {
+                        slash = true;
+                    }
+                    Key::R if ctrl && !modifiers.alt && !popup_open => ctrl_r = true,
                     Key::ArrowDown => down = true,
                     Key::ArrowUp => up = true,
                     Key::Enter => {
@@ -716,6 +720,7 @@ fn render_toolbar_left(
                 node.set_role(egui::accesskit::Role::SearchInput);
                 node.set_label("Search processes");
             });
+            state.search_input_id = Some(edit_resp.id);
             if state.focus_search_requested {
                 edit_resp.request_focus();
                 state.focus_search_requested = false;

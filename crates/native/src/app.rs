@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use egui::Margin;
 use processlens_core::{
-    AppSettings, DensitySetting, ExplorerCounts, ProcessKey, ProcessRecord, SystemInspector,
-    TableDisplayRow, ThemeSetting, TimestampMs, WhyTarget, apply_diff_to_map,
-    pick_initial_selection, project_explorer_rows,
+    AppSettings, DensitySetting, ExplorerCounts, ProcessKey, ProcessRecord, RemovedRow,
+    RoadmapMode, SnapshotDiff, SystemInspector, TableDisplayRow, ThemeSetting, TimestampMs,
+    WhyTarget, apply_diff_to_map, apply_tick_to_roadmap, get_node_by_id, pick_initial_selection,
+    project_explorer_rows,
 };
 
 use crate::CliArgs;
@@ -20,13 +21,20 @@ use crate::os::{
     ClipboardWriter, SystemClipboard, copy_with_feedback, detect_os_reduced_motion,
     detect_system_dark_mode, format_time_local,
 };
-use crate::persistence::save_to_path;
+use crate::persistence::{reset_at_path, save_to_path};
+use crate::shortcuts::{
+    ShortcutAction, ShortcutContext, route_escape, route_shortcut, set_modal_open,
+};
 use crate::theme::{
     apply_theme, ensure_unicode_fallback, load_windows_fonts, resolve_is_dark, tokens_for,
 };
 use crate::views::explorer::{ExplorerAction, ExplorerState, render_explorer};
 use crate::views::explorer_details::{COPIED_FEEDBACK_SECS, CopiedField, SelectionState};
 use crate::views::graph_inspector::INSPECTOR_COPIED_FEEDBACK_SECS;
+use crate::views::overlays::{
+    GlossaryDrawerState, SettingsModalAction, SettingsTransaction, render_glossary_drawer,
+    render_settings_modal, render_shortcuts_modal, render_why_modal,
+};
 use crate::views::process_graph::{ProcessGraphAction, ProcessGraphState, render_process_graph};
 use crate::views::status_bar::render_status_bar;
 use crate::views::top_bar::{ActiveView, TopBarAction, render_top_bar};
@@ -50,6 +58,14 @@ pub struct ProcessLensApp {
     selection: SelectionState,
     process_graph: ProcessGraphState,
     why_target: Option<WhyTarget>,
+    why_focus_init: bool,
+    why_return_focus_id: Option<egui::Id>,
+    settings_tx: Option<SettingsTransaction>,
+    glossary_open: bool,
+    glossary_state: GlossaryDrawerState,
+    shortcuts_open: bool,
+    shortcuts_focus_init: bool,
+    last_focused_id: Option<egui::Id>,
     announcer: Announcer,
     records_by_id: BTreeMap<String, ProcessRecord>,
     projected_rows: Vec<TableDisplayRow>,
@@ -142,6 +158,14 @@ impl ProcessLensApp {
             selection: SelectionState::default(),
             process_graph: ProcessGraphState::default(),
             why_target: None,
+            why_focus_init: false,
+            why_return_focus_id: None,
+            settings_tx: None,
+            glossary_open: false,
+            glossary_state: GlossaryDrawerState::default(),
+            shortcuts_open: false,
+            shortcuts_focus_init: false,
+            last_focused_id: None,
             announcer: Announcer::new(),
             records_by_id: BTreeMap::new(),
             projected_rows: Vec::new(),
@@ -175,6 +199,535 @@ impl ProcessLensApp {
     /// Returns the active `Why?` evidence target queued for the provenance modal.
     pub fn why_target(&self) -> Option<&WhyTarget> {
         self.why_target.as_ref()
+    }
+
+    /// Returns whether any modal dialog or drawer is currently open.
+    pub fn any_overlay_open(&self) -> bool {
+        self.why_target.is_some()
+            || self.settings_tx.is_some()
+            || self.glossary_open
+            || self.shortcuts_open
+    }
+
+    /// Opens the transactional `SettingsModal` without touching disk.
+    pub fn open_settings(&mut self, ctx: &egui::Context) {
+        self.why_target = None;
+        self.why_focus_init = false;
+        self.glossary_open = false;
+        self.glossary_state.focus_initialized = false;
+        self.shortcuts_open = false;
+        self.shortcuts_focus_init = false;
+        self.settings_tx = Some(SettingsTransaction::begin(&self.settings));
+        ctx.request_repaint();
+    }
+
+    /// Opens the right-side `GlossaryDrawer`.
+    pub fn open_glossary(&mut self, ctx: &egui::Context) {
+        self.why_target = None;
+        self.why_focus_init = false;
+        if let Some(tx) = self.settings_tx.take() {
+            self.settings = tx.cancel();
+            self.sync_theme_immediately(ctx);
+        }
+        self.shortcuts_open = false;
+        self.shortcuts_focus_init = false;
+        self.glossary_open = true;
+        self.glossary_state.focus_initialized = false;
+        ctx.request_repaint();
+    }
+
+    /// Opens the `Keyboard shortcuts` modal.
+    pub fn open_shortcuts(&mut self, ctx: &egui::Context) {
+        self.why_target = None;
+        self.why_focus_init = false;
+        if let Some(tx) = self.settings_tx.take() {
+            self.settings = tx.cancel();
+            self.sync_theme_immediately(ctx);
+        }
+        self.glossary_open = false;
+        self.glossary_state.focus_initialized = false;
+        self.shortcuts_open = true;
+        self.shortcuts_focus_init = false;
+        ctx.request_repaint();
+    }
+
+    /// Cancels `SettingsModal`, rolling back live visual preview with zero disk write.
+    pub fn cancel_settings(&mut self, ctx: &egui::Context) {
+        if let Some(tx) = self.settings_tx.take() {
+            self.settings = tx.cancel();
+            self.sync_theme_immediately(ctx);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Validates, atomically persists, and applies `SettingsModal` changes live.
+    pub fn save_settings(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let Some(draft) = self.settings_tx.as_ref().map(|tx| tx.draft.clone()) else {
+            return Ok(());
+        };
+        if let Err(err) = draft.validate() {
+            let msg = err.to_string();
+            if let Some(tx) = &mut self.settings_tx {
+                tx.error = Some(msg.clone());
+            }
+            ctx.request_repaint();
+            return Err(msg);
+        }
+        match save_to_path(&self.settings_path, &draft) {
+            Ok(saved) => {
+                let baseline = self
+                    .settings_tx
+                    .take()
+                    .map(|tx| tx.baseline)
+                    .unwrap_or_else(|| self.settings.clone());
+                self.apply_saved_settings(ctx, &baseline, saved);
+                self.announcer.announce("Settings saved.");
+                ctx.request_repaint();
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(tx) = &mut self.settings_tx {
+                    tx.error = Some(err.clone());
+                }
+                ctx.request_repaint();
+                Err(err)
+            }
+        }
+    }
+
+    fn reset_settings_defaults(&mut self, ctx: &egui::Context) {
+        match reset_at_path(&self.settings_path) {
+            Ok(defaults) => {
+                let prev = self
+                    .settings_tx
+                    .as_ref()
+                    .map(|tx| tx.baseline.clone())
+                    .unwrap_or_else(|| self.settings.clone());
+                self.apply_saved_settings(ctx, &prev, defaults.clone());
+                if let Some(tx) = &mut self.settings_tx {
+                    tx.reset_to(&defaults);
+                }
+                self.announcer.announce("Settings reset to defaults.");
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                if let Some(tx) = &mut self.settings_tx {
+                    tx.error = Some(err);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn apply_preview_from_draft(&mut self, ctx: &egui::Context) {
+        if let Some(tx) = &self.settings_tx {
+            self.settings.theme = tx.draft.theme;
+            self.settings.density = tx.draft.density;
+            self.settings.reduce_motion = tx.draft.reduce_motion;
+            self.settings.hide_sensitive_values = tx.draft.hide_sensitive_values;
+            self.sync_theme_immediately(ctx);
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_saved_settings(
+        &mut self,
+        ctx: &egui::Context,
+        prev: &AppSettings,
+        saved: AppSettings,
+    ) {
+        self.settings = saved.clone();
+        self.sync_theme_immediately(ctx);
+
+        // Live refresh interval (start_paused never alters the active paused state).
+        if saved.refresh_interval_ms != prev.refresh_interval_ms {
+            match saved.refresh_interval_ms {
+                Some(ms) => {
+                    self.active_interval_ms = Some(ms);
+                    if prev.refresh_interval_ms.is_none() {
+                        self.paused = false;
+                    }
+                    self.backend.set_monitoring(Some(ms), self.paused);
+                }
+                None => {
+                    self.active_interval_ms = None;
+                    self.paused = true;
+                    self.backend.set_monitoring(None, true);
+                }
+            }
+        }
+
+        // Live ancestor depth update on any open roadmap.
+        if saved.ancestor_depth != prev.ancestor_depth
+            && let Some(key) = self.process_graph.focus_key
+        {
+            self.process_graph.ancestor_depth_override = None;
+            self.dispatch_roadmap_request(key, false);
+        }
+
+        // Live exited-child visibility update on any open non-Historical roadmap.
+        if saved.show_exited_children != prev.show_exited_children {
+            if !saved.show_exited_children {
+                let sampled_at = self.sampled_at_ms.unwrap_or(self.monitoring_started_at_ms);
+                if let Some(model_arc) = &mut self.process_graph.model
+                    && model_arc.mode != RoadmapMode::Historical
+                {
+                    let dead_rows: Vec<RemovedRow> = model_arc
+                        .children
+                        .iter()
+                        .chain(model_arc.overflow_children.iter())
+                        .filter(|c| !c.is_alive)
+                        .map(|c| RemovedRow {
+                            id: c.id.clone(),
+                            key: c.key.unwrap_or(ProcessKey {
+                                pid: c.pid.unwrap_or(0),
+                                creation_time_ms: None,
+                            }),
+                            name: c.label.clone(),
+                        })
+                        .collect();
+                    if !dead_rows.is_empty() {
+                        let synthetic = SnapshotDiff {
+                            removed: dead_rows,
+                            ..SnapshotDiff::default()
+                        };
+                        apply_tick_to_roadmap(
+                            Arc::make_mut(model_arc),
+                            &synthetic,
+                            sampled_at,
+                            false,
+                            |ts| format_time_local(Some(ts)),
+                        );
+                    }
+                }
+            } else if let Some(key) = self.process_graph.focus_key {
+                self.dispatch_roadmap_request(key, false);
+            }
+        }
+    }
+
+    fn sync_theme_immediately(&mut self, ctx: &egui::Context) {
+        let is_dark = resolve_is_dark(self.settings.theme, self.system_dark);
+        let tokens = tokens_for(is_dark);
+        apply_theme(ctx, &tokens, self.settings.density);
+        self.last_applied_dark = Some(is_dark);
+        self.last_applied_density = Some(self.settings.density);
+    }
+
+    fn close_why_modal(&mut self, ctx: &egui::Context) {
+        self.why_target = None;
+        self.why_focus_init = false;
+        let restore_id = self
+            .why_return_focus_id
+            .take()
+            .or_else(|| self.process_graph.last_why_trigger_id.take());
+        if !self.any_overlay_open()
+            && let Some(id) = restore_id
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        ctx.request_repaint();
+    }
+
+    fn shortcut_context(&self, ctx: &egui::Context, esc_pressed: bool) -> ShortcutContext {
+        // egui::Memory::begin_pass clears `focused()` on Escape before render_ui runs,
+        // so fall back to `last_focused_id` from the end of the prior frame when Escape arrived.
+        let focused_id = ctx
+            .memory(|m| m.focused())
+            .or_else(|| esc_pressed.then_some(self.last_focused_id).flatten());
+        let search_focused = (self.active_view == ActiveView::Explorer
+            && self.explorer.search_input_id.is_some()
+            && focused_id == self.explorer.search_input_id)
+            || (self.active_view == ActiveView::Roadmap
+                && self.process_graph.search_input_id.is_some()
+                && focused_id == self.process_graph.search_input_id);
+        let text_input_focused = ctx.text_edit_focused() || search_focused;
+        ShortcutContext {
+            active_view: self.active_view,
+            context_menu_open: self.process_graph.canvas.context_menu.is_some(),
+            why_open: self.why_target.is_some(),
+            settings_open: self.settings_tx.is_some(),
+            glossary_open: self.glossary_open,
+            shortcuts_open: self.shortcuts_open,
+            search_focused,
+            text_input_focused,
+            has_graph_highlight: self.process_graph.has_highlight(),
+            can_go_back: !self.process_graph.back_stack.is_empty(),
+        }
+    }
+
+    fn intercept_pre_widget_keys(&mut self, ctx: &egui::Context) {
+        let popup_open = ctx.any_popup_open();
+        let esc_pressed = !popup_open
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.ctrl && !modifiers.alt && !modifiers.command
+                    )
+                })
+            });
+        let sc = self.shortcut_context(ctx, esc_pressed);
+
+        // 1. Pre-TextEdit Escape interception (6-level precedence).
+        if esc_pressed {
+            let esc_consumed = ctx.input_mut(|i| {
+                let idx = i.events.iter().position(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.ctrl && !modifiers.alt && !modifiers.command
+                    )
+                });
+                if let Some(idx) = idx
+                    && route_escape(&sc).is_some()
+                {
+                    i.events.remove(idx);
+                    true
+                } else {
+                    false
+                }
+            });
+            if esc_consumed && let Some(esc_action) = route_escape(&sc) {
+                match esc_action {
+                    ShortcutAction::CloseContextMenu => {
+                        self.process_graph.canvas.close_context_menu();
+                    }
+                    ShortcutAction::CloseWhy => {
+                        self.close_why_modal(ctx);
+                    }
+                    ShortcutAction::CloseSettings => {
+                        self.cancel_settings(ctx);
+                    }
+                    ShortcutAction::CloseGlossary => {
+                        self.glossary_open = false;
+                        self.glossary_state.focus_initialized = false;
+                    }
+                    ShortcutAction::CloseShortcuts => {
+                        self.shortcuts_open = false;
+                        self.shortcuts_focus_init = false;
+                    }
+                    ShortcutAction::BlurSearch => {
+                        if let Some(id) = ctx.memory(|m| m.focused()).or(self.last_focused_id) {
+                            ctx.memory_mut(|m| m.surrender_focus(id));
+                        }
+                        self.last_focused_id = None;
+                    }
+                    ShortcutAction::ClearGraphHighlight => {
+                        self.process_graph.clear_highlight();
+                    }
+                    ShortcutAction::ReturnToExplorer => {
+                        self.active_view = ActiveView::Explorer;
+                    }
+                    _ => {}
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        // 2. Suppress all global/view shortcuts while any modal dialog or drawer is open.
+        if sc.any_modal_open() || popup_open {
+            return;
+        }
+
+        let has_selected = self.selection.current_record(&self.records_by_id).is_some();
+        let mut matched_actions = Vec::new();
+        let mut drop_question_text = false;
+        ctx.input_mut(|i| {
+            let mut idx = 0;
+            while idx < i.events.len() {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = i.events[idx]
+                    && let Some(action) =
+                        route_shortcut(&sc, key, modifiers, has_selected, popup_open)
+                    && matches!(
+                        action,
+                        ShortcutAction::FocusSearch
+                            | ShortcutAction::TogglePause
+                            | ShortcutAction::OpenRoadmapForSelected
+                            | ShortcutAction::OpenWhyForSelected
+                            | ShortcutAction::GoBack
+                            | ShortcutAction::ToggleShortcuts
+                    )
+                {
+                    if action == ShortcutAction::ToggleShortcuts {
+                        drop_question_text = true;
+                    }
+                    i.events.remove(idx);
+                    matched_actions.push(action);
+                    continue;
+                }
+                idx += 1;
+            }
+            if drop_question_text {
+                i.events
+                    .retain(|ev| !matches!(ev, egui::Event::Text(t) if t == "?"));
+            }
+        });
+
+        for action in matched_actions {
+            match action {
+                ShortcutAction::FocusSearch => match self.active_view {
+                    ActiveView::Explorer => self.explorer.focus_search_requested = true,
+                    ActiveView::Roadmap => self.process_graph.focus_search_requested = true,
+                },
+                ShortcutAction::TogglePause => {
+                    self.handle_explorer_action(ctx, ExplorerAction::TogglePause);
+                }
+                ShortcutAction::OpenRoadmapForSelected => {
+                    if let Some(rec) = self.selection.current_record(&self.records_by_id).cloned() {
+                        self.handle_explorer_action(ctx, ExplorerAction::OpenRoadmap(rec));
+                    }
+                }
+                ShortcutAction::OpenWhyForSelected => {
+                    if let Some(model) = &self.process_graph.model {
+                        let target_id = self
+                            .process_graph
+                            .selected_node_id
+                            .as_deref()
+                            .unwrap_or(model.focus.id.as_str());
+                        if let Some(node) =
+                            get_node_by_id(model, target_id, &|ts| format_time_local(Some(ts)))
+                        {
+                            self.why_return_focus_id = self
+                                .process_graph
+                                .last_why_trigger_id
+                                .take()
+                                .or_else(|| ctx.memory(|m| m.focused()));
+                            self.why_target = Some(WhyTarget::from_node(&node));
+                            self.why_focus_init = false;
+                        }
+                    }
+                }
+                ShortcutAction::GoBack => {
+                    self.handle_process_graph_action(ctx, ProcessGraphAction::Back);
+                }
+                ShortcutAction::ToggleShortcuts => {
+                    self.open_shortcuts(ctx);
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_interval_ms(&self) -> Option<u32> {
+        self.active_interval_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_roadmap_model(&self) -> bool {
+        self.process_graph.model.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_record_by_name(&self, name: &str) -> Option<ProcessRecord> {
+        self.records_by_id
+            .values()
+            .find(|r| r.name == name)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_roadmap_for_test(&mut self, ctx: &egui::Context, rec: ProcessRecord) {
+        self.handle_explorer_action(ctx, ExplorerAction::OpenRoadmap(rec));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_settings_visual(
+        &mut self,
+        ctx: &egui::Context,
+        theme: ThemeSetting,
+        density: DensitySetting,
+        reduce_motion: bool,
+        hide_sensitive_values: bool,
+    ) {
+        if let Some(tx) = &mut self.settings_tx {
+            tx.draft.theme = theme;
+            tx.draft.density = density;
+            tx.draft.reduce_motion = reduce_motion;
+            tx.draft.hide_sensitive_values = hide_sensitive_values;
+        }
+        self.apply_preview_from_draft(ctx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_settings_draft(&mut self, f: impl FnOnce(&mut AppSettings)) {
+        if let Some(tx) = &mut self.settings_tx {
+            f(&mut tx.draft);
+            tx.depth_text = tx.draft.ancestor_depth.to_string();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_roadmap_depth(&self) -> usize {
+        self.process_graph
+            .options(self.settings.ancestor_depth, self.last_viewport_width)
+            .ancestor_depth
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_first_child_exited_for_test(&mut self, ts: TimestampMs) -> bool {
+        let Some(model_arc) = &mut self.process_graph.model else {
+            return false;
+        };
+        let Some(first_child) = model_arc.children.first().cloned() else {
+            return false;
+        };
+        let diff = SnapshotDiff {
+            removed: vec![RemovedRow {
+                id: first_child.id,
+                key: first_child.key.unwrap_or(ProcessKey {
+                    pid: first_child.pid.unwrap_or(0),
+                    creation_time_ms: None,
+                }),
+                name: first_child.label,
+            }],
+            ..SnapshotDiff::default()
+        };
+        apply_tick_to_roadmap(
+            Arc::make_mut(model_arc),
+            &diff,
+            ts,
+            self.settings.show_exited_children,
+            |t| format_time_local(Some(t)),
+        );
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn roadmap_has_exited_children(&self) -> bool {
+        self.process_graph.model.as_ref().is_some_and(|m| {
+            m.children
+                .iter()
+                .chain(m.overflow_children.iter())
+                .any(|c| !c.is_alive)
+        })
     }
 
     /// Formats a structured single-line diagnostics summary for `--diagnostics` / benchmarks.
@@ -238,6 +791,11 @@ impl ProcessLensApp {
             self.reproject_rows();
         }
 
+        // Intercept Escape and global shortcuts BEFORE any widget or TextEdit consumes them.
+        self.intercept_pre_widget_keys(&ctx);
+        let overlay_open = self.any_overlay_open();
+        set_modal_open(&ctx, overlay_open);
+
         let is_dark = resolve_is_dark(self.settings.theme, self.system_dark);
         let tokens = tokens_for(is_dark);
         if self.last_applied_dark != Some(is_dark)
@@ -277,10 +835,15 @@ impl ProcessLensApp {
                     .inner_margin(Margin::symmetric(tokens.space_3 as i8, 0)),
             )
             .show(ui, |ui| {
+                if overlay_open {
+                    ui.disable();
+                }
                 render_top_bar(ui, &tokens, self.active_view, roadmap_label, roadmap_pid)
             })
             .inner;
-        self.handle_top_bar_action(&ctx, top_action, is_dark);
+        if !overlay_open {
+            self.handle_top_bar_action(&ctx, top_action, is_dark);
+        }
 
         // StatusBar (28 px) + live polite announcer anchor
         let toggle_sensitive = egui::Panel::bottom("processlens_statusbar")
@@ -291,6 +854,9 @@ impl ProcessLensApp {
                     .inner_margin(Margin::symmetric(tokens.space_3 as i8, 0)),
             )
             .show(ui, |ui| {
+                if overlay_open {
+                    ui.disable();
+                }
                 let toggled = render_status_bar(
                     ui,
                     &tokens,
@@ -305,46 +871,96 @@ impl ProcessLensApp {
                 toggled
             })
             .inner;
-        if toggle_sensitive {
+        if !overlay_open && toggle_sensitive {
             self.toggle_hide_sensitive(&ctx);
         }
 
         // Main workspace panel
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(tokens.paper))
-            .show(ui, |ui| match self.active_view {
-                ActiveView::Explorer => {
-                    let selected_record = self.selection.current_record(&self.records_by_id);
-                    let explorer_action = render_explorer(
-                        ui,
-                        &tokens,
-                        self.settings.density,
-                        &mut self.explorer,
-                        &self.projected_rows,
-                        self.counts,
-                        selected_record,
-                        &self.selection,
-                        self.active_interval_ms,
-                        self.paused,
-                        self.last_error.as_deref(),
-                        self.settings.hide_sensitive_values,
-                    );
-                    self.handle_explorer_action(&ctx, explorer_action);
+            .show(ui, |ui| {
+                if overlay_open {
+                    ui.disable();
                 }
-                ActiveView::Roadmap => {
-                    let reduce_motion = self.reduced_motion();
-                    let graph_action = render_process_graph(
-                        ui,
-                        &tokens,
-                        &mut self.process_graph,
-                        &self.selection.signatures,
-                        &self.records_by_id,
-                        self.settings.hide_sensitive_values,
-                        reduce_motion,
-                    );
-                    self.handle_process_graph_action(&ctx, graph_action);
+                match self.active_view {
+                    ActiveView::Explorer => {
+                        let selected_record = self.selection.current_record(&self.records_by_id);
+                        let explorer_action = render_explorer(
+                            ui,
+                            &tokens,
+                            self.settings.density,
+                            &mut self.explorer,
+                            &self.projected_rows,
+                            self.counts,
+                            selected_record,
+                            &self.selection,
+                            self.active_interval_ms,
+                            self.paused,
+                            self.last_error.as_deref(),
+                            self.settings.hide_sensitive_values,
+                        );
+                        if !overlay_open {
+                            self.handle_explorer_action(&ctx, explorer_action);
+                        }
+                    }
+                    ActiveView::Roadmap => {
+                        let reduce_motion = self.reduced_motion();
+                        let graph_action = render_process_graph(
+                            ui,
+                            &tokens,
+                            &mut self.process_graph,
+                            &self.selection.signatures,
+                            &self.records_by_id,
+                            self.settings.hide_sensitive_values,
+                            reduce_motion,
+                        );
+                        if !overlay_open {
+                            self.handle_process_graph_action(&ctx, graph_action);
+                        }
+                    }
                 }
             });
+
+        // Active overlay layer (highest Escape-precedence dialog rendered above inert backdrop)
+        if let Some(target) = self.why_target.clone() {
+            let restore_id = self
+                .why_return_focus_id
+                .or(self.process_graph.last_why_trigger_id);
+            if render_why_modal(ui, &tokens, &target, restore_id, &mut self.why_focus_init) {
+                self.close_why_modal(&ctx);
+            }
+        } else if let Some(tx) = self.settings_tx.as_mut() {
+            let modal_action = render_settings_modal(ui, &tokens, tx);
+            match modal_action {
+                SettingsModalAction::None => {}
+                SettingsModalAction::PreviewChanged => {
+                    self.apply_preview_from_draft(&ctx);
+                }
+                SettingsModalAction::Save => {
+                    let _ = self.save_settings(&ctx);
+                }
+                SettingsModalAction::Cancel => {
+                    self.cancel_settings(&ctx);
+                }
+                SettingsModalAction::ResetDefaults => {
+                    self.reset_settings_defaults(&ctx);
+                }
+            }
+        } else if self.glossary_open {
+            if render_glossary_drawer(ui, &tokens, &mut self.glossary_state) {
+                self.glossary_open = false;
+                self.glossary_state.focus_initialized = false;
+                ctx.request_repaint();
+            }
+        } else if self.shortcuts_open
+            && render_shortcuts_modal(ui, &tokens, &mut self.shortcuts_focus_init)
+        {
+            self.shortcuts_open = false;
+            self.shortcuts_focus_init = false;
+            ctx.request_repaint();
+        }
+
+        self.last_focused_id = ctx.memory(|m| m.focused());
 
         self.backend
             .diagnostics()
@@ -673,16 +1289,16 @@ impl ProcessLensApp {
                 });
             }
             TopBarAction::OpenGlossary => {
-                self.announcer
-                    .announce("Glossary modal arrives in the next milestone.");
+                self.open_glossary(ctx);
+                return;
             }
             TopBarAction::OpenShortcuts => {
-                self.announcer
-                    .announce("Keyboard shortcuts modal arrives in the next milestone.");
+                self.open_shortcuts(ctx);
+                return;
             }
             TopBarAction::OpenSettings => {
-                self.announcer
-                    .announce("Settings drawer arrives in the next milestone.");
+                self.open_settings(ctx);
+                return;
             }
         }
         ctx.request_repaint();
@@ -764,7 +1380,9 @@ impl ProcessLensApp {
                 let _ = self.select_parent_exact(parent_key);
             }
             ExplorerAction::OpenWhy(target) => {
+                self.why_return_focus_id = ctx.memory(|m| m.focused());
                 self.why_target = Some(target);
+                self.why_focus_init = false;
             }
             ExplorerAction::RetryDetail => {
                 if let Some(key) = self.selection.selected_key {
@@ -830,7 +1448,13 @@ impl ProcessLensApp {
                 }
             }
             ProcessGraphAction::OpenWhy(target) => {
+                self.why_return_focus_id = self
+                    .process_graph
+                    .last_why_trigger_id
+                    .take()
+                    .or_else(|| ctx.memory(|m| m.focused()));
                 self.why_target = Some(target);
+                self.why_focus_init = false;
             }
             ProcessGraphAction::VerifySignature(key) => {
                 let request_gen = self.backend.request_signature(key);
@@ -1485,5 +2109,650 @@ mod tests {
             .expect("child retained when show_exited_children=true");
         assert!(!reconciled_child.is_alive);
         assert_eq!(reconciled_child.exited_at_ms, Some(1_700_000_050_000));
+    }
+
+    #[test]
+    fn every_button_and_overlay_works_end_to_end() {
+        let dir =
+            std::env::temp_dir().join(format!("processlens_task12_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create e2e temp dir");
+        let settings_path = dir.join("settings.json");
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let initial = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        crate::persistence::save_to_path(&settings_path, &initial).expect("seed settings");
+
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            initial.clone(),
+            settings_path.clone(),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let mut t = 0.0_f64;
+
+        let run_frame = |ctx: &egui::Context,
+                         app: &mut ProcessLensApp,
+                         t: &mut f64,
+                         events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            *t += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(*t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            out.textures_delta.clear();
+            assert!(
+                !app.announcer.last_message().contains("next milestone"),
+                "unexpected stub announcement: {}",
+                app.announcer.last_message()
+            );
+            out
+        };
+
+        let find_center =
+            |out: &egui::FullOutput, pred: &dyn Fn(&egui::accesskit::Node) -> bool| {
+                let update = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| pred(n))
+                    .and_then(|(_, n)| n.bounds())
+                    .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+            };
+
+        let click_at = |ctx: &egui::Context,
+                        app: &mut ProcessLensApp,
+                        t: &mut f64,
+                        pos: egui::Pos2|
+         -> egui::FullOutput {
+            let _ = run_frame(ctx, app, t, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_frame(
+                ctx,
+                app,
+                t,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(ctx, app, t, Vec::new())
+        };
+
+        let click_label =
+            |ctx: &egui::Context, app: &mut ProcessLensApp, t: &mut f64, label: &str| {
+                let frame = run_frame(ctx, app, t, Vec::new());
+                let pos = find_center(&frame, &|n| n.label() == Some(label))
+                    .unwrap_or_else(|| panic!("could not find AccessKit node labeled {label:?}"));
+                click_at(ctx, app, t, pos)
+            };
+
+        let click_prefix = |ctx: &egui::Context,
+                            app: &mut ProcessLensApp,
+                            t: &mut f64,
+                            prefix: &str| {
+            let frame = run_frame(ctx, app, t, Vec::new());
+            let pos = find_center(&frame, &|n| {
+                n.label().is_some_and(|l| l.starts_with(prefix))
+            })
+            .unwrap_or_else(|| panic!("could not find AccessKit node starting with {prefix:?}"));
+            click_at(ctx, app, t, pos)
+        };
+
+        let press_key = |ctx: &egui::Context,
+                         app: &mut ProcessLensApp,
+                         t: &mut f64,
+                         key: egui::Key,
+                         modifiers: egui::Modifiers| {
+            let _ = run_frame(
+                ctx,
+                app,
+                t,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+            run_frame(ctx, app, t, Vec::new())
+        };
+
+        let click_button_prefix = |ctx: &egui::Context,
+                                   app: &mut ProcessLensApp,
+                                   t: &mut f64,
+                                   prefix: &str| {
+            let frame = run_frame(ctx, app, t, Vec::new());
+            let pos = find_center(&frame, &|n| {
+                n.role() == egui::accesskit::Role::Button
+                    && n.label().is_some_and(|l| l.starts_with(prefix))
+            })
+            .unwrap_or_else(|| panic!("could not find AccessKit button starting with {prefix:?}"));
+            click_at(ctx, app, t, pos)
+        };
+
+        let click_tab_prefix =
+            |ctx: &egui::Context, app: &mut ProcessLensApp, t: &mut f64, prefix: &str| {
+                let frame = run_frame(ctx, app, t, Vec::new());
+                let pos = find_center(&frame, &|n| {
+                    n.role() == egui::accesskit::Role::Tab
+                        && n.label().is_some_and(|l| l.starts_with(prefix))
+                })
+                .unwrap_or_else(|| panic!("could not find AccessKit tab starting with {prefix:?}"));
+                click_at(ctx, app, t, pos)
+            };
+
+        let assert_idle =
+            |ctx: &egui::Context, app: &mut ProcessLensApp, t: &mut f64, label: &str| {
+                let mut last_delay = Duration::ZERO;
+                for _ in 0..6 {
+                    *t += 0.05;
+                    let out = run_frame(ctx, app, t, Vec::new());
+                    last_delay = out
+                        .viewport_output
+                        .get(&egui::ViewportId::ROOT)
+                        .map(|v| v.repaint_delay)
+                        .unwrap_or(Duration::ZERO);
+                    if last_delay == Duration::MAX {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    last_delay,
+                    Duration::MAX,
+                    "expected zero leaked continuous repaints when idle ({label}); causes={:?}",
+                    ctx.repaint_causes()
+                );
+            };
+
+        // Wait for initial quick_detail load on Explorer.
+        for _ in 0..40 {
+            let out = run_frame(&ctx, &mut app, &mut t, Vec::new());
+            if app.selection.detail.is_some()
+                && out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    == Some(Duration::MAX)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.selection.detail.is_some());
+
+        // 1. TopBar: Theme toggle, Glossary, Shortcuts, Settings (Cancel & Save & Reset)
+        click_label(&ctx, &mut app, &mut t, "Switch to light theme");
+        assert_eq!(app.settings.theme, ThemeSetting::Light);
+        click_label(&ctx, &mut app, &mut t, "Switch to dark theme");
+        assert_eq!(app.settings.theme, ThemeSetting::Dark);
+
+        // Glossary drawer: open -> filter -> clear -> idle check -> close
+        let _ = click_label(&ctx, &mut app, &mut t, "Open glossary");
+        assert!(app.glossary_open);
+        assert_idle(&ctx, &mut app, &mut t, "glossary open");
+        app.glossary_state.query = "svchost".to_string();
+        click_label(&ctx, &mut app, &mut t, "Clear glossary search");
+        assert!(app.glossary_state.query.is_empty());
+        click_label(&ctx, &mut app, &mut t, "Close glossary");
+        assert!(!app.glossary_open);
+
+        // Shortcuts modal via `?` (Shift+Slash): Tab trapping -> idle check -> Done close
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let _ = press_key(&ctx, &mut app, &mut t, egui::Key::Slash, shift);
+        assert!(app.shortcuts_open);
+        assert_idle(&ctx, &mut app, &mut t, "shortcuts open");
+        // Verify `?` does NOT close or leak while ShortcutsModal is open.
+        let _ = press_key(&ctx, &mut app, &mut t, egui::Key::Slash, shift);
+        assert!(app.shortcuts_open);
+        // Tab stays inside ShortcutsModal.
+        let before_focus = ctx.memory(|m| m.focused());
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        );
+        let after_focus = ctx.memory(|m| m.focused());
+        assert_ne!(before_focus, after_focus, "Tab should cycle inside modal");
+        click_label(&ctx, &mut app, &mut t, "Done");
+        assert!(!app.shortcuts_open);
+
+        // Settings modal: open -> live preview toggle -> Cancel rollback -> reopen -> Save -> Reset -> Close
+        let before_disk = std::fs::read_to_string(&settings_path).expect("read before");
+        let _ = click_label(&ctx, &mut app, &mut t, "Open settings");
+        assert!(app.settings_tx.is_some());
+        assert_idle(&ctx, &mut app, &mut t, "settings open");
+        click_label(&ctx, &mut app, &mut t, "Reduce motion");
+        assert!(app.settings.reduce_motion);
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).expect("read during preview"),
+            before_disk
+        );
+        click_label(&ctx, &mut app, &mut t, "Cancel");
+        assert!(app.settings_tx.is_none());
+        assert!(!app.settings.reduce_motion);
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).expect("read after cancel"),
+            before_disk
+        );
+
+        click_label(&ctx, &mut app, &mut t, "Open settings");
+        click_label(&ctx, &mut app, &mut t, "Increase ancestor depth");
+        click_label(&ctx, &mut app, &mut t, "Save");
+        assert!(app.settings_tx.is_none());
+        assert_eq!(
+            crate::persistence::load_from_path(&settings_path).ancestor_depth,
+            6
+        );
+        click_label(&ctx, &mut app, &mut t, "Open settings");
+        click_label(&ctx, &mut app, &mut t, "Reset defaults");
+        assert_eq!(app.settings, AppSettings::default());
+        click_label(&ctx, &mut app, &mut t, "Close settings");
+        assert!(app.settings_tx.is_none());
+
+        // 2. StatusBar: Hide sensitive values toggle
+        click_label(&ctx, &mut app, &mut t, "Hide sensitive values");
+        assert!(app.settings.hide_sensitive_values);
+        click_label(&ctx, &mut app, &mut t, "Sensitive hidden");
+        assert!(!app.settings.hide_sensitive_values);
+
+        // 3. Explorer toolbar, filters, Tree mode, pause/resume, manual refresh, search blur, Details Why?
+        click_label(&ctx, &mut app, &mut t, "Active CPU");
+        assert_eq!(
+            app.explorer.quick_filter,
+            processlens_core::QuickFilter::ActiveCpu
+        );
+        click_label(&ctx, &mut app, &mut t, "Inspectable");
+        assert_eq!(
+            app.explorer.quick_filter,
+            processlens_core::QuickFilter::Inspectable
+        );
+        click_label(&ctx, &mut app, &mut t, "Protected");
+        assert_eq!(
+            app.explorer.quick_filter,
+            processlens_core::QuickFilter::Protected
+        );
+        click_label(&ctx, &mut app, &mut t, "All");
+        assert_eq!(
+            app.explorer.quick_filter,
+            processlens_core::QuickFilter::All
+        );
+
+        click_label(&ctx, &mut app, &mut t, "Tree mode");
+        assert!(app.explorer.tree_mode);
+        click_label(&ctx, &mut app, &mut t, "Tree mode");
+        assert!(!app.explorer.tree_mode);
+
+        // Pause / Resume / Refresh
+        let was_paused = app.paused;
+        let pause_btn = if was_paused {
+            "Resume live updates"
+        } else {
+            "Pause live updates"
+        };
+        click_label(&ctx, &mut app, &mut t, pause_btn);
+        assert_eq!(app.paused, !was_paused);
+        let pause_btn_2 = if app.paused {
+            "Resume live updates"
+        } else {
+            "Pause live updates"
+        };
+        click_label(&ctx, &mut app, &mut t, pause_btn_2);
+        assert_eq!(app.paused, was_paused);
+        click_label(&ctx, &mut app, &mut t, "Refresh process list now");
+        assert_eq!(app.announcer.last_message(), "Sampling processes.");
+
+        // Search focus via `/` + Esc blur (Level 4)
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Slash,
+            egui::Modifiers::NONE,
+        );
+        let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), app.explorer.search_input_id);
+        app.explorer.search_query = "Code".to_string();
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert_ne!(ctx.memory(|m| m.focused()), app.explorer.search_input_id);
+        assert_eq!(app.explorer.search_query, "Code");
+        click_label(&ctx, &mut app, &mut t, "Clear search");
+        assert!(app.explorer.search_query.is_empty());
+
+        // Select Code.exe so Process Graph has rich children, modules, network, services & overflow.
+        let code_rec = app.find_record_by_name("Code.exe").expect("Code.exe");
+        app.select_record(code_rec);
+        for _ in 0..40 {
+            let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+            if app.selection.detail.is_some()
+                && app.selection.detail.as_ref().unwrap().parent_link.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Details Why? button -> opens Why modal -> Esc closes & restores focus
+        let _ = click_label(&ctx, &mut app, &mut t, "Why?");
+        assert!(app.why_target.is_some());
+        assert_idle(&ctx, &mut app, &mut t, "why modal open");
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.why_target.is_none());
+
+        // 4. Open Process Graph via Explorer Details button
+        click_label(&ctx, &mut app, &mut t, "Open Process Graph");
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        for _ in 0..40 {
+            let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+            if app.process_graph.model.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.process_graph.model.is_some());
+
+        // Process Graph header controls: Layout Standard/Crescent, View Outline/Canvas, Layers, Refresh, Inspector toggle
+        click_label(&ctx, &mut app, &mut t, "Crescent");
+        assert_eq!(
+            app.process_graph.layout_mode,
+            processlens_core::GraphLayoutMode::Crescent
+        );
+        click_label(&ctx, &mut app, &mut t, "Standard");
+        assert_eq!(
+            app.process_graph.layout_mode,
+            processlens_core::GraphLayoutMode::Standard
+        );
+
+        click_label(&ctx, &mut app, &mut t, "Outline");
+        assert_eq!(
+            app.process_graph.view_mode,
+            crate::views::process_graph::GraphViewMode::Outline
+        );
+        // Outline Why? button opens Why modal
+        click_prefix(&ctx, &mut app, &mut t, "Why? Code.exe");
+        assert!(app.why_target.is_some());
+        click_label(&ctx, &mut app, &mut t, "Close");
+        assert!(app.why_target.is_none());
+        click_label(&ctx, &mut app, &mut t, "Canvas");
+        assert_eq!(
+            app.process_graph.view_mode,
+            crate::views::process_graph::GraphViewMode::Canvas
+        );
+
+        click_button_prefix(&ctx, &mut app, &mut t, "Modules (");
+        assert!(!app.process_graph.filters.modules);
+        click_button_prefix(&ctx, &mut app, &mut t, "Modules (");
+        assert!(app.process_graph.filters.modules);
+        click_button_prefix(&ctx, &mut app, &mut t, "Network (");
+        assert!(!app.process_graph.filters.network);
+        click_button_prefix(&ctx, &mut app, &mut t, "Network (");
+        assert!(app.process_graph.filters.network);
+        click_button_prefix(&ctx, &mut app, &mut t, "Services (");
+        assert!(!app.process_graph.filters.services);
+        click_button_prefix(&ctx, &mut app, &mut t, "Services (");
+        assert!(app.process_graph.filters.services);
+        click_button_prefix(&ctx, &mut app, &mut t, "Children (");
+        assert!(!app.process_graph.filters.children);
+        click_button_prefix(&ctx, &mut app, &mut t, "Children (");
+        assert!(app.process_graph.filters.children);
+
+        // Inspector tabs + Why is this here? + collapse/expand
+        click_label(&ctx, &mut app, &mut t, "Why is this here?");
+        assert!(app.why_target.is_some());
+        click_label(&ctx, &mut app, &mut t, "Close");
+        assert!(app.why_target.is_none());
+        click_tab_prefix(&ctx, &mut app, &mut t, "Children");
+        assert_eq!(
+            app.process_graph.inspector.active_tab,
+            crate::views::graph_inspector::InspectorTab::Children
+        );
+        click_tab_prefix(&ctx, &mut app, &mut t, "Modules");
+        assert_eq!(
+            app.process_graph.inspector.active_tab,
+            crate::views::graph_inspector::InspectorTab::Modules
+        );
+        click_tab_prefix(&ctx, &mut app, &mut t, "Network");
+        assert_eq!(
+            app.process_graph.inspector.active_tab,
+            crate::views::graph_inspector::InspectorTab::Network
+        );
+        click_tab_prefix(&ctx, &mut app, &mut t, "Services");
+        assert_eq!(
+            app.process_graph.inspector.active_tab,
+            crate::views::graph_inspector::InspectorTab::Services
+        );
+        click_label(&ctx, &mut app, &mut t, "Details");
+        assert_eq!(
+            app.process_graph.inspector.active_tab,
+            crate::views::graph_inspector::InspectorTab::Details
+        );
+        click_label(&ctx, &mut app, &mut t, "Hide inspector panel");
+        assert!(!app.process_graph.side_panel_open);
+        click_label(&ctx, &mut app, &mut t, "Show inspector panel");
+        assert!(app.process_graph.side_panel_open);
+
+        click_label(&ctx, &mut app, &mut t, "Refresh");
+        assert_eq!(app.announcer.last_message(), "Details refreshed.");
+
+        // Standalone Why? Esc restores exact trigger focus ID on a live focusable widget.
+        let focus_id = app.process_graph.model.as_ref().unwrap().focus.id.clone();
+        let real_trigger_id = app
+            .process_graph
+            .search_input_id
+            .expect("live search input id");
+        app.why_return_focus_id = Some(real_trigger_id);
+        app.why_target = Some(processlens_core::WhyTarget::from_node(
+            &app.process_graph.model.as_ref().unwrap().focus,
+        ));
+        app.why_focus_init = false;
+        let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.why_target.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(real_trigger_id));
+        // Blur the restored search input so the 6-level stack test starts cleanly.
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.active_view,
+            ActiveView::Roadmap,
+            "after blur restored search"
+        );
+
+        // Live 6-level Escape stack on Process Graph:
+        // (1) context menu -> (2) Why? -> (3) Settings -> (4) blur search -> (5) clear highlight -> (6) return to Explorer
+        app.process_graph.canvas.context_menu =
+            Some(crate::views::graph_canvas::GraphContextMenu {
+                node_id: focus_id.clone(),
+                x: 80.0,
+                y: 80.0,
+            });
+        app.open_settings(&ctx);
+        app.why_target = Some(processlens_core::WhyTarget::from_node(
+            &app.process_graph.model.as_ref().unwrap().focus,
+        ));
+        app.why_focus_init = false;
+        let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+
+        // Esc 1: closes context menu first
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.process_graph.canvas.context_menu.is_none());
+        assert!(app.why_target.is_some());
+        assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 1");
+        // Esc 2: closes Why? while keeping focus trapped inside underlying SettingsModal
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.why_target.is_none());
+        assert!(app.settings_tx.is_some());
+        assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 2");
+        // Esc 3: closes Settings (rolling back any draft)
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.settings_tx.is_none());
+        assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 3");
+        // Focus Graph search input, then Esc 4: blurs search without clearing text
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Slash,
+            egui::Modifiers::NONE,
+        );
+        let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            app.process_graph.search_input_id
+        );
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            app.process_graph.search_input_id
+        );
+        assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 4");
+        // Ensure highlight exists, Esc 5: clears highlight
+        app.process_graph.selected_node_id = Some(focus_id);
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            !app.process_graph.has_highlight(),
+            "sel={:?} hov_n={:?} hov_e={:?} menu={:?} overlay={} popup={} focused={:?} search={:?} view={:?}",
+            app.process_graph.selected_node_id,
+            app.process_graph.canvas.hovered_node_id,
+            app.process_graph.canvas.hovered_edge_id,
+            app.process_graph.canvas.context_menu,
+            app.any_overlay_open(),
+            ctx.any_popup_open(),
+            ctx.memory(|m| m.focused()),
+            app.process_graph.search_input_id,
+            app.active_view,
+        );
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        // Esc 6: returns to Explorer
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.active_view, ActiveView::Explorer);
+
+        // TopBar Graph tab navigates back to Roadmap and Explorer tab navigates back.
+        click_prefix(&ctx, &mut app, &mut t, "Graph: ");
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        click_label(&ctx, &mut app, &mut t, "Explorer");
+        assert_eq!(app.active_view, ActiveView::Explorer);
+
+        // Open Why? via `W` shortcut on Process Graph.
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Enter,
+            egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        let _ = press_key(&ctx, &mut app, &mut t, egui::Key::W, egui::Modifiers::NONE);
+        assert!(app.why_target.is_some());
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.why_target.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

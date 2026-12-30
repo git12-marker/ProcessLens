@@ -93,6 +93,7 @@ pub struct ProcessGraphState {
     pub last_why_trigger_id: Option<egui::Id>,
     pub search_query: String,
     pub focus_search_requested: bool,
+    pub search_input_id: Option<egui::Id>,
     pub hint_dismissed: bool,
     pub ancestor_depth_override: Option<usize>,
     pub last_reconciled_seq: u64,
@@ -122,6 +123,7 @@ impl Default for ProcessGraphState {
             last_why_trigger_id: None,
             search_query: String::new(),
             focus_search_requested: false,
+            search_input_id: None,
             hint_dismissed: false,
             ancestor_depth_override: None,
             last_reconciled_seq: 0,
@@ -453,8 +455,11 @@ pub fn render_process_graph(
 ) -> ProcessGraphAction {
     let mut action = ProcessGraphAction::None;
 
-    // Keyboard shortcuts when no text input or popup owns focus.
-    if !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open() {
+    // Keyboard shortcuts when no text input, modal, or popup owns focus.
+    if !ui.ctx().text_edit_focused()
+        && !ui.ctx().any_popup_open()
+        && !crate::shortcuts::is_modal_open(ui.ctx())
+    {
         let (alt_left, slash) = ui.ctx().input(|i| {
             let mut alt_left = false;
             let mut slash = false;
@@ -472,6 +477,7 @@ pub fn render_process_graph(
                         && !modifiers.ctrl
                         && !modifiers.alt
                         && !modifiers.command
+                        && !modifiers.shift
                     {
                         slash = true;
                     }
@@ -514,7 +520,8 @@ pub fn render_process_graph(
                         if try_resp.clicked() {
                             retry = true;
                         }
-                        let back_resp = draw_header_btn(ui, tokens, None, "Back to Explorer", true);
+                        let back_resp = draw_header_btn(ui, tokens, None, "Back to Explorer", true)
+                            .on_hover_text("Back to Explorer (Esc)");
                         annotate_named_button(&back_resp, "Back to Explorer");
                         if back_resp.clicked() {
                             back = true;
@@ -536,7 +543,8 @@ pub fn render_process_graph(
                 "No process selected",
                 "Choose a process in Explorer to open its Process Graph.",
                 Some(&mut |ui: &mut egui::Ui| {
-                    let back_resp = draw_header_btn(ui, tokens, None, "Back to Explorer", true);
+                    let back_resp = draw_header_btn(ui, tokens, None, "Back to Explorer", true)
+                        .on_hover_text("Back to Explorer (Esc)");
                     annotate_named_button(&back_resp, "Back to Explorer");
                     if back_resp.clicked() {
                         back = true;
@@ -859,7 +867,8 @@ fn render_historical_banner(ui: &mut egui::Ui, tokens: &ThemeTokens, model: &Roa
                 );
                 ui.add(egui::Label::new(job).wrap());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let btn = draw_header_btn(ui, tokens, None, "Back to Explorer", true);
+                    let btn = draw_header_btn(ui, tokens, None, "Back to Explorer", true)
+                        .on_hover_text("Back to Explorer (Esc)");
                     annotate_named_button(&btn, "Back to Explorer");
                     if btn.clicked() {
                         back_clicked = true;
@@ -1356,6 +1365,7 @@ fn render_search_box(
     ui.ctx().accesskit_node_builder(edit_resp.id, |node| {
         node.set_label("Search process graph nodes");
     });
+    state.search_input_id = Some(edit_resp.id);
 
     if state.focus_search_requested {
         edit_resp.request_focus();

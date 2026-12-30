@@ -7,6 +7,7 @@ pub mod demo_mock;
 pub mod icons;
 pub mod os;
 pub mod persistence;
+pub mod shortcuts;
 pub mod theme;
 pub mod views;
 

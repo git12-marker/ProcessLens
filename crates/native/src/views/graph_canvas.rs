@@ -1425,8 +1425,11 @@ pub fn render_graph_canvas(
         }
     }
 
-    // Keyboard navigation and canvas actions when no text input or popup owns focus.
-    if !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open() {
+    // Keyboard navigation and canvas actions when no text input, modal, or popup owns focus.
+    if !ui.ctx().text_edit_focused()
+        && !ui.ctx().any_popup_open()
+        && !crate::shortcuts::is_modal_open(ui.ctx())
+    {
         let kb_action = handle_canvas_keys(
             ui.ctx(),
             state,

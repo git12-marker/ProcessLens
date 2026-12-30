@@ -19,8 +19,9 @@ pub enum TopBarAction {
 }
 
 /// Active primary workspace view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ActiveView {
+    #[default]
     Explorer,
     Roadmap,
 }
