@@ -1,17 +1,21 @@
 use processlens_core::{
-    AccessStatus, AppSettings, DensitySetting, DiffApplyResult, ElevationLevel, Evidence,
-    ExplorerCounts, Field, FileMetadata, GraphLayoutMode, HubKind, HubPreviewItem, HubState,
-    InferenceReason, LaunchFacts, LayoutEdge, LayoutFilters, LayoutNode, LayoutNodeKind,
-    LayoutOptions, LayoutRegion, LayoutResult, MAX_ANCESTOR_DEPTH, MAX_REFRESH_INTERVAL_MS,
-    MIN_ANCESTOR_DEPTH, MIN_REFRESH_INTERVAL_MS, MetricDelta, ModuleEntry, NetworkEndpoint,
-    NodeKind, NodeRole, ORPHAN_GROUP_ID, ProcessKey, ProcessRecord, QuickFilter, RelationState,
-    RemovedRow, ResourceHub, RoadmapEdge, RoadmapMode, RoadmapModel, RoadmapNode, SensitiveKind,
-    ServiceEntry, SettingsError, SignatureStatus, SnapshotDiff, SortColumn, SortDirection,
-    TableDisplayRow, ThemeSetting, UnavailableReason, apply_diff_to_map, build_relationship_graph,
-    compute_relationship_highlight, default_sort_direction, elevation_label, format_base_address,
-    format_bytes, format_cpu, inference_label, layout_constants, layout_roadmap, mask_sensitive,
-    pick_initial_selection, project_explorer_rows, resolve_highlight_anchor,
-    signature_status_label, state_label, unavailable_text,
+    AccessStatus, AppSettings, DensitySetting, DiffApplyResult, ElevationLevel, EndpointList,
+    Evidence, ExplorerCounts, Field, FileMetadata, GLOSSARY_ENTRIES, GlossaryEntry,
+    GraphLayoutMode, HubKind, HubPreviewItem, HubState, InferenceReason, LaunchFacts, LayoutEdge,
+    LayoutFilters, LayoutNode, LayoutNodeKind, LayoutOptions, LayoutRegion, LayoutResult,
+    MAX_ANCESTOR_DEPTH, MAX_HUB_PREVIEW_ITEMS, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
+    MIN_REFRESH_INTERVAL_MS, MetricDelta, MockInspector, ModuleEntry, ModuleList, NetProtocol,
+    NetworkEndpoint, NodeKind, NodeRole, NodeSearchMatch, ORPHAN_GROUP_ID, ProcessKey,
+    ProcessRecord, QuickFilter, ROADMAP_LRU_CAP, RelationState, RemovedRow, ResourceHub,
+    RoadmapCache, RoadmapEdge, RoadmapError, RoadmapInputs, RoadmapMode, RoadmapModel, RoadmapNode,
+    RoadmapOptions, SensitiveKind, ServiceEntry, ServiceList, SettingsError, SignatureStatus,
+    SnapshotDiff, SortColumn, SortDirection, SystemInspector, TableDisplayRow, ThemeSetting,
+    TickRoadmapOutcome, TimestampMs, UnavailableReason, WhyTarget, apply_diff_to_map,
+    apply_tick_to_roadmap, build_relationship_graph, build_roadmap, compute_relationship_highlight,
+    default_sort_direction, elevation_label, filter_glossary, format_base_address, format_bytes,
+    format_cpu, get_edge_by_id, get_node_by_id, inference_label, layout_constants, layout_roadmap,
+    mask_sensitive, pick_initial_selection, project_explorer_rows, resolve_highlight_anchor,
+    search_roadmap_nodes, signature_status_label, state_label, unavailable_text,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2422,4 +2426,629 @@ fn explorer_tree_first_record_wins_for_duplicate_pid() {
         TableDisplayRow::Process { id, depth: 0, has_children: false, .. }
             if id == &newer_dup.key.id()
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Task 4: Roadmap Runtime Cache, Tick Reconciliation, Why, Search & Glossary
+// ---------------------------------------------------------------------------
+
+fn fmt_test_time(ts: TimestampMs) -> String {
+    format!("T+{ts}")
+}
+
+fn make_runtime_proc(
+    pid: u32,
+    creation_time_ms: Option<TimestampMs>,
+    ppid: u32,
+    name: &str,
+    access: AccessStatus,
+    identity_verified: bool,
+) -> ProcessRecord {
+    ProcessRecord {
+        key: ProcessKey {
+            pid,
+            creation_time_ms,
+        },
+        ppid,
+        name: name.to_string(),
+        image_path: Field::Available(format!("C:\\App\\{name}")),
+        private_working_set_bytes: Field::Available(4 * 1024 * 1024),
+        working_set_bytes: Field::Available(8 * 1024 * 1024),
+        cpu_percent: Field::Available(1.0),
+        access,
+        identity_verified,
+        thread_count: 4,
+    }
+}
+
+#[test]
+fn roadmap_cache_lru_and_historical_fallback() {
+    assert_eq!(ROADMAP_LRU_CAP, 10);
+
+    let (inspector, focus) = MockInspector::synthetic_fixture(12, 3, 4, 2, 10_000);
+    let records = inspector.sample_processes().expect("fixture sample");
+    let mut cache = RoadmapCache::new(2);
+
+    let live = cache
+        .build_or_get(
+            &inspector,
+            &records,
+            &focus,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            10_000,
+            5_000,
+            false,
+        )
+        .expect("initial build should succeed");
+    assert_eq!(live.mode, RoadmapMode::Live);
+    assert_eq!(live.focus.key, Some(focus));
+
+    // Cached exited focus falls back to Historical when absent from snapshot.
+    let historical = cache
+        .build_or_get(
+            &inspector,
+            &[],
+            &focus,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            11_000,
+            5_000,
+            false,
+        )
+        .expect("cached exited focus should return historical");
+    assert_eq!(historical.mode, RoadmapMode::Historical);
+
+    // Insert 2 more distinct keys -> evicts oldest (focus).
+    for rec in records.iter().filter(|r| r.key != focus).take(2) {
+        cache
+            .build_or_get(
+                &inspector,
+                &records,
+                &rec.key,
+                RoadmapOptions::default(),
+                RoadmapMode::Live,
+                12_000,
+                5_000,
+                false,
+            )
+            .expect("other build should succeed");
+    }
+
+    let err = cache
+        .build_or_get(
+            &inspector,
+            &[],
+            &focus,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            13_000,
+            5_000,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err, RoadmapError::FocusNotFound);
+
+    // invalidate() clears remaining cached entries.
+    cache.invalidate();
+    let first_other = records.iter().find(|r| r.key != focus).unwrap().key;
+    let err_after_invalidate = cache
+        .build_or_get(
+            &inspector,
+            &[],
+            &first_other,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            14_000,
+            5_000,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_after_invalidate, RoadmapError::FocusNotFound);
+}
+
+#[test]
+fn apply_tick_focus_exit_and_ancestor_ghost() {
+    let (inspector, focus) = MockInspector::synthetic_fixture(10, 2, 2, 1, 10_000);
+    let records = inspector.sample_processes().expect("fixture sample");
+    let mut cache = RoadmapCache::new(ROADMAP_LRU_CAP);
+    let mut model = cache
+        .build_or_get(
+            &inspector,
+            &records,
+            &focus,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            10_000,
+            5_000,
+            false,
+        )
+        .expect("roadmap should build");
+
+    let parent_node = model.ancestors[0].clone();
+    let parent_orig_label = parent_node.label.clone();
+
+    // First tick: nearest ancestor exits -> MissingParent ghost + Inferred/ParentExited edge.
+    let diff_anc = SnapshotDiff {
+        removed: vec![RemovedRow {
+            id: parent_node.id.clone(),
+            key: parent_node.key.unwrap(),
+            name: parent_orig_label.clone(),
+        }],
+        ..Default::default()
+    };
+    let anc_outcome: TickRoadmapOutcome =
+        apply_tick_to_roadmap(&mut model, &diff_anc, 20_000, true, fmt_test_time);
+    assert!(anc_outcome.changed);
+    assert_eq!(anc_outcome.focus_exited_at_ms, None);
+    assert_eq!(model.mode, RoadmapMode::Live);
+
+    let ghost = &model.ancestors[0];
+    assert_eq!(ghost.kind, NodeKind::MissingParent);
+    assert_eq!(ghost.key, None);
+    assert!(!ghost.is_alive);
+    assert_eq!(ghost.exited_at_ms, Some(20_000));
+    assert_eq!(ghost.state, RelationState::Inferred);
+    assert_eq!(ghost.inference, Some(InferenceReason::ParentExited));
+    assert_ne!(ghost.label, parent_orig_label);
+    assert_eq!(ghost.subtitle, "Exited at T+20000");
+    assert_eq!(ghost.evidence.observed_at_ms, 20_000);
+
+    let edge_to_focus = model
+        .ancestor_edges
+        .iter()
+        .find(|e| e.source == ghost.id)
+        .expect("edge from exited ancestor should exist");
+    assert_eq!(edge_to_focus.state, RelationState::Inferred);
+    assert_eq!(edge_to_focus.inference, Some(InferenceReason::ParentExited));
+
+    // Second tick: focus exits -> Historical mode + focus_exited_at_ms.
+    let diff_focus = SnapshotDiff {
+        removed: vec![RemovedRow {
+            id: model.focus.id.clone(),
+            key: focus,
+            name: model.focus.label.clone(),
+        }],
+        ..Default::default()
+    };
+    let focus_outcome = apply_tick_to_roadmap(&mut model, &diff_focus, 21_000, true, fmt_test_time);
+    assert!(focus_outcome.changed);
+    assert_eq!(focus_outcome.focus_exited_at_ms, Some(21_000));
+    assert_eq!(model.mode, RoadmapMode::Historical);
+    assert!(!model.focus.is_alive);
+    assert_eq!(model.focus.exited_at_ms, Some(21_000));
+
+    // Subsequent tick while Historical is a no-op.
+    let noop_outcome = apply_tick_to_roadmap(&mut model, &diff_focus, 22_000, true, fmt_test_time);
+    assert!(!noop_outcome.changed);
+    assert_eq!(noop_outcome.focus_exited_at_ms, None);
+}
+
+#[test]
+fn apply_tick_show_exited_children_true_vs_false() {
+    let (inspector, focus) = MockInspector::synthetic_fixture(12, 5, 2, 1, 10_000);
+    let records = inspector.sample_processes().expect("fixture sample");
+    let options = RoadmapOptions {
+        ancestor_depth: 5,
+        max_children: 3,
+    };
+    let mut cache = RoadmapCache::new(ROADMAP_LRU_CAP);
+    let base_model = cache
+        .build_or_get(
+            &inspector,
+            &records,
+            &focus,
+            options,
+            RoadmapMode::Live,
+            10_000,
+            5_000,
+            false,
+        )
+        .expect("roadmap should build");
+    assert_eq!(base_model.children.len(), 3);
+    assert_eq!(base_model.overflow_children.len(), 2);
+    assert_eq!(base_model.total_children_count, 5);
+
+    let middle_child = base_model.children[1].clone();
+    let diff = SnapshotDiff {
+        removed: vec![RemovedRow {
+            id: middle_child.id.clone(),
+            key: middle_child.key.unwrap(),
+            name: middle_child.label.clone(),
+        }],
+        ..Default::default()
+    };
+
+    // show_exited_children = true: exited child remains dimmed with exited_at_ms.
+    let mut kept_model = base_model.clone();
+    let out_true = apply_tick_to_roadmap(&mut kept_model, &diff, 30_000, true, fmt_test_time);
+    assert!(out_true.changed);
+    assert_eq!(kept_model.children.len(), 3);
+    assert_eq!(kept_model.child_edges.len(), 3);
+    assert_eq!(kept_model.total_children_count, 5);
+    assert!(!kept_model.children[1].is_alive);
+    assert_eq!(kept_model.children[1].exited_at_ms, Some(30_000));
+    assert_eq!(kept_model.children[1].subtitle, "Exited at T+30000");
+
+    // show_exited_children = false: omitted along with edge, counts & summary update, no overflow promotion.
+    let mut pruned_model = base_model;
+    let first_id = pruned_model.children[0].id.clone();
+    let third_id = pruned_model.children[2].id.clone();
+    let out_false = apply_tick_to_roadmap(&mut pruned_model, &diff, 30_000, false, fmt_test_time);
+    assert!(out_false.changed);
+    let remaining_ids: Vec<&str> = pruned_model
+        .children
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(remaining_ids, vec![first_id.as_str(), third_id.as_str()]);
+    assert!(
+        pruned_model
+            .child_edges
+            .iter()
+            .all(|e| e.target != middle_child.id)
+    );
+    assert_eq!(pruned_model.child_edges.len(), 2);
+    assert_eq!(pruned_model.overflow_children.len(), 2);
+    assert_eq!(pruned_model.total_children_count, 4);
+    assert!(pruned_model.summary_sentence.contains("4 child processes"));
+}
+
+#[test]
+fn apply_tick_pid_reuse_does_not_merge_identity() {
+    let focus_rec = make_runtime_proc(
+        100,
+        Some(500),
+        0,
+        "parent.exe",
+        AccessStatus::Accessible,
+        true,
+    );
+    let orig_child = make_runtime_proc(
+        555,
+        Some(1_000),
+        100,
+        "orig-child.exe",
+        AccessStatus::Accessible,
+        true,
+    );
+    let reused_proc = make_runtime_proc(
+        555,
+        Some(9_000),
+        100,
+        "reused-child.exe",
+        AccessStatus::Accessible,
+        true,
+    );
+
+    let inspector = MockInspector::new(vec![focus_rec.clone(), orig_child.clone()], 10_000);
+    let mut cache = RoadmapCache::new(ROADMAP_LRU_CAP);
+    let mut model = cache
+        .build_or_get(
+            &inspector,
+            inspector.records(),
+            &focus_rec.key,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            10_000,
+            5_000,
+            false,
+        )
+        .expect("roadmap should build");
+    assert_eq!(model.children.len(), 1);
+    assert_eq!(model.children[0].id, "555:1000");
+
+    let diff = SnapshotDiff {
+        removed: vec![RemovedRow {
+            id: "555:1000".to_string(),
+            key: orig_child.key,
+            name: orig_child.name.clone(),
+        }],
+        added: vec![reused_proc],
+        ..Default::default()
+    };
+
+    let outcome = apply_tick_to_roadmap(&mut model, &diff, 15_000, true, fmt_test_time);
+    assert!(outcome.changed);
+    assert_eq!(model.children.len(), 1);
+    assert_eq!(model.children[0].id, "555:1000");
+    assert_eq!(model.children[0].key, Some(orig_child.key));
+    assert_eq!(model.children[0].label, "orig-child.exe");
+    assert!(!model.children[0].is_alive);
+    assert_eq!(model.children[0].exited_at_ms, Some(15_000));
+}
+
+#[test]
+fn apply_tick_focus_subtitle_preserves_access_suffix() {
+    let denied_proc = make_runtime_proc(
+        200,
+        Some(1_000),
+        0,
+        "protected.exe",
+        AccessStatus::AccessDenied,
+        true,
+    );
+    let unverified_proc = make_runtime_proc(
+        201,
+        None,
+        0,
+        "unverified.exe",
+        AccessStatus::Accessible,
+        false,
+    );
+
+    let inspector = MockInspector::new(vec![denied_proc.clone(), unverified_proc.clone()], 10_000);
+    let mut cache = RoadmapCache::new(ROADMAP_LRU_CAP);
+
+    let mut denied_model = cache
+        .build_or_get(
+            &inspector,
+            inspector.records(),
+            &denied_proc.key,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            10_000,
+            5_000,
+            false,
+        )
+        .expect("denied roadmap should build");
+    let denied_diff = SnapshotDiff {
+        metrics_updated: vec![MetricDelta {
+            id: denied_model.focus.id.clone(),
+            cpu_percent: Field::Unavailable(UnavailableReason::AccessDenied),
+            private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+            working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+            thread_count: 4,
+        }],
+        ..Default::default()
+    };
+    let out1 = apply_tick_to_roadmap(&mut denied_model, &denied_diff, 11_000, true, fmt_test_time);
+    assert!(out1.changed);
+    assert!(denied_model.focus.subtitle.contains("(access denied)"));
+    assert!(denied_model.focus.subtitle.contains("—"));
+
+    let mut unverified_model = cache
+        .build_or_get(
+            &inspector,
+            inspector.records(),
+            &unverified_proc.key,
+            RoadmapOptions::default(),
+            RoadmapMode::Live,
+            10_000,
+            5_000,
+            false,
+        )
+        .expect("unverified roadmap should build");
+    let unverified_diff = SnapshotDiff {
+        metrics_updated: vec![MetricDelta {
+            id: unverified_model.focus.id.clone(),
+            cpu_percent: Field::Available(12.5),
+            private_working_set_bytes: Field::Available(4 * 1024 * 1024),
+            working_set_bytes: Field::Available(8 * 1024 * 1024),
+            thread_count: 4,
+        }],
+        ..Default::default()
+    };
+    let out2 = apply_tick_to_roadmap(
+        &mut unverified_model,
+        &unverified_diff,
+        11_000,
+        true,
+        fmt_test_time,
+    );
+    assert!(out2.changed);
+    assert!(
+        unverified_model
+            .focus
+            .subtitle
+            .contains("(identity unverified)")
+    );
+    assert!(unverified_model.focus.subtitle.contains("12.5%"));
+}
+
+#[test]
+fn roadmap_why_synthesis_and_search_extended_fields() {
+    let focus_rec = make_runtime_proc(
+        400,
+        Some(1_000),
+        0,
+        "search-host.exe",
+        AccessStatus::Accessible,
+        true,
+    );
+    let mut records = vec![focus_rec.clone()];
+    for i in 0..3 {
+        records.push(make_runtime_proc(
+            500 + i,
+            Some(2_000 + i as i64),
+            400,
+            &format!("child-{i}.exe"),
+            AccessStatus::Accessible,
+            true,
+        ));
+    }
+
+    // 50 modules so item > MAX_HUB_PREVIEW_ITEMS (12) and cap at 40 are both exercised.
+    let mut modules = Vec::new();
+    for i in 0..50 {
+        modules.push(ModuleEntry {
+            name: format!("mod_{i}.dll"),
+            path: format!("C:\\Sys\\mod_{i}.dll"),
+            base_address: 0x1000_0000 + (i as u64) * 0x1000,
+            size_bytes: 4096,
+            company_name: if i == 15 {
+                Some("Contoso Security".to_string())
+            } else {
+                Some("BulkVendor".to_string())
+            },
+        });
+    }
+
+    let endpoints = vec![NetworkEndpoint {
+        protocol: NetProtocol::Tcp4,
+        local_addr: "10.0.0.5".to_string(),
+        local_port: 51_234,
+        remote_addr: Some("203.0.113.9".to_string()),
+        remote_port: Some(8443),
+        state: Some("ESTABLISHED".to_string()),
+    }];
+
+    let services = vec![ServiceEntry {
+        service_name: "AuditAgent".to_string(),
+        display_name: "Audit Helper".to_string(),
+        state: "PAUSED".to_string(),
+        start_type: Some("MANUAL".to_string()),
+    }];
+
+    let inspector = MockInspector::new(records.clone(), 10_000)
+        .with_modules(
+            focus_rec.key,
+            Field::Available(ModuleList {
+                items: modules,
+                checked_at_ms: 10_000,
+                source: "Mock".to_string(),
+            }),
+        )
+        .with_endpoints(
+            focus_rec.key,
+            Field::Available(EndpointList {
+                items: endpoints,
+                checked_at_ms: 10_000,
+                source: "Mock".to_string(),
+            }),
+        )
+        .with_services(
+            focus_rec.key,
+            Field::Available(ServiceList {
+                items: services,
+                checked_at_ms: 10_000,
+                source: "Mock".to_string(),
+            }),
+        );
+
+    let model = build_roadmap(RoadmapInputs {
+        records,
+        focus_key: focus_rec.key,
+        options: RoadmapOptions {
+            ancestor_depth: 5,
+            max_children: 1,
+        },
+        mode: RoadmapMode::Live,
+        observed_at_ms: 10_000,
+        monitoring_started_at_ms: 5_000,
+        detail: inspector.quick_detail(&focus_rec.key),
+        modules: inspector.modules(&focus_rec.key, false),
+        endpoints: inspector.network_endpoints(&focus_rec.key, false),
+        services: inspector.services(&focus_rec.key, false),
+    })
+    .expect("roadmap should build");
+
+    const { assert!(MAX_HUB_PREVIEW_ITEMS == 12) };
+    assert_eq!(model.modules_hub.preview_items.len(), 12);
+    assert_eq!(model.modules_hub.items.len(), 50);
+
+    // get_node_by_id resolves virtual hub and overflow nodes.
+    let hub_node = get_node_by_id(&model, &model.modules_hub.id, &fmt_test_time)
+        .expect("hub node should resolve");
+    assert_eq!(hub_node.kind, NodeKind::ResourceHub);
+    assert_eq!(hub_node.subtitle, "Checked T+10000");
+
+    let overflow_id = format!("overflow:{}", model.focus.id);
+    let overflow_node =
+        get_node_by_id(&model, &overflow_id, &fmt_test_time).expect("overflow node should resolve");
+    assert_eq!(overflow_node.kind, NodeKind::ChildrenOverflow);
+
+    // WhyTarget check on synthesized node.
+    let why = WhyTarget {
+        title: hub_node.label.clone(),
+        subtitle: Some(hub_node.subtitle.clone()),
+        state: hub_node.state,
+        inference: hub_node.inference,
+        evidence: hub_node.evidence.clone(),
+        exited_at_ms: hub_node.exited_at_ms,
+    };
+    assert_eq!(why.state, RelationState::ReportedByWindows);
+
+    // get_edge_by_id resolves both `e:` model edges and `edge:` hub/item/overflow edges.
+    let model_edge_id = model.child_edges[0].id.clone();
+    assert!(model_edge_id.starts_with("e:"));
+    assert!(get_edge_by_id(&model, &model_edge_id).is_some());
+
+    let hub_edge_id = format!("edge:{}->{}", model.focus.id, model.modules_hub.id);
+    assert!(get_edge_by_id(&model, &hub_edge_id).is_some());
+
+    let item_edge_id = format!("edge:{}->mod:0", model.modules_hub.id);
+    let item_edge = get_edge_by_id(&model, &item_edge_id).expect("hub item edge should resolve");
+    assert_eq!(item_edge.source, model.modules_hub.id);
+    assert_eq!(item_edge.target, "mod:0");
+
+    let overflow_edge_id = format!("edge:{}->{}", model.focus.id, overflow_id);
+    assert!(get_edge_by_id(&model, &overflow_edge_id).is_some());
+
+    // NotVisible hub maps edge state to Unavailable.
+    let mut not_visible_model = model.clone();
+    not_visible_model.network_hub.state = HubState::NotVisible;
+    let nv_edge = get_edge_by_id(
+        &not_visible_model,
+        &format!("edge:{}->{}", model.focus.id, model.network_hub.id),
+    )
+    .expect("not visible hub edge should resolve");
+    assert_eq!(nv_edge.state, RelationState::Unavailable);
+
+    // Search matches remote_port, company_name (even beyond preview cap 12!), and service state.
+    let collapsed = BTreeSet::new();
+    let net_matches: Vec<NodeSearchMatch> = search_roadmap_nodes(&model, "8443", &collapsed);
+    assert_eq!(net_matches.len(), 1);
+    assert_eq!(net_matches[0].region, LayoutRegion::Network);
+    assert_eq!(
+        net_matches[0].collapsed_hub_id.as_deref(),
+        Some(model.network_hub.id.as_str())
+    );
+    assert_eq!(net_matches[0].inspect_tab, Some(HubKind::Network));
+
+    let mod_matches = search_roadmap_nodes(&model, "contoso security", &collapsed);
+    assert_eq!(mod_matches.len(), 1);
+    assert_eq!(mod_matches[0].region, LayoutRegion::Modules);
+    assert_eq!(
+        mod_matches[0].collapsed_hub_id.as_deref(),
+        Some(model.modules_hub.id.as_str())
+    );
+    assert_eq!(mod_matches[0].inspect_tab, Some(HubKind::Modules));
+
+    // When expanded, collapsed_hub_id is None while inspect_tab stays set even beyond item 12.
+    let expanded = BTreeSet::from([model.modules_hub.id.clone()]);
+    let mod_expanded_matches = search_roadmap_nodes(&model, "contoso security", &expanded);
+    assert_eq!(mod_expanded_matches.len(), 1);
+    assert_eq!(mod_expanded_matches[0].collapsed_hub_id, None);
+    assert_eq!(mod_expanded_matches[0].inspect_tab, Some(HubKind::Modules));
+
+    let svc_matches = search_roadmap_nodes(&model, "paused", &collapsed);
+    assert_eq!(svc_matches.len(), 1);
+    assert_eq!(svc_matches[0].region, LayoutRegion::Services);
+    assert_eq!(svc_matches[0].inspect_tab, Some(HubKind::Services));
+
+    // Cap at 40 results.
+    let bulk_matches = search_roadmap_nodes(&model, "BulkVendor", &collapsed);
+    assert_eq!(bulk_matches.len(), 40);
+}
+
+#[test]
+fn glossary_contains_20_entries_and_filters() {
+    let entries: &[GlossaryEntry] = GLOSSARY_ENTRIES;
+    assert_eq!(entries.len(), 20);
+    assert_eq!(entries[0].term, "PID (Process Identifier)");
+    assert_eq!(entries[19].term, "Read-only & offline");
+
+    assert_eq!(filter_glossary("").len(), 20);
+    assert_eq!(filter_glossary("   ").len(), 20);
+
+    let auth = filter_glossary("AUTHENTICODE");
+    assert_eq!(auth.len(), 1);
+    assert_eq!(auth[0].term, "Embedded Authenticode signature");
+
+    let svchost = filter_glossary("svchost");
+    assert_eq!(svchost.len(), 1);
+    assert_eq!(svchost[0].term, "Shared service host (svchost)");
+
+    assert!(filter_glossary("no_such_glossary_term_xyz").is_empty());
 }

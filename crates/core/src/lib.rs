@@ -8,11 +8,13 @@ pub mod availability;
 pub mod detail;
 pub mod explorer;
 pub mod format;
+pub mod glossary;
 pub mod highlight;
 pub mod identity;
 pub mod inspector;
 pub mod layout;
 pub mod roadmap;
+pub mod roadmap_runtime;
 pub mod settings;
 pub mod tree;
 
@@ -34,6 +36,7 @@ pub use format::{
     elevation_label, format_base_address, format_bytes, format_cpu, inference_label,
     signature_status_label, state_label, unavailable_text,
 };
+pub use glossary::{GLOSSARY_ENTRIES, GlossaryEntry, filter_glossary};
 pub use highlight::{
     RelationshipGraph, RelationshipHighlight, build_relationship_graph,
     compute_relationship_highlight, resolve_highlight_anchor,
@@ -51,6 +54,10 @@ pub use roadmap::{
     DEFAULT_ANCESTOR_DEPTH, DEFAULT_MAX_CHILDREN, HubKind, HubPreviewItem, HubState, LaunchFacts,
     MAX_HUB_PREVIEW_ITEMS, NodeKind, NodeRole, ResourceHub, RoadmapEdge, RoadmapError,
     RoadmapInputs, RoadmapMode, RoadmapModel, RoadmapNode, RoadmapOptions, build_roadmap,
+};
+pub use roadmap_runtime::{
+    NodeSearchMatch, ROADMAP_LRU_CAP, RoadmapCache, TickRoadmapOutcome, WhyTarget,
+    apply_tick_to_roadmap, get_edge_by_id, get_node_by_id, search_roadmap_nodes,
 };
 pub use settings::{
     AppSettings, DensitySetting, MAX_ANCESTOR_DEPTH, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
