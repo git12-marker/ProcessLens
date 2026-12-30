@@ -332,12 +332,15 @@ impl ProcessLensApp {
                     self.handle_explorer_action(&ctx, explorer_action);
                 }
                 ActiveView::Roadmap => {
+                    let reduce_motion = self.reduced_motion();
                     let graph_action = render_process_graph(
                         ui,
                         &tokens,
                         &mut self.process_graph,
                         &self.selection.signatures,
+                        &self.records_by_id,
                         self.settings.hide_sensitive_values,
+                        reduce_motion,
                     );
                     self.handle_process_graph_action(&ctx, graph_action);
                 }
@@ -538,6 +541,7 @@ impl ProcessLensApp {
         );
         self.process_graph.pending_key = Some(key);
         self.process_graph.loading = true;
+        self.process_graph.error = None;
     }
 
     fn sync_selection_for_key(&mut self, key: ProcessKey) {

@@ -18,6 +18,10 @@ use crate::icons::{IconName, draw_icon};
 use crate::os::format_time_local;
 use crate::theme::{BadgeTone, ThemeTokens, bold_font, pill_badge, semibold_font, toolbar_chip};
 use crate::views::explorer_details::SignatureState;
+use crate::views::graph_canvas::{
+    GraphCanvasAction, GraphCanvasParams, GraphCanvasState, hub_has_preview_items,
+    render_graph_canvas,
+};
 use crate::views::graph_inspector::{
     InspectorAction, InspectorCopiedField, InspectorState, InspectorTab, MAX_INSPECTOR_WIDTH,
     MIN_INSPECTOR_WIDTH, render_graph_inspector, render_inspector_splitter,
@@ -85,6 +89,8 @@ pub struct ProcessGraphState {
     pub layout_mode: GraphLayoutMode,
     pub side_panel_open: bool,
     pub inspector: InspectorState,
+    pub canvas: GraphCanvasState,
+    pub last_why_trigger_id: Option<egui::Id>,
     pub search_query: String,
     pub focus_search_requested: bool,
     pub hint_dismissed: bool,
@@ -112,6 +118,8 @@ impl Default for ProcessGraphState {
             layout_mode: GraphLayoutMode::Standard,
             side_panel_open: true,
             inspector: InspectorState::default(),
+            canvas: GraphCanvasState::default(),
+            last_why_trigger_id: None,
             search_query: String::new(),
             focus_search_requested: false,
             hint_dismissed: false,
@@ -232,6 +240,17 @@ impl ProcessGraphState {
         }
         self.side_panel_open = true;
         self.search_query.clear();
+    }
+
+    /// Returns `true` if a node is selected or hover highlighting is active on the canvas.
+    pub fn has_highlight(&self) -> bool {
+        self.selected_node_id.is_some() || self.canvas.has_highlight()
+    }
+
+    /// Clears node selection and transient canvas hover highlight.
+    pub fn clear_highlight(&mut self) {
+        self.selected_node_id = None;
+        self.canvas.clear_highlight();
     }
 
     /// Selects a node ID and focuses the corresponding Inspector tab.
@@ -428,7 +447,9 @@ pub fn render_process_graph(
     tokens: &ThemeTokens,
     state: &mut ProcessGraphState,
     signatures: &HashMap<ProcessKey, SignatureState>,
+    records_by_id: &BTreeMap<String, ProcessRecord>,
     hide_sensitive: bool,
+    reduce_motion: bool,
 ) -> ProcessGraphAction {
     let mut action = ProcessGraphAction::None;
 
@@ -583,9 +604,29 @@ pub fn render_process_graph(
                 );
                 match state.view_mode {
                     GraphViewMode::Canvas => {
-                        if render_canvas_placeholder(&mut left_ui, tokens, state, &model_snapshot) {
-                            state.view_mode = GraphViewMode::Outline;
-                            left_ui.ctx().request_repaint();
+                        state.canvas.hint_dismissed = state.hint_dismissed;
+                        let canvas_action = render_graph_canvas(
+                            &mut left_ui,
+                            tokens,
+                            &mut state.canvas,
+                            GraphCanvasParams {
+                                model: &model_snapshot,
+                                selected_node_id: state.selected_node_id.as_deref(),
+                                expanded_hubs: &state.expanded_hubs,
+                                filters: state.filters,
+                                layout_mode: state.layout_mode,
+                                search_query: &state.search_query,
+                                records_by_id,
+                                reduce_motion,
+                            },
+                        );
+                        if action == ProcessGraphAction::None {
+                            action = apply_canvas_action(
+                                state,
+                                &model_snapshot,
+                                canvas_action,
+                                left_ui.ctx(),
+                            );
                         }
                     }
                     GraphViewMode::Outline => {
@@ -642,6 +683,49 @@ pub fn render_process_graph(
     );
 
     action
+}
+
+fn apply_canvas_action(
+    state: &mut ProcessGraphState,
+    model: &RoadmapModel,
+    canvas: GraphCanvasAction,
+    ctx: &egui::Context,
+) -> ProcessGraphAction {
+    if canvas != GraphCanvasAction::None {
+        ctx.request_repaint();
+    }
+    match canvas {
+        GraphCanvasAction::None => ProcessGraphAction::None,
+        GraphCanvasAction::SelectNode(id) => {
+            state.select_node(id);
+            ProcessGraphAction::None
+        }
+        GraphCanvasAction::ClearSelection => {
+            state.clear_highlight();
+            ProcessGraphAction::None
+        }
+        GraphCanvasAction::ToggleHub(hub_id) => {
+            if hub_has_preview_items(model, &hub_id) {
+                if !state.expanded_hubs.remove(&hub_id) {
+                    state.expanded_hubs.insert(hub_id.clone());
+                }
+                state.select_node(hub_id);
+            } else {
+                state.select_node(hub_id);
+            }
+            ProcessGraphAction::None
+        }
+        GraphCanvasAction::Recenter(key, label) => ProcessGraphAction::Recenter(key, label),
+        GraphCanvasAction::OpenWhy(target, trigger_id) => {
+            state.last_why_trigger_id = Some(trigger_id);
+            ProcessGraphAction::OpenWhy(target)
+        }
+        GraphCanvasAction::DismissHint => {
+            state.hint_dismissed = true;
+            state.canvas.hint_dismissed = true;
+            ProcessGraphAction::None
+        }
+    }
 }
 
 fn apply_outline_action(
@@ -1481,50 +1565,6 @@ fn render_search_popover(
     }
 }
 
-fn render_canvas_placeholder(
-    ui: &mut egui::Ui,
-    tokens: &ThemeTokens,
-    state: &ProcessGraphState,
-    model: &RoadmapModel,
-) -> bool {
-    let mut switch_to_outline = false;
-    let rect = ui.max_rect();
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, tokens.paper);
-
-    let layout_name = match state.layout_mode {
-        GraphLayoutMode::Standard => "Standard",
-        GraphLayoutMode::Crescent => "Crescent",
-    };
-    let subtitle = format!(
-        "Interactive pan/zoom graph canvas arrives in Task 11 ({layout_name} layout ready).\n{} ancestors · {} children · {} modules · {} endpoints · {} services.",
-        model.ancestors.len(),
-        model.total_children_count,
-        model.modules_hub.count,
-        model.network_hub.count,
-        model.services_hub.count,
-    );
-    render_centered_state(
-        ui,
-        tokens,
-        IconName::Map,
-        &format!(
-            "{} (PID {})",
-            model.focus.label,
-            model.focus.pid.unwrap_or(0)
-        ),
-        &subtitle,
-        Some(&mut |ui: &mut egui::Ui| {
-            let btn = draw_primary_btn(ui, tokens, Some(IconName::List), "Switch to Outline view");
-            annotate_named_button(&btn, "Switch to Outline view");
-            if btn.clicked() {
-                switch_to_outline = true;
-            }
-        }),
-    );
-    switch_to_outline
-}
-
 fn render_centered_state(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
@@ -2174,7 +2214,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out.textures_delta.clear();
@@ -2228,7 +2276,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out.textures_delta.clear();
@@ -2260,7 +2316,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out_net.textures_delta.clear();
@@ -2365,7 +2429,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, true);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    true,
+                    false,
+                );
             },
         );
         out_mod.textures_delta.clear();
@@ -2396,7 +2468,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, true);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    true,
+                    false,
+                );
             },
         );
         out_masked.textures_delta.clear();
@@ -2434,7 +2514,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out_err.textures_delta.clear();
@@ -2464,7 +2552,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out_pop.textures_delta.clear();
@@ -2478,7 +2574,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out_pop2.textures_delta.clear();
@@ -2568,7 +2672,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                let _ = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out.textures_delta.clear();
@@ -2621,7 +2733,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                action = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+                action = render_process_graph(
+                    ui,
+                    &tokens,
+                    &mut graph,
+                    &sigs,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                );
             },
         );
         out_click.textures_delta.clear();
