@@ -455,8 +455,8 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: IconName, color: Color32) 
             c.line(17.66, 6.34, 19.07, 4.93);
         }
         IconName::Moon => {
-            c.arc(12.0, 12.0, 8.5, 15.0, 255.0, 18);
-            c.arc(15.5, 8.5, 6.5, 170.0, 85.0, 12);
+            let pts = moon_crescent_points();
+            c.polyline(&pts, true);
         }
         IconName::Layers => {
             c.polyline(&[(12.0, 2.0), (2.0, 7.0), (12.0, 12.0), (22.0, 7.0)], true);
@@ -514,6 +514,70 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: IconName, color: Color32) 
     }
 }
 
+/// Closed crescent polygon matching `Icon.svelte`'s `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z`.
+///
+/// Both circular arcs share exact intersection endpoints on the `r = 9.0` outer circle so the
+/// contour closes seamlessly with no gap or kink.
+fn moon_crescent_points() -> Vec<(f32, f32)> {
+    const OUTER_CX: f32 = 12.0;
+    const OUTER_CY: f32 = 12.0;
+    const OUTER_R: f32 = 9.0;
+    const INNER_R: f32 = 7.0;
+    const START_DEG: f32 = 5.0;
+    const END_DEG: f32 = 265.0;
+    const OUTER_STEPS: usize = 24;
+    const INNER_STEPS: usize = 16;
+
+    let deg = |d: f32| d * (PI / 180.0);
+    let p1 = (
+        OUTER_CX + OUTER_R * deg(START_DEG).cos(),
+        OUTER_CY + OUTER_R * deg(START_DEG).sin(),
+    );
+    let p2 = (
+        OUTER_CX + OUTER_R * deg(END_DEG).cos(),
+        OUTER_CY + OUTER_R * deg(END_DEG).sin(),
+    );
+
+    // Inner circle center along the outward normal of chord p1->p2 so |p1 - c| = |p2 - c| = INNER_R.
+    let mid = ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5);
+    let chord = (p2.0 - p1.0, p2.1 - p1.1);
+    let half_len = (chord.0 * chord.0 + chord.1 * chord.1).sqrt() * 0.5;
+    let h = (INNER_R * INNER_R - half_len * half_len).max(0.0).sqrt();
+    let inv_len = 1.0 / (half_len * 2.0);
+    // Outward normal pointing toward top-right (+x, -y) so the inner arc curves inward toward (12, 12).
+    let nx = -chord.1 * inv_len;
+    let ny = chord.0 * inv_len;
+    let inner_cx = mid.0 + nx * h;
+    let inner_cy = mid.1 + ny * h;
+
+    let mut inner_start = (p2.1 - inner_cy).atan2(p2.0 - inner_cx);
+    let inner_end = (p1.1 - inner_cy).atan2(p1.0 - inner_cx);
+    if inner_start < inner_end {
+        inner_start += 2.0 * PI;
+    }
+
+    let mut pts = Vec::with_capacity(OUTER_STEPS + INNER_STEPS + 1);
+    // Outer arc from p1 clockwise (Y-down) through bottom-left to p2.
+    for i in 0..=OUTER_STEPS {
+        let t = i as f32 / OUTER_STEPS as f32;
+        let rad = deg(START_DEG + (END_DEG - START_DEG) * t);
+        pts.push((
+            OUTER_CX + OUTER_R * rad.cos(),
+            OUTER_CY + OUTER_R * rad.sin(),
+        ));
+    }
+    // Inner arc from p2 (already pushed) counter-clockwise back to just before p1 (closed by Shape::closed_line).
+    for i in 1..INNER_STEPS {
+        let t = i as f32 / INNER_STEPS as f32;
+        let rad = inner_start + (inner_end - inner_start) * t;
+        pts.push((
+            inner_cx + INNER_R * rad.cos(),
+            inner_cy + INNER_R * rad.sin(),
+        ));
+    }
+    pts
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -545,5 +609,46 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn moon_icon_arcs_connect_closed_crescent() {
+        let pts = moon_crescent_points();
+        assert!(pts.len() >= 30);
+
+        // Consecutive vertices (including closing edge last -> first) must step smoothly with no jump.
+        let mut max_step = 0.0_f32;
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            assert!(
+                (0.0..=24.0).contains(&a.0) && (0.0..=24.0).contains(&a.1),
+                "moon point out of 24x24 viewBox: {a:?}"
+            );
+            let step = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            max_step = max_step.max(step);
+        }
+        assert!(
+            max_step < 2.2,
+            "expected connected crescent contour with no gap, max edge length was {max_step}"
+        );
+
+        // Verify draw_icon emits a single closed path shape (not two disconnected open arcs).
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(24.0));
+            draw_icon(ui.painter(), rect, IconName::Moon, Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        let paths: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Path(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths.len(), 1, "expected a single continuous crescent path");
+        assert!(paths[0].closed, "moon crescent path must be closed");
     }
 }

@@ -521,6 +521,27 @@ pub fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
+pub(crate) fn unicode_fallback_families() -> Vec<InsertFontFamily> {
+    vec![
+        InsertFontFamily {
+            family: FontFamily::Proportional,
+            priority: FontPriority::Lowest,
+        },
+        InsertFontFamily {
+            family: FontFamily::Monospace,
+            priority: FontPriority::Lowest,
+        },
+        InsertFontFamily {
+            family: FontFamily::Name("semibold".into()),
+            priority: FontPriority::Lowest,
+        },
+        InsertFontFamily {
+            family: FontFamily::Name("bold".into()),
+            priority: FontPriority::Lowest,
+        },
+    ]
+}
+
 /// Lazily loads system Unicode/CJK/symbol fallback fonts only when non-ASCII glyphs appear.
 pub fn ensure_unicode_fallback(ctx: &egui::Context, text: &str) {
     if text.is_ascii() {
@@ -534,21 +555,13 @@ pub fn ensure_unicode_fallback(ctx: &egui::Context, text: &str) {
     }
     ctx.data_mut(|d| d.insert_temp(id, true));
 
+    let families = unicode_fallback_families();
     for &(name, path) in UNICODE_FALLBACK_CANDIDATES {
         if let Ok(bytes) = std::fs::read(path) {
             ctx.add_font(FontInsert {
                 name: format!("fallback_{name}"),
                 data: FontData::from_owned(bytes),
-                families: vec![
-                    InsertFontFamily {
-                        family: FontFamily::Proportional,
-                        priority: FontPriority::Lowest,
-                    },
-                    InsertFontFamily {
-                        family: FontFamily::Monospace,
-                        priority: FontPriority::Lowest,
-                    },
-                ],
+                families: families.clone(),
             });
         }
     }
@@ -968,5 +981,51 @@ mod tests {
             assert!(resp.rect.height() >= 26.0);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn unicode_fallback_registers_custom_weight_families() {
+        let families = unicode_fallback_families();
+        let has_family = |target: FontFamily| {
+            families
+                .iter()
+                .any(|f| f.family == target && f.priority == FontPriority::Lowest)
+        };
+        assert!(has_family(FontFamily::Proportional));
+        assert!(has_family(FontFamily::Monospace));
+        assert!(has_family(FontFamily::Name("semibold".into())));
+        assert!(has_family(FontFamily::Name("bold".into())));
+
+        let ctx = egui::Context::default();
+        load_windows_fonts(&ctx);
+        ensure_unicode_fallback(&ctx, "日本語");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+
+        let has_any_font_on_disk = UNICODE_FALLBACK_CANDIDATES
+            .iter()
+            .any(|&(_, path)| std::path::Path::new(path).exists());
+        if has_any_font_on_disk {
+            let prop_has_fallback = ctx.fonts(|f| {
+                f.definitions()
+                    .families
+                    .get(&FontFamily::Proportional)
+                    .is_some_and(|list| list.iter().any(|n| n.starts_with("fallback_")))
+            });
+            if prop_has_fallback {
+                for name in ["semibold", "bold"] {
+                    let has_fallback = ctx.fonts(|f| {
+                        f.definitions()
+                            .families
+                            .get(&FontFamily::Name(name.into()))
+                            .is_some_and(|list| list.iter().any(|n| n.starts_with("fallback_")))
+                    });
+                    assert!(
+                        has_fallback,
+                        "expected fallback font registered in custom family '{name}'"
+                    );
+                }
+            }
+        }
     }
 }

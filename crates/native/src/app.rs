@@ -34,6 +34,7 @@ pub struct ProcessLensApp {
     use_warp: bool,
     adapter_label: Option<String>,
     system_dark: bool,
+    last_window_focused: bool,
     last_applied_dark: Option<bool>,
     last_applied_density: Option<DensitySetting>,
     active_view: ActiveView,
@@ -117,6 +118,7 @@ impl ProcessLensApp {
             use_warp,
             adapter_label,
             system_dark,
+            last_window_focused: true,
             last_applied_dark: Some(is_dark),
             last_applied_density: Some(initial_density),
             active_view: ActiveView::Explorer,
@@ -175,6 +177,12 @@ impl ProcessLensApp {
     /// Renders the full vertical-slice UI without requiring an `eframe::Frame` handle.
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let window_focused = ctx.input(|i| i.focused);
+        if window_focused && !self.last_window_focused {
+            self.system_dark = detect_system_dark_mode();
+        }
+        self.last_window_focused = window_focused;
+
         self.consume_pending_snapshot(&ctx);
         let _ = self.backend.drain_worker_responses();
         if self.needs_projection {
@@ -211,7 +219,7 @@ impl ProcessLensApp {
                 render_top_bar(ui, &tokens, self.active_view, roadmap_label, roadmap_pid)
             })
             .inner;
-        self.handle_top_bar_action(top_action, is_dark);
+        self.handle_top_bar_action(&ctx, top_action, is_dark);
 
         // StatusBar (28 px) + live polite announcer anchor
         let toggle_sensitive = egui::Panel::bottom("processlens_statusbar")
@@ -245,6 +253,7 @@ impl ProcessLensApp {
                 } else {
                     "Sensitive values shown."
                 });
+            ctx.request_repaint();
         }
 
         // Main workspace panel
@@ -263,7 +272,7 @@ impl ProcessLensApp {
                     self.last_error.as_deref(),
                     self.settings.hide_sensitive_values,
                 );
-                self.handle_explorer_action(explorer_action);
+                self.handle_explorer_action(&ctx, explorer_action);
             });
 
         self.backend
@@ -341,9 +350,17 @@ impl ProcessLensApp {
         }
     }
 
-    fn handle_top_bar_action(&mut self, action: TopBarAction, currently_dark: bool) {
+    fn handle_top_bar_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: TopBarAction,
+        currently_dark: bool,
+    ) {
+        if action == TopBarAction::None {
+            return;
+        }
         match action {
-            TopBarAction::None => {}
+            TopBarAction::None => unreachable!(),
             TopBarAction::NavigateExplorer => {
                 self.active_view = ActiveView::Explorer;
             }
@@ -377,11 +394,15 @@ impl ProcessLensApp {
                     .announce("Settings drawer arrives in the next milestone.");
             }
         }
+        ctx.request_repaint();
     }
 
-    fn handle_explorer_action(&mut self, action: ExplorerAction) {
+    fn handle_explorer_action(&mut self, ctx: &egui::Context, action: ExplorerAction) {
+        if action == ExplorerAction::None {
+            return;
+        }
         match action {
-            ExplorerAction::None => {}
+            ExplorerAction::None => unreachable!(),
             ExplorerAction::ProjectionChanged => {
                 self.needs_projection = true;
             }
@@ -436,6 +457,7 @@ impl ProcessLensApp {
                 self.announcer.announce(msg);
             }
         }
+        ctx.request_repaint();
     }
 
     fn persist_settings(&self) {
@@ -586,7 +608,7 @@ mod tests {
         assert_eq!(app.active_interval_ms, None);
         assert_eq!(app.settings.refresh_interval_ms, None);
 
-        app.handle_explorer_action(ExplorerAction::TogglePause);
+        app.handle_explorer_action(&ctx, ExplorerAction::TogglePause);
         assert!(!app.paused);
         assert_eq!(app.active_interval_ms, Some(1_000));
         assert_eq!(
@@ -631,6 +653,157 @@ mod tests {
         assert!(
             !app.exit_diagnostics_printed,
             "first_populated_frame log must not suppress final exit summary"
+        );
+    }
+
+    #[test]
+    fn action_requests_immediate_repaint() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            settings,
+            std::env::temp_dir().join("processlens_unused_repaint_action_phase1.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        out.textures_delta.clear();
+        let settle_pause = |ctx: &egui::Context, app: &mut ProcessLensApp, t: f64| {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            o.textures_delta.clear();
+            o
+        };
+        let _ = settle_pause(&ctx, &mut app, 0.2);
+        let idle = settle_pause(&ctx, &mut app, 0.5);
+        assert_eq!(
+            idle.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay),
+            Some(Duration::MAX),
+            "app must be idle before action"
+        );
+
+        // Explorer Pause toggle while paused must request an immediate follow-up frame.
+        let mut out_pause = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                app.handle_explorer_action(ui.ctx(), ExplorerAction::TogglePause);
+            },
+        );
+        out_pause.textures_delta.clear();
+        assert_eq!(
+            out_pause
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay),
+            Some(Duration::ZERO),
+            "TogglePause must schedule immediate repaint"
+        );
+        assert!(!app.paused);
+
+        // Pause again, then verify filter/projection action requests immediate repaint.
+        app.paused = true;
+        let mut out_filter = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.1),
+                ..Default::default()
+            },
+            |ui| {
+                app.handle_explorer_action(ui.ctx(), ExplorerAction::ProjectionChanged);
+            },
+        );
+        out_filter.textures_delta.clear();
+        assert_eq!(
+            out_filter
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay),
+            Some(Duration::ZERO),
+            "ProjectionChanged must schedule immediate repaint"
+        );
+        assert!(app.needs_projection);
+
+        // Clicking "Hide sensitive values" in StatusBar while paused must request immediate repaint.
+        let _ = settle_pause(&ctx, &mut app, 1.2);
+        let a11y_frame = settle_pause(&ctx, &mut app, 1.5);
+        let sensitive_rect = a11y_frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|u| {
+                u.nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("Hide sensitive values"))
+                    .and_then(|(_, n)| n.bounds())
+            })
+            .expect("Hide sensitive values button bounds");
+        let click_pos = egui::pos2(
+            ((sensitive_rect.x0 + sensitive_rect.x1) * 0.5) as f32,
+            ((sensitive_rect.y0 + sensitive_rect.y1) * 0.5) as f32,
+        );
+        let mut out_click = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        out_click.textures_delta.clear();
+        assert!(app.settings.hide_sensitive_values);
+        assert_eq!(
+            out_click
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay),
+            Some(Duration::ZERO),
+            "toggling Hide sensitive values while paused must schedule immediate repaint"
         );
     }
 }

@@ -25,7 +25,6 @@ const DEFAULT_WIDTH: f32 = 1360.0;
 const DEFAULT_HEIGHT: f32 = 880.0;
 const MIN_WIDTH: f32 = 1024.0;
 const MIN_HEIGHT: f32 = 640.0;
-const APP_ICON_PNG: &[u8] = include_bytes!("../../app/icons/128x128.png");
 
 /// Records each step taken by the explicit adapter fallback policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +84,9 @@ pub fn run_with_adapter_fallback<T, E>(
 }
 
 fn load_embedded_icon() -> egui::IconData {
-    let image = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
-        .expect("embedded 128x128 PNG icon should decode")
-        .into_rgba8();
-    let (width, height) = image.dimensions();
+    let (rgba, width, height) = crate::theme::load_brand_icon_rgba();
     egui::IconData {
-        rgba: image.into_raw(),
+        rgba,
         width,
         height,
     }
@@ -130,6 +126,23 @@ pub fn build_native_options(use_warp: bool) -> eframe::NativeOptions {
     let policy = adapter_request_config(use_warp);
     let mut create_new = WgpuSetupCreateNew::without_display_handle();
     create_new.instance_descriptor.backends = policy.backends;
+    create_new.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+
+        wgpu::DeviceDescriptor {
+            label: Some("egui wgpu device"),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..base_limits
+            },
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }
+    });
     create_new.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
         select_adapter(adapters, surface, policy.force_fallback_adapter)
     }));
