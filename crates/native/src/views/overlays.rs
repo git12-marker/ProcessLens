@@ -551,15 +551,18 @@ pub fn render_settings_modal(
                                             |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let dec_enabled = tx.draft.ancestor_depth > MIN_ANCESTOR_DEPTH;
                                                     let dec = draw_small_btn(
                                                         ui,
                                                         tokens,
                                                         "-",
-                                                        tx.draft.ancestor_depth > MIN_ANCESTOR_DEPTH,
+                                                        dec_enabled,
                                                     );
                                                     annotate_named_button(&dec, "Decrease ancestor depth");
-                                                    depth_ids.push(dec.id);
-                                                    if dec.clicked() && tx.draft.ancestor_depth > MIN_ANCESTOR_DEPTH {
+                                                    if dec_enabled {
+                                                        depth_ids.push(dec.id);
+                                                    }
+                                                    if dec.clicked() && dec_enabled {
                                                         tx.draft.ancestor_depth -= 1;
                                                         tx.depth_text = tx.draft.ancestor_depth.to_string();
                                                         tx.error = None;
@@ -586,15 +589,18 @@ pub fn render_settings_modal(
                                                         tx.depth_text = tx.draft.ancestor_depth.to_string();
                                                     }
 
+                                                    let inc_enabled = tx.draft.ancestor_depth < MAX_ANCESTOR_DEPTH;
                                                     let inc = draw_small_btn(
                                                         ui,
                                                         tokens,
                                                         "+",
-                                                        tx.draft.ancestor_depth < MAX_ANCESTOR_DEPTH,
+                                                        inc_enabled,
                                                     );
                                                     annotate_named_button(&inc, "Increase ancestor depth");
-                                                    depth_ids.push(inc.id);
-                                                    if inc.clicked() && tx.draft.ancestor_depth < MAX_ANCESTOR_DEPTH {
+                                                    if inc_enabled {
+                                                        depth_ids.push(inc.id);
+                                                    }
+                                                    if inc.clicked() && inc_enabled {
                                                         tx.draft.ancestor_depth += 1;
                                                         tx.depth_text = tx.draft.ancestor_depth.to_string();
                                                         tx.error = None;
@@ -656,8 +662,7 @@ pub fn render_settings_modal(
                             });
 
                         // Footer
-                        let footer_rect = render_footer_sep(ui, tokens);
-                        let _ = footer_rect;
+                        render_footer_sep(ui, tokens);
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
@@ -1343,7 +1348,7 @@ fn draw_small_btn(ui: &mut egui::Ui, tokens: &ThemeTokens, label: &str, enabled:
             Stroke::new(1.0, tokens.rule),
             StrokeKind::Inside,
         );
-        if resp.has_focus() {
+        if enabled && resp.has_focus() {
             ui.painter().rect_stroke(
                 rect,
                 radius,
@@ -1442,7 +1447,7 @@ fn apply_tab_trap(
         let next_id = focusable[next_idx];
         ctx.memory_mut(|m| m.request_focus(next_id));
         ctx.request_repaint();
-    } else if current.is_some_and(|fid| !focusable.contains(&fid)) {
+    } else if current.is_none_or(|fid| !focusable.contains(&fid)) {
         let target = focusable[0];
         ctx.memory_mut(|m| m.request_focus(target));
         ctx.request_repaint();
@@ -1702,5 +1707,176 @@ mod tests {
             "expected svchost entry in glossary text, got: {gtext}"
         );
         assert!(!gtext.contains("Catalog signature"));
+    }
+
+    #[test]
+    fn settings_tab_trap_skips_disabled_depth_buttons() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let tokens = crate::theme::tokens_for(true);
+
+        for (depth, forbidden_label, expected_label) in [
+            (
+                3_usize,
+                "Decrease ancestor depth",
+                "Increase ancestor depth",
+            ),
+            (
+                10_usize,
+                "Increase ancestor depth",
+                "Decrease ancestor depth",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut tx = super::SettingsTransaction::begin(&AppSettings {
+                ancestor_depth: depth,
+                ..AppSettings::default()
+            });
+            let mut visited_labels = Vec::new();
+            let mut t = 0.0_f64;
+
+            // Initial settle so focus_initialized seeds Close settings.
+            for _ in 0..2 {
+                t += 0.05;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert_eq!(
+                            super::render_settings_modal(ui, &tokens, &mut tx),
+                            super::SettingsModalAction::None
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+            }
+
+            // Tab around the entire SettingsModal ring and inspect AccessKit focus labels.
+            let mut label_by_id = std::collections::HashMap::new();
+            for _ in 0..16 {
+                t += 0.05;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events: vec![egui::Event::Key {
+                            key: egui::Key::Tab,
+                            physical_key: Some(egui::Key::Tab),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert_eq!(
+                            super::render_settings_modal(ui, &tokens, &mut tx),
+                            super::SettingsModalAction::None
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                let update = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                for (id, node) in &update.nodes {
+                    if let Some(lbl) = node.label() {
+                        label_by_id.insert(*id, lbl.to_string());
+                    }
+                }
+                let focus_id = update.focus;
+                let lbl = label_by_id
+                    .get(&focus_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("<unknown:{focus_id:?}>"));
+                assert!(
+                    ctx.memory(|m| m.focused()).is_some(),
+                    "focus must never become None while tabbing SettingsModal at depth={depth}"
+                );
+                visited_labels.push(lbl);
+            }
+
+            assert!(
+                !visited_labels.iter().any(|l| l == forbidden_label),
+                "disabled button {forbidden_label:?} must be skipped at depth={depth}; visited={visited_labels:?}"
+            );
+            assert!(
+                visited_labels.iter().any(|l| l == expected_label),
+                "enabled button {expected_label:?} should be reachable at depth={depth}; visited={visited_labels:?}"
+            );
+            assert!(
+                visited_labels.iter().any(|l| l == "Default ancestor depth"),
+                "depth TextEdit should be reachable at depth={depth}; visited={visited_labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn historical_roadmap_ignores_show_exited_children_reenable() {
+        let path = unique_settings_path("hist_show_exited");
+        let initial = AppSettings {
+            start_paused: true,
+            show_exited_children: false,
+            ..AppSettings::default()
+        };
+        save_to_path(&path, &initial).expect("seed settings");
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            initial,
+            path.clone(),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let code_rec = app.find_record_by_name("Code.exe").expect("Code.exe");
+        app.open_roadmap_for_test(&ctx, code_rec);
+        for step in 0..40 {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            o.textures_delta.clear();
+            if app.has_roadmap_model() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.has_roadmap_model());
+        assert!(app.mark_roadmap_historical_for_test());
+        let gen_before = app.pending_roadmap_gen();
+
+        app.open_settings(&ctx);
+        app.edit_settings_draft(|d| {
+            d.show_exited_children = true;
+        });
+        assert!(app.save_settings(&ctx).is_ok());
+        assert_eq!(
+            app.pending_roadmap_gen(),
+            gen_before,
+            "re-enabling show_exited_children on a Historical roadmap must not dispatch a refetch"
+        );
+        assert!(
+            !app.is_roadmap_loading(),
+            "Historical roadmap must not enter loading state on show_exited_children toggle"
+        );
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

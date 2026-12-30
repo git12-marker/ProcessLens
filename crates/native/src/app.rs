@@ -211,6 +211,7 @@ impl ProcessLensApp {
 
     /// Opens the transactional `SettingsModal` without touching disk.
     pub fn open_settings(&mut self, ctx: &egui::Context) {
+        self.process_graph.canvas.close_context_menu();
         self.why_target = None;
         self.why_focus_init = false;
         self.glossary_open = false;
@@ -223,6 +224,7 @@ impl ProcessLensApp {
 
     /// Opens the right-side `GlossaryDrawer`.
     pub fn open_glossary(&mut self, ctx: &egui::Context) {
+        self.process_graph.canvas.close_context_menu();
         self.why_target = None;
         self.why_focus_init = false;
         if let Some(tx) = self.settings_tx.take() {
@@ -238,6 +240,7 @@ impl ProcessLensApp {
 
     /// Opens the `Keyboard shortcuts` modal.
     pub fn open_shortcuts(&mut self, ctx: &egui::Context) {
+        self.process_graph.canvas.close_context_menu();
         self.why_target = None;
         self.why_focus_init = false;
         if let Some(tx) = self.settings_tx.take() {
@@ -400,7 +403,13 @@ impl ProcessLensApp {
                         );
                     }
                 }
-            } else if let Some(key) = self.process_graph.focus_key {
+            } else if self
+                .process_graph
+                .model
+                .as_ref()
+                .is_some_and(|m| m.mode != RoadmapMode::Historical)
+                && let Some(key) = self.process_graph.focus_key
+            {
                 self.dispatch_roadmap_request(key, false);
             }
         }
@@ -421,9 +430,16 @@ impl ProcessLensApp {
             .why_return_focus_id
             .take()
             .or_else(|| self.process_graph.last_why_trigger_id.take());
-        if !self.any_overlay_open()
-            && let Some(id) = restore_id
-        {
+        if self.any_overlay_open() {
+            // Re-seed focus inside whichever underlying modal/drawer remains visible.
+            if let Some(tx) = &mut self.settings_tx {
+                tx.focus_initialized = false;
+            } else if self.glossary_open {
+                self.glossary_state.focus_initialized = false;
+            } else if self.shortcuts_open {
+                self.shortcuts_focus_init = false;
+            }
+        } else if let Some(id) = restore_id {
             ctx.memory_mut(|m| m.request_focus(id));
         }
         ctx.request_repaint();
@@ -476,28 +492,28 @@ impl ProcessLensApp {
 
         // 1. Pre-TextEdit Escape interception (6-level precedence).
         if esc_pressed {
-            let esc_consumed = ctx.input_mut(|i| {
-                let idx = i.events.iter().position(|ev| {
-                    matches!(
-                        ev,
-                        egui::Event::Key {
-                            key: egui::Key::Escape,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } if !modifiers.ctrl && !modifiers.alt && !modifiers.command
-                    )
+            let esc_action = route_escape(&sc);
+            let esc_consumed = esc_action.is_some()
+                && ctx.input_mut(|i| {
+                    let idx = i.events.iter().position(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if !modifiers.ctrl && !modifiers.alt && !modifiers.command
+                        )
+                    });
+                    if let Some(idx) = idx {
+                        i.events.remove(idx);
+                        true
+                    } else {
+                        false
+                    }
                 });
-                if let Some(idx) = idx
-                    && route_escape(&sc).is_some()
-                {
-                    i.events.remove(idx);
-                    true
-                } else {
-                    false
-                }
-            });
-            if esc_consumed && let Some(esc_action) = route_escape(&sc) {
+            if esc_consumed && let Some(esc_action) = esc_action {
                 match esc_action {
                     ShortcutAction::CloseContextMenu => {
                         self.process_graph.canvas.close_context_menu();
@@ -603,6 +619,7 @@ impl ProcessLensApp {
                         if let Some(node) =
                             get_node_by_id(model, target_id, &|ts| format_time_local(Some(ts)))
                         {
+                            self.process_graph.canvas.close_context_menu();
                             self.why_return_focus_id = self
                                 .process_graph
                                 .last_why_trigger_id
@@ -728,6 +745,25 @@ impl ProcessLensApp {
                 .chain(m.overflow_children.iter())
                 .any(|c| !c.is_alive)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_roadmap_gen(&self) -> u64 {
+        self.process_graph.pending_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_roadmap_loading(&self) -> bool {
+        self.process_graph.loading
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_roadmap_historical_for_test(&mut self) -> bool {
+        let Some(model_arc) = &mut self.process_graph.model else {
+            return false;
+        };
+        Arc::make_mut(model_arc).mode = RoadmapMode::Historical;
+        true
     }
 
     /// Formats a structured single-line diagnostics summary for `--diagnostics` / benchmarks.
@@ -923,9 +959,14 @@ impl ProcessLensApp {
 
         // Active overlay layer (highest Escape-precedence dialog rendered above inert backdrop)
         if let Some(target) = self.why_target.clone() {
-            let restore_id = self
-                .why_return_focus_id
-                .or(self.process_graph.last_why_trigger_id);
+            let has_underlying_overlay =
+                self.settings_tx.is_some() || self.glossary_open || self.shortcuts_open;
+            let restore_id = (!has_underlying_overlay)
+                .then(|| {
+                    self.why_return_focus_id
+                        .or(self.process_graph.last_why_trigger_id)
+                })
+                .flatten();
             if render_why_modal(ui, &tokens, &target, restore_id, &mut self.why_focus_init) {
                 self.close_why_modal(&ctx);
             }
@@ -1380,6 +1421,7 @@ impl ProcessLensApp {
                 let _ = self.select_parent_exact(parent_key);
             }
             ExplorerAction::OpenWhy(target) => {
+                self.process_graph.canvas.close_context_menu();
                 self.why_return_focus_id = ctx.memory(|m| m.focused());
                 self.why_target = Some(target);
                 self.why_focus_init = false;
@@ -1448,6 +1490,7 @@ impl ProcessLensApp {
                 }
             }
             ProcessGraphAction::OpenWhy(target) => {
+                self.process_graph.canvas.close_context_menu();
                 self.why_return_focus_id = self
                     .process_graph
                     .last_why_trigger_id
@@ -2329,7 +2372,22 @@ mod tests {
         click_label(&ctx, &mut app, &mut t, "Close glossary");
         assert!(!app.glossary_open);
 
-        // Shortcuts modal via `?` (Shift+Slash): Tab trapping -> idle check -> Done close
+        // Shortcuts modal via TopBar button -> Tab -> Close shortcuts button -> backdrop dismiss -> `?`
+        click_label(&ctx, &mut app, &mut t, "Open keyboard shortcuts");
+        assert!(app.shortcuts_open);
+        assert_idle(&ctx, &mut app, &mut t, "shortcuts open (topbar)");
+        click_label(&ctx, &mut app, &mut t, "Close shortcuts");
+        assert!(!app.shortcuts_open);
+
+        // Backdrop click dismisses Glossary drawer.
+        let _ = click_label(&ctx, &mut app, &mut t, "Open glossary");
+        assert!(app.glossary_open);
+        let _ = click_at(&ctx, &mut app, &mut t, egui::pos2(120.0, 200.0));
+        assert!(
+            !app.glossary_open,
+            "clicking backdrop must close GlossaryDrawer"
+        );
+
         let shift = egui::Modifiers {
             shift: true,
             ..Default::default()
@@ -2354,13 +2412,15 @@ mod tests {
         click_label(&ctx, &mut app, &mut t, "Done");
         assert!(!app.shortcuts_open);
 
-        // Settings modal: open -> live preview toggle -> Cancel rollback -> reopen -> Save -> Reset -> Close
+        // Settings modal: live preview -> Cancel rollback -> depth +/- & TextEdit -> checkboxes -> Save -> Reset deletes file -> Close
         let before_disk = std::fs::read_to_string(&settings_path).expect("read before");
         let _ = click_label(&ctx, &mut app, &mut t, "Open settings");
         assert!(app.settings_tx.is_some());
         assert_idle(&ctx, &mut app, &mut t, "settings open");
         click_label(&ctx, &mut app, &mut t, "Reduce motion");
         assert!(app.settings.reduce_motion);
+        click_label(&ctx, &mut app, &mut t, "Hide sensitive values");
+        assert!(app.settings.hide_sensitive_values);
         assert_eq!(
             std::fs::read_to_string(&settings_path).expect("read during preview"),
             before_disk
@@ -2368,6 +2428,7 @@ mod tests {
         click_label(&ctx, &mut app, &mut t, "Cancel");
         assert!(app.settings_tx.is_none());
         assert!(!app.settings.reduce_motion);
+        assert!(!app.settings.hide_sensitive_values);
         assert_eq!(
             std::fs::read_to_string(&settings_path).expect("read after cancel"),
             before_disk
@@ -2375,15 +2436,46 @@ mod tests {
 
         click_label(&ctx, &mut app, &mut t, "Open settings");
         click_label(&ctx, &mut app, &mut t, "Increase ancestor depth");
+        assert_eq!(app.settings_tx.as_ref().unwrap().draft.ancestor_depth, 6);
+        click_label(&ctx, &mut app, &mut t, "Decrease ancestor depth");
+        assert_eq!(app.settings_tx.as_ref().unwrap().draft.ancestor_depth, 5);
+        let depth_edit_frame = click_label(&ctx, &mut app, &mut t, "Default ancestor depth");
+        let _ = depth_edit_frame;
+        let _ = press_key(
+            &ctx,
+            &mut app,
+            &mut t,
+            egui::Key::A,
+            egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+        );
+        let _ = run_frame(
+            &ctx,
+            &mut app,
+            &mut t,
+            vec![egui::Event::Text("7".to_string())],
+        );
+        assert_eq!(app.settings_tx.as_ref().unwrap().draft.ancestor_depth, 7);
+        click_label(&ctx, &mut app, &mut t, "Start paused");
+        assert!(!app.settings_tx.as_ref().unwrap().draft.start_paused);
+        click_label(&ctx, &mut app, &mut t, "Show exited children");
+        assert!(!app.settings_tx.as_ref().unwrap().draft.show_exited_children);
         click_label(&ctx, &mut app, &mut t, "Save");
         assert!(app.settings_tx.is_none());
-        assert_eq!(
-            crate::persistence::load_from_path(&settings_path).ancestor_depth,
-            6
-        );
+        let saved_disk = crate::persistence::load_from_path(&settings_path);
+        assert_eq!(saved_disk.ancestor_depth, 7);
+        assert!(!saved_disk.start_paused);
+        assert!(!saved_disk.show_exited_children);
         click_label(&ctx, &mut app, &mut t, "Open settings");
         click_label(&ctx, &mut app, &mut t, "Reset defaults");
         assert_eq!(app.settings, AppSettings::default());
+        assert!(
+            !settings_path.exists(),
+            "Reset defaults must delete settings.json on disk"
+        );
         click_label(&ctx, &mut app, &mut t, "Close settings");
         assert!(app.settings_tx.is_none());
 
@@ -2474,6 +2566,35 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        // Explorer column sort header click (PID).
+        let pid_hdr_frame = run_frame(&ctx, &mut app, &mut t, Vec::new());
+        let pid_hdr_bounds = pid_hdr_frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update")
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == egui::accesskit::Role::ColumnHeader && n.label() == Some("PID")
+            })
+            .and_then(|(_, n)| n.bounds())
+            .expect("PID column header bounds");
+        let pid_hdr_pos = if pid_hdr_bounds.x0.is_finite()
+            && pid_hdr_bounds.x1.is_finite()
+            && pid_hdr_bounds.y0.is_finite()
+            && pid_hdr_bounds.y1.is_finite()
+        {
+            egui::pos2(
+                ((pid_hdr_bounds.x0 + pid_hdr_bounds.x1) * 0.5) as f32,
+                ((pid_hdr_bounds.y0 + pid_hdr_bounds.y1) * 0.5) as f32,
+            )
+        } else {
+            panic!("non-finite PID column header bounds: {pid_hdr_bounds:?}");
+        };
+        click_at(&ctx, &mut app, &mut t, pid_hdr_pos);
+        assert_eq!(app.explorer.sort_column, processlens_core::SortColumn::Pid);
 
         // Details Why? button -> opens Why modal -> Esc closes & restores focus
         let _ = click_label(&ctx, &mut app, &mut t, "Why?");
@@ -2583,8 +2704,38 @@ mod tests {
         click_label(&ctx, &mut app, &mut t, "Refresh");
         assert_eq!(app.announcer.last_message(), "Details refreshed.");
 
-        // Standalone Why? Esc restores exact trigger focus ID on a live focusable widget.
+        // Opening Settings/Glossary/Shortcuts closes any open graph context menu so first Esc closes the visible modal.
         let focus_id = app.process_graph.model.as_ref().unwrap().focus.id.clone();
+        for (open_btn, expected_closed) in [
+            ("Open settings", "settings"),
+            ("Open glossary", "glossary"),
+            ("Open keyboard shortcuts", "shortcuts"),
+        ] {
+            app.process_graph.canvas.context_menu =
+                Some(crate::views::graph_canvas::GraphContextMenu {
+                    node_id: focus_id.clone(),
+                    x: 80.0,
+                    y: 80.0,
+                });
+            click_label(&ctx, &mut app, &mut t, open_btn);
+            assert!(
+                app.process_graph.canvas.context_menu.is_none(),
+                "opening {expected_closed} must close hidden graph context menu"
+            );
+            let _ = press_key(
+                &ctx,
+                &mut app,
+                &mut t,
+                egui::Key::Escape,
+                egui::Modifiers::NONE,
+            );
+            assert!(
+                !app.any_overlay_open(),
+                "first Esc must close {expected_closed} directly"
+            );
+        }
+
+        // Clicking a live Why? button while it holds focus restores focus to that button on Esc.
         let real_trigger_id = app
             .process_graph
             .search_input_id
@@ -2604,7 +2755,7 @@ mod tests {
         );
         assert!(app.why_target.is_none());
         assert_eq!(ctx.memory(|m| m.focused()), Some(real_trigger_id));
-        // Blur the restored search input so the 6-level stack test starts cleanly.
+        // Blur the restored search input so the stacked test starts cleanly.
         let _ = press_key(
             &ctx,
             &mut app,
@@ -2618,34 +2769,16 @@ mod tests {
             "after blur restored search"
         );
 
-        // Live 6-level Escape stack on Process Graph:
-        // (1) context menu -> (2) Why? -> (3) Settings -> (4) blur search -> (5) clear highlight -> (6) return to Explorer
-        app.process_graph.canvas.context_menu =
-            Some(crate::views::graph_canvas::GraphContextMenu {
-                node_id: focus_id.clone(),
-                x: 80.0,
-                y: 80.0,
-            });
+        // Stacked Why? over SettingsModal: both Esc AND Close click keep focus inside SettingsModal (never None or outside).
+        let sentinel_outside_id = real_trigger_id;
         app.open_settings(&ctx);
+        app.why_return_focus_id = Some(sentinel_outside_id);
         app.why_target = Some(processlens_core::WhyTarget::from_node(
             &app.process_graph.model.as_ref().unwrap().focus,
         ));
         app.why_focus_init = false;
         let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
-
-        // Esc 1: closes context menu first
-        let _ = press_key(
-            &ctx,
-            &mut app,
-            &mut t,
-            egui::Key::Escape,
-            egui::Modifiers::NONE,
-        );
-        assert!(app.process_graph.canvas.context_menu.is_none());
-        assert!(app.why_target.is_some());
-        assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 1");
-        // Esc 2: closes Why? while keeping focus trapped inside underlying SettingsModal
-        let _ = press_key(
+        let esc2_frame = press_key(
             &ctx,
             &mut app,
             &mut t,
@@ -2654,8 +2787,66 @@ mod tests {
         );
         assert!(app.why_target.is_none());
         assert!(app.settings_tx.is_some());
-        assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 2");
-        // Esc 3: closes Settings (rolling back any draft)
+        let focused_after_esc2 = ctx.memory(|m| m.focused());
+        assert!(
+            focused_after_esc2.is_some(),
+            "focus must return inside SettingsModal after Esc closes stacked Why? (must not be None)"
+        );
+        assert_ne!(
+            focused_after_esc2,
+            Some(sentinel_outside_id),
+            "focus must not leak outside SettingsModal when Why? closes over SettingsModal"
+        );
+        let esc2_update = esc2_frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let close_settings_id = esc2_update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Close settings"))
+            .map(|(id, _)| *id);
+        assert_eq!(
+            close_settings_id,
+            Some(esc2_update.focus),
+            "expected focus to land on Close settings inside SettingsModal after Esc 2"
+        );
+
+        // Repeat with clicking Why? Close button over SettingsModal.
+        app.why_return_focus_id = Some(sentinel_outside_id);
+        app.why_target = Some(processlens_core::WhyTarget::from_node(
+            &app.process_graph.model.as_ref().unwrap().focus,
+        ));
+        app.why_focus_init = false;
+        let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+        let click_close_frame = click_label(&ctx, &mut app, &mut t, "Close");
+        assert!(app.why_target.is_none());
+        assert!(app.settings_tx.is_some());
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(sentinel_outside_id),
+            "clicking Why? Close over SettingsModal must not restore focus outside SettingsModal"
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "clicking Why? Close over SettingsModal must keep focus inside SettingsModal"
+        );
+        let click_close_update = click_close_frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert!(
+            click_close_update
+                .nodes
+                .iter()
+                .any(|(id, n)| *id == click_close_update.focus
+                    && n.label() == Some("Close settings")),
+            "expected focus inside SettingsModal after clicking stacked Why? Close"
+        );
+
+        // Close Settings (Esc 3) -> focus search -> Esc 4 (blur) -> Esc 5 (clear highlight) -> Esc 6 (return to Explorer).
         let _ = press_key(
             &ctx,
             &mut app,
@@ -2665,6 +2856,50 @@ mod tests {
         );
         assert!(app.settings_tx.is_none());
         assert_eq!(app.active_view, ActiveView::Roadmap, "after Esc 3");
+        // Test Graph Back button after recentering onto a child node.
+        let child_node = app
+            .process_graph
+            .model
+            .as_ref()
+            .unwrap()
+            .children
+            .first()
+            .expect("Code.exe has children")
+            .clone();
+        if let Some(child_key) = child_node.key {
+            app.handle_process_graph_action(
+                &ctx,
+                ProcessGraphAction::Recenter(child_key, child_node.label.clone()),
+            );
+            for _ in 0..40 {
+                let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+                if app.process_graph.focus_key == Some(child_key)
+                    && app
+                        .process_graph
+                        .model
+                        .as_ref()
+                        .is_some_and(|m| m.focus.key == Some(child_key))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!app.process_graph.back_stack.is_empty());
+            click_label(&ctx, &mut app, &mut t, "Back");
+            for _ in 0..40 {
+                let _ = run_frame(&ctx, &mut app, &mut t, Vec::new());
+                if app
+                    .process_graph
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| m.focus.id == focus_id)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.process_graph.model.as_ref().unwrap().focus.id, focus_id);
+        }
         // Focus Graph search input, then Esc 4: blurs search without clearing text
         let _ = press_key(
             &ctx,

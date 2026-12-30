@@ -119,7 +119,9 @@ pub fn route_shortcut(
         return match key {
             Key::F => Some(ShortcutAction::FocusSearch),
             Key::R => Some(ShortcutAction::TogglePause),
-            Key::Enter if has_selected_process => Some(ShortcutAction::OpenRoadmapForSelected),
+            Key::Enter if ctx.active_view == ActiveView::Explorer && has_selected_process => {
+                Some(ShortcutAction::OpenRoadmapForSelected)
+            }
             _ => None,
         };
     }
@@ -338,8 +340,13 @@ mod tests {
             route_shortcut(&clean, Key::ArrowLeft, alt, true, false),
             Some(ShortcutAction::GoBack)
         );
+        assert_eq!(route_shortcut(&clean, Key::Enter, ctrl, true, false), None);
+        let explorer_clean = ShortcutContext {
+            active_view: ActiveView::Explorer,
+            ..Default::default()
+        };
         assert_eq!(
-            route_shortcut(&clean, Key::Enter, ctrl, true, false),
+            route_shortcut(&explorer_clean, Key::Enter, ctrl, true, false),
             Some(ShortcutAction::OpenRoadmapForSelected)
         );
         assert_eq!(

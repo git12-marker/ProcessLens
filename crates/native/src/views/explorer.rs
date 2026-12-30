@@ -1030,13 +1030,18 @@ fn render_table(
                 .header(HEADER_HEIGHT, |mut header| {
                     for col in COLUMNS {
                         let sort = (state.sort_column == col.key).then_some(state.sort_direction);
+                        let mut hdr_resp = None;
                         let (_, col_resp) = header.col(|ui| {
-                            draw_header_button(ui, tokens, col, sort);
+                            hdr_resp = Some(draw_header_button(ui, tokens, col, sort));
                         });
+                        col_resp.ctx.accesskit_node_builder(col_resp.id, |node| {
+                            node.remove_action(egui::accesskit::Action::Click);
+                        });
+                        let resp = hdr_resp.expect("header button response");
                         let resp = if let Some(tip) = col.tooltip {
-                            col_resp.on_hover_text(tip)
+                            resp.on_hover_text(tip)
                         } else {
-                            col_resp
+                            resp
                         };
                         annotate_table_header(&resp, col.label, sort);
                         if resp.clicked() {
@@ -1092,9 +1097,13 @@ fn draw_header_button(
     tokens: &ThemeTokens,
     col: &ColumnSpec,
     sort: Option<SortDirection>,
-) {
+) -> Response {
     let rect = ui.max_rect();
-    let response = ui.response();
+    let response = ui.interact(
+        rect,
+        ui.unique_id().with(("col_hdr", col.label)),
+        Sense::click(),
+    );
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let active = sort.is_some();
@@ -1147,6 +1156,7 @@ fn draw_header_button(
             draw_icon(ui.painter(), arrow_rect, icon, fg);
         }
     }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
