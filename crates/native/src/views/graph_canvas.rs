@@ -195,6 +195,14 @@ pub struct ViewAnimation {
     pub started_at_s: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PressTarget {
+    FocusWhy,
+    Recenter(ProcessKey, String),
+    Node(String),
+    Edge(String),
+}
+
 /// Persistent interactive viewport and overlay state for the Process Graph canvas.
 #[derive(Debug, Clone)]
 pub struct GraphCanvasState {
@@ -210,6 +218,8 @@ pub struct GraphCanvasState {
     pub view_anim: Option<ViewAnimation>,
     pub hint_dismissed: bool,
     pub bg_press_start: Option<Pos2>,
+    press_target: Option<PressTarget>,
+    suppress_next_release: bool,
     pub drag_start_pos: Pos2,
     pub drag_start_pan: Vec2,
     pub last_focus_id: String,
@@ -231,6 +241,8 @@ impl Default for GraphCanvasState {
             view_anim: None,
             hint_dismissed: false,
             bg_press_start: None,
+            press_target: None,
+            suppress_next_release: false,
             drag_start_pos: Pos2::ZERO,
             drag_start_pan: Vec2::ZERO,
             last_focus_id: String::new(),
@@ -869,6 +881,13 @@ pub fn render_graph_canvas(
     {
         state.hovered_edge_id = None;
     }
+    if state
+        .context_menu
+        .as_ref()
+        .is_some_and(|m| !rel_graph.node_ids.contains(&m.node_id))
+    {
+        state.context_menu = None;
+    }
 
     let search_match_ids =
         compute_search_match_ids(params.model, params.search_query, params.expanded_hubs);
@@ -985,8 +1004,13 @@ pub fn render_graph_canvas(
                 wheel_y,
             )
         });
-    if (primary_pressed || secondary_released) && state.context_menu.is_some() && !over_menu {
+    let menu_was_open_outside = state.context_menu.is_some() && !over_menu;
+    if (primary_pressed || secondary_released) && menu_was_open_outside {
         state.context_menu = None;
+        if primary_pressed {
+            state.press_target = None;
+            state.bg_press_start = None;
+        }
         ui.ctx().request_repaint();
     }
 
@@ -1218,16 +1242,32 @@ pub fn render_graph_canvas(
     }
 
     // Pointer press/drag/release/double-click/right-click on viewport.
+    let mut double_click_consumed = false;
+    if primary_pressed {
+        state.press_target = None;
+        state.bg_press_start = None;
+        if !double_clicked {
+            state.suppress_next_release = false;
+        }
+    }
     if let Some(pos) = pointer_pos
         && vp_rect.contains(pos)
         && !over_any_overlay
         && !state.mini_dragging
     {
-        if primary_pressed {
-            if let Some(hit_node_id) = state.hovered_node_id.clone() {
-                state.bg_press_start = None;
-                let _ = hit_node_id;
-            } else if state.hovered_edge_id.is_none() {
+        if primary_pressed && !menu_was_open_outside {
+            if let Some(hit) = hovered_micro_btn.as_ref() {
+                state.press_target = Some(match hit {
+                    MicroButtonHit::FocusWhy => PressTarget::FocusWhy,
+                    MicroButtonHit::Recenter(key, label) => {
+                        PressTarget::Recenter(*key, label.clone())
+                    }
+                });
+            } else if let Some(hit_node_id) = state.hovered_node_id.clone() {
+                state.press_target = Some(PressTarget::Node(hit_node_id));
+            } else if let Some(hit_edge_id) = state.hovered_edge_id.clone() {
+                state.press_target = Some(PressTarget::Edge(hit_edge_id));
+            } else {
                 state.bg_press_start = Some(pos);
                 if !state.locked {
                     state.cancel_animation();
@@ -1241,7 +1281,7 @@ pub fn render_graph_canvas(
             state.open_context_menu_clamped(node_id, pos - vp_rect.min, vp_size);
             ui.ctx().request_repaint();
         }
-        if double_clicked {
+        if double_clicked && !menu_was_open_outside {
             if let Some(node_id) = state.hovered_node_id.clone() {
                 if hovered_micro_btn.is_none()
                     && let Some(full) = roadmap_node_by_id(params.model, &node_id)
@@ -1249,10 +1289,24 @@ pub fn render_graph_canvas(
                     && full.kind == NodeKind::Process
                     && full.id != params.model.focus.id
                 {
+                    double_click_consumed = true;
+                    state.press_target = None;
+                    state.bg_press_start = None;
+                    state.is_panning = false;
+                    if !primary_released {
+                        state.suppress_next_release = true;
+                    }
                     action = GraphCanvasAction::Recenter(key, full.label.clone());
                     ui.ctx().request_repaint();
                 }
-            } else if !over_any_overlay {
+            } else if state.hovered_edge_id.is_none() {
+                double_click_consumed = true;
+                state.press_target = None;
+                state.bg_press_start = None;
+                state.is_panning = false;
+                if !primary_released {
+                    state.suppress_next_release = true;
+                }
                 let (fit_z, fit_p) = compute_fit_view(layout.bounds.clone(), vp_size);
                 state.set_view_or_animate(fit_z, fit_p, true, params.reduce_motion, now_s);
                 ui.ctx().request_repaint();
@@ -1267,8 +1321,13 @@ pub fn render_graph_canvas(
             ui.ctx().request_repaint();
         }
         if primary_released {
+            let suppressed =
+                double_click_consumed || std::mem::take(&mut state.suppress_next_release);
             state.is_panning = false;
-            if let Some(start) = state.bg_press_start.take() {
+            state.press_target = None;
+            if let Some(start) = state.bg_press_start.take()
+                && !suppressed
+            {
                 let end = ui.ctx().input(|i| i.pointer.latest_pos()).unwrap_or(start);
                 if start.distance(end) <= BG_CLICK_MAX_DRAG_PX {
                     state.clear_highlight();
@@ -1278,65 +1337,79 @@ pub fn render_graph_canvas(
             ui.ctx().request_repaint();
         }
     } else if primary_released {
+        let press_target = state.press_target.take();
+        let suppressed = double_click_consumed || std::mem::take(&mut state.suppress_next_release);
         if let Some(start) = state.bg_press_start.take() {
-            let end = ui.ctx().input(|i| i.pointer.latest_pos()).unwrap_or(start);
-            if start.distance(end) <= BG_CLICK_MAX_DRAG_PX {
-                state.clear_highlight();
-                action = GraphCanvasAction::ClearSelection;
-                ui.ctx().request_repaint();
+            if !suppressed {
+                let end = ui.ctx().input(|i| i.pointer.latest_pos()).unwrap_or(start);
+                if start.distance(end) <= BG_CLICK_MAX_DRAG_PX {
+                    state.clear_highlight();
+                    action = GraphCanvasAction::ClearSelection;
+                    ui.ctx().request_repaint();
+                }
             }
-        } else if !over_any_overlay
+        } else if !suppressed
+            && action == GraphCanvasAction::None
+            && let Some(target) = press_target
+            && !over_any_overlay
             && !state.mini_dragging
             && pointer_pos.is_some_and(|p| vp_rect.contains(p))
         {
-            if let Some(hit) = hovered_micro_btn {
-                match hit {
-                    MicroButtonHit::FocusWhy => {
-                        let why = WhyTarget::from_node(&params.model.focus);
+            match (target, hovered_micro_btn) {
+                (PressTarget::FocusWhy, Some(MicroButtonHit::FocusWhy)) => {
+                    let why = WhyTarget::from_node(&params.model.focus);
+                    action = GraphCanvasAction::OpenWhy(
+                        why,
+                        egui::Id::unique(("pg_focus_why_btn", &params.model.focus.id)),
+                    );
+                    ui.ctx().request_repaint();
+                }
+                (PressTarget::Recenter(pk, pl), Some(MicroButtonHit::Recenter(hk, hl)))
+                    if pk == hk && pl == hl =>
+                {
+                    action = GraphCanvasAction::Recenter(hk, hl);
+                    ui.ctx().request_repaint();
+                }
+                (PressTarget::Node(pressed_id), None)
+                    if state.hovered_node_id.as_deref() == Some(pressed_id.as_str()) =>
+                {
+                    if let Some(node) = node_by_id.get(pressed_id.as_str()).copied() {
+                        state.context_menu = None;
+                        match node.kind {
+                            LayoutNodeKind::Hub => {
+                                if hub_has_preview_items(params.model, &node.id) {
+                                    action = GraphCanvasAction::ToggleHub(node.id.clone());
+                                } else {
+                                    action = GraphCanvasAction::SelectNode(node.id.clone());
+                                }
+                            }
+                            LayoutNodeKind::HubItem => {
+                                let target_id = node
+                                    .parent_hub_id
+                                    .clone()
+                                    .unwrap_or_else(|| node.id.clone());
+                                action = GraphCanvasAction::SelectNode(target_id);
+                            }
+                            _ => {
+                                action = GraphCanvasAction::SelectNode(node.id.clone());
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+                (PressTarget::Edge(pressed_id), None)
+                    if state.hovered_edge_id.as_deref() == Some(pressed_id.as_str()) =>
+                {
+                    if let Some(edge) = get_edge_by_id(params.model, &pressed_id) {
+                        state.context_menu = None;
                         action = GraphCanvasAction::OpenWhy(
-                            why,
-                            egui::Id::unique(("pg_focus_why_btn", &params.model.focus.id)),
+                            WhyTarget::from_edge(&edge),
+                            egui::Id::unique(("pg_edge_hit", pressed_id)),
                         );
                         ui.ctx().request_repaint();
                     }
-                    MicroButtonHit::Recenter(key, label) => {
-                        action = GraphCanvasAction::Recenter(key, label);
-                        ui.ctx().request_repaint();
-                    }
                 }
-            } else if let Some(node_id) = state.hovered_node_id.clone()
-                && let Some(node) = node_by_id.get(node_id.as_str()).copied()
-            {
-                state.context_menu = None;
-                match node.kind {
-                    LayoutNodeKind::Hub => {
-                        if hub_has_preview_items(params.model, &node.id) {
-                            action = GraphCanvasAction::ToggleHub(node.id.clone());
-                        } else {
-                            action = GraphCanvasAction::SelectNode(node.id.clone());
-                        }
-                    }
-                    LayoutNodeKind::HubItem => {
-                        let target = node
-                            .parent_hub_id
-                            .clone()
-                            .unwrap_or_else(|| node.id.clone());
-                        action = GraphCanvasAction::SelectNode(target);
-                    }
-                    _ => {
-                        action = GraphCanvasAction::SelectNode(node.id.clone());
-                    }
-                }
-                ui.ctx().request_repaint();
-            } else if let Some(edge_id) = state.hovered_edge_id.clone()
-                && let Some(edge) = get_edge_by_id(params.model, &edge_id)
-            {
-                state.context_menu = None;
-                action = GraphCanvasAction::OpenWhy(
-                    WhyTarget::from_edge(&edge),
-                    egui::Id::unique(("pg_edge_hit", edge_id)),
-                );
-                ui.ctx().request_repaint();
+                _ => {}
             }
         }
     }
@@ -3108,6 +3181,7 @@ fn handle_canvas_keys(
         match key {
             Key::Escape if state.context_menu.is_some() => {
                 state.context_menu = None;
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                 ctx.request_repaint();
             }
             Key::Menu => {
@@ -3169,7 +3243,7 @@ fn handle_canvas_keys(
                     action = GraphCanvasAction::Recenter(k, proc_node.label.clone());
                 }
             }
-            Key::Enter => {
+            Key::Enter | Key::Space => {
                 if let Some(sel) = selected_node_id
                     && hub_has_preview_items(model, sel)
                 {
@@ -3723,5 +3797,475 @@ mod tests {
         assert!(menu.y + CONTEXT_MENU_H <= vp_rect.height() - CONTEXT_MENU_PAD + 0.01);
         assert!(state.close_context_menu());
         assert!(!state.close_context_menu());
+    }
+
+    #[test]
+    fn double_click_and_release_preserves_recenter() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let layout = layout_roadmap(&model, &LayoutOptions::default());
+        let child_node = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == model.children[0].id)
+            .expect("child node");
+        let child_key = model.children[0].key.expect("child key");
+        let child_label = model.children[0].label.clone();
+
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            ..Default::default()
+        };
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+
+        // Warm frame for initial fit.
+        let mut warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        warm.textures_delta.clear();
+
+        let pos = pos2(
+            state.pan.x + child_node.x as f32 * state.zoom,
+            state.pan.y + child_node.y as f32 * state.zoom,
+        );
+        let run_step = |t: f64, events: Vec<egui::Event>, state: &mut GraphCanvasState| {
+            let mut action = GraphCanvasAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = render_graph_canvas(
+                        ui,
+                        &tokens,
+                        state,
+                        GraphCanvasParams {
+                            model: &model,
+                            selected_node_id: Some(&model.focus.id),
+                            expanded_hubs: &expanded,
+                            filters: LayoutFilters::default(),
+                            layout_mode: GraphLayoutMode::Standard,
+                            search_query: "",
+                            records_by_id: &live,
+                            reduce_motion: true,
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            action
+        };
+
+        // Click 1 press + release.
+        let _ = run_step(
+            0.1,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        // Click 2 press (triggers double-click) with release on the SAME frame.
+        let dbl_same_frame = run_step(
+            0.2,
+            vec![
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        assert_eq!(
+            dbl_same_frame,
+            GraphCanvasAction::Recenter(child_key, child_label.clone())
+        );
+
+        // Adjacent-frame double-click: egui emits `button_double_clicked` on the 2nd release.
+        let _ = run_step(
+            1.1,
+            vec![
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        let dbl_press = run_step(
+            1.2,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+        );
+        assert_eq!(dbl_press, GraphCanvasAction::None);
+        let dbl_release = run_step(
+            1.25,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+        );
+        assert_eq!(
+            dbl_release,
+            GraphCanvasAction::Recenter(child_key, child_label)
+        );
+    }
+
+    #[test]
+    fn cross_node_drag_and_overlay_drag_release_do_not_click() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let layout = layout_roadmap(&model, &LayoutOptions::default());
+        let node_a = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == model.focus.id)
+            .expect("focus node");
+        let node_b = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == model.children[0].id)
+            .expect("child node");
+
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            ..Default::default()
+        };
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+
+        let run_step = |t: f64, events: Vec<egui::Event>, state: &mut GraphCanvasState| {
+            let mut action = GraphCanvasAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = render_graph_canvas(
+                        ui,
+                        &tokens,
+                        state,
+                        GraphCanvasParams {
+                            model: &model,
+                            selected_node_id: Some(&model.focus.id),
+                            expanded_hubs: &expanded,
+                            filters: LayoutFilters::default(),
+                            layout_mode: GraphLayoutMode::Standard,
+                            search_query: "",
+                            records_by_id: &live,
+                            reduce_motion: true,
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            action
+        };
+
+        let _ = run_step(0.0, Vec::new(), &mut state);
+        let pos_a = pos2(
+            state.pan.x + node_a.x as f32 * state.zoom,
+            state.pan.y + node_a.y as f32 * state.zoom,
+        );
+        let pos_b = pos2(
+            state.pan.x + node_b.x as f32 * state.zoom,
+            state.pan.y + node_b.y as f32 * state.zoom,
+        );
+
+        // Press on node A, drag to node B, release on node B -> no click emitted.
+        let _ = run_step(
+            0.1,
+            vec![
+                egui::Event::PointerMoved(pos_a),
+                egui::Event::PointerButton {
+                    pos: pos_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        let drag_release = run_step(
+            0.2,
+            vec![
+                egui::Event::PointerMoved(pos_b),
+                egui::Event::PointerButton {
+                    pos: pos_b,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        assert_eq!(drag_release, GraphCanvasAction::None);
+
+        // Press on minimap overlay, drag off onto node A, release -> no click emitted.
+        let minimap_pos = pos2(
+            1200.0 - OVERLAY_INSET - 40.0,
+            800.0 - LEGEND_BAR_HEIGHT - OVERLAY_INSET - 40.0,
+        );
+        let _ = run_step(
+            0.3,
+            vec![
+                egui::Event::PointerMoved(minimap_pos),
+                egui::Event::PointerButton {
+                    pos: minimap_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        let overlay_release = run_step(
+            0.4,
+            vec![
+                egui::Event::PointerMoved(pos_a),
+                egui::Event::PointerButton {
+                    pos: pos_a,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        assert_eq!(overlay_release, GraphCanvasAction::None);
+    }
+
+    #[test]
+    fn escape_consumes_key_for_live_context_menu_and_prunes_stale_menu() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+
+        // 1. Live context menu closes AND consumes Escape so outer routers don't fall through.
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            context_menu: Some(GraphContextMenu {
+                node_id: model.focus.id.clone(),
+                x: 100.0,
+                y: 100.0,
+            }),
+            ..Default::default()
+        };
+        let mut escape_left_after_live = true;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        reduce_motion: true,
+                    },
+                );
+                escape_left_after_live = ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            },
+        );
+        out.textures_delta.clear();
+        assert!(state.context_menu.is_none());
+        assert!(
+            !escape_left_after_live,
+            "Escape closing a live context menu must be consumed"
+        );
+
+        // 2. Stale context menu for a vanished node is pruned and does NOT swallow Escape.
+        state.context_menu = Some(GraphContextMenu {
+            node_id: "missing:99999".to_string(),
+            x: 100.0,
+            y: 100.0,
+        });
+        let mut escape_left_after_stale = false;
+        let mut out_stale = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        reduce_motion: true,
+                    },
+                );
+                escape_left_after_stale = ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            },
+        );
+        out_stale.textures_delta.clear();
+        assert!(state.context_menu.is_none());
+        assert!(
+            escape_left_after_stale,
+            "stale pruned context menu must not swallow Escape"
+        );
+    }
+
+    #[test]
+    fn space_key_toggles_non_empty_hub_and_ignores_empty_hub() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            ..Default::default()
+        };
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+
+        let send_space = |selected: &str, state: &mut GraphCanvasState| {
+            let mut action = GraphCanvasAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::Key {
+                        key: Key::Space,
+                        physical_key: Some(Key::Space),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    action = render_graph_canvas(
+                        ui,
+                        &tokens,
+                        state,
+                        GraphCanvasParams {
+                            model: &model,
+                            selected_node_id: Some(selected),
+                            expanded_hubs: &expanded,
+                            filters: LayoutFilters::default(),
+                            layout_mode: GraphLayoutMode::Standard,
+                            search_query: "",
+                            records_by_id: &live,
+                            reduce_motion: true,
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            action
+        };
+
+        assert_eq!(
+            send_space(&model.modules_hub.id, &mut state),
+            GraphCanvasAction::ToggleHub(model.modules_hub.id.clone())
+        );
+        assert_eq!(
+            send_space(&model.network_hub.id, &mut state),
+            GraphCanvasAction::None
+        );
     }
 }
