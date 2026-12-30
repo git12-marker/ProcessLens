@@ -1,6 +1,7 @@
 //! Process Graph header, search popover, context strip, and split workspace shell.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use egui::{
     Align, Area, Color32, CornerRadius, FontId, Key, Layout, Margin, Order, Rect, Response, Sense,
@@ -69,7 +70,7 @@ pub fn effective_ancestor_depth(
 /// Persistent UI and model state for the Process Graph view.
 #[derive(Debug, Clone)]
 pub struct ProcessGraphState {
-    pub model: Option<RoadmapModel>,
+    pub model: Option<Arc<RoadmapModel>>,
     pub loading: bool,
     pub error: Option<String>,
     pub pending_gen: u64,
@@ -144,13 +145,15 @@ impl ProcessGraphState {
             && let (Some(pk), Some(pl)) = (prev_key, prev_label)
             && pk != key
         {
-            self.back_stack.push(BreadcrumbEntry { key: pk, label: pl });
             if let Some(existing_idx) = self.breadcrumb.iter().position(|b| b.key == key) {
                 self.breadcrumb.truncate(existing_idx + 1);
+                self.back_stack = self.breadcrumb[..existing_idx].to_vec();
             } else {
+                self.back_stack.push(BreadcrumbEntry { key: pk, label: pl });
                 self.breadcrumb.push(BreadcrumbEntry { key, label });
             }
-        } else if self.breadcrumb.is_empty() || self.back_stack.is_empty() {
+        } else if !push_history || self.breadcrumb.is_empty() {
+            self.back_stack.clear();
             self.breadcrumb = vec![BreadcrumbEntry { key, label }];
         }
 
@@ -269,7 +272,7 @@ impl ProcessGraphState {
                 {
                     last.label = model.focus.label.clone();
                 }
-                self.model = Some(model);
+                self.model = Some(Arc::new(model));
                 self.error = None;
             }
             Err(err) => {
@@ -281,14 +284,16 @@ impl ProcessGraphState {
 
     /// Synchronizes live/paused badge mode without disturbing historical snapshots.
     pub fn sync_mode(&mut self, paused: bool) {
+        let target = if paused {
+            RoadmapMode::Paused
+        } else {
+            RoadmapMode::Live
+        };
         if let Some(model) = &mut self.model
             && model.mode != RoadmapMode::Historical
+            && model.mode != target
         {
-            model.mode = if paused {
-                RoadmapMode::Paused
-            } else {
-                RoadmapMode::Live
-            };
+            Arc::make_mut(model).mode = target;
         }
     }
 
@@ -316,7 +321,7 @@ impl ProcessGraphState {
         format_time: impl Fn(TimestampMs) -> String,
     ) -> Vec<TimestampMs> {
         let mut focus_exits = Vec::new();
-        let Some(model) = &mut self.model else {
+        let Some(model_arc) = &mut self.model else {
             return focus_exits;
         };
         while let Some((seq, sampled_at_ms, diff)) = self.missed_ticks.pop_front() {
@@ -324,7 +329,7 @@ impl ProcessGraphState {
                 continue;
             }
             let outcome = apply_tick_to_roadmap(
-                model,
+                Arc::make_mut(model_arc),
                 &diff,
                 sampled_at_ms,
                 show_exited_children,
@@ -347,7 +352,7 @@ impl ProcessGraphState {
         format_time: impl Fn(TimestampMs) -> String,
     ) -> Vec<TimestampMs> {
         self.missed_ticks_overflowed = false;
-        let Some(model) = &mut self.model else {
+        let Some(model) = &self.model else {
             return Vec::new();
         };
         if model.mode == RoadmapMode::Historical || records_by_id.is_empty() {
@@ -383,8 +388,11 @@ impl ProcessGraphState {
             removed,
             ..SnapshotDiff::default()
         };
+        let Some(model_arc) = &mut self.model else {
+            return Vec::new();
+        };
         let outcome = apply_tick_to_roadmap(
-            model,
+            Arc::make_mut(model_arc),
             &synthetic,
             sampled_at_ms,
             show_exited_children,
@@ -536,6 +544,13 @@ pub fn render_process_graph(
                     action = ProcessGraphAction::BackToExplorer;
                 }
 
+                if let Some(err) = state.error.clone()
+                    && render_error_banner(ui, tokens, &err)
+                    && action == ProcessGraphAction::None
+                {
+                    action = ProcessGraphAction::Refresh;
+                }
+
                 let header_action = render_two_bar_header(ui, tokens, state, &model_snapshot);
                 if action == ProcessGraphAction::None && header_action != ProcessGraphAction::None {
                     action = header_action;
@@ -684,6 +699,46 @@ fn apply_inspector_action(
             value,
         },
     }
+}
+
+fn render_error_banner(ui: &mut egui::Ui, tokens: &ThemeTokens, error: &str) -> bool {
+    let mut retry_clicked = false;
+    let frame_resp = egui::Frame::new()
+        .fill(tokens.danger_soft)
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                draw_icon(ui.painter(), ic_rect, IconName::Alert, tokens.danger);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(error)
+                            .font(FontId::proportional(tokens.text_xs))
+                            .color(tokens.danger),
+                    )
+                    .wrap(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn = draw_header_btn(ui, tokens, None, "Try again", true);
+                    annotate_named_button(&btn, "Try again");
+                    if btn.clicked() {
+                        retry_clicked = true;
+                    }
+                });
+            });
+        })
+        .response;
+    ui.painter().hline(
+        frame_resp.rect.x_range(),
+        frame_resp.rect.bottom() - 0.5,
+        Stroke::new(1.0, tokens.danger_border),
+    );
+    ui.ctx().accesskit_node_builder(frame_resp.id, |node| {
+        node.set_role(egui::accesskit::Role::Alert);
+        node.set_label(error.to_string());
+    });
+    retry_clicked
 }
 
 fn render_historical_banner(ui: &mut egui::Ui, tokens: &ThemeTokens, model: &RoadmapModel) -> bool {
@@ -1869,7 +1924,7 @@ mod tests {
         module_count: usize,
         endpoint_count: usize,
         child_count: usize,
-    ) -> RoadmapModel {
+    ) -> Arc<RoadmapModel> {
         let mut records = vec![
             rec(100, 0, 1_000, "root.exe"),
             rec(
@@ -1928,34 +1983,36 @@ mod tests {
             },
         ];
 
-        build_roadmap(RoadmapInputs {
-            records,
-            focus_key: focus_k,
-            options: RoadmapOptions {
-                ancestor_depth: 5,
-                max_children: 8,
-            },
-            mode: RoadmapMode::Live,
-            observed_at_ms: 1_700_000_010_000,
-            monitoring_started_at_ms: 1_700_000_000_000,
-            detail: quick_detail(focus_k, None),
-            modules: Field::Available(ModuleList {
-                items: modules,
-                checked_at_ms: 1_700_000_010_000,
-                source: "test".to_string(),
-            }),
-            endpoints: Field::Available(EndpointList {
-                items: endpoints,
-                checked_at_ms: 1_700_000_010_000,
-                source: "test".to_string(),
-            }),
-            services: Field::Available(ServiceList {
-                items: services,
-                checked_at_ms: 1_700_000_010_000,
-                source: "test".to_string(),
-            }),
-        })
-        .expect("build roadmap")
+        Arc::new(
+            build_roadmap(RoadmapInputs {
+                records,
+                focus_key: focus_k,
+                options: RoadmapOptions {
+                    ancestor_depth: 5,
+                    max_children: 8,
+                },
+                mode: RoadmapMode::Live,
+                observed_at_ms: 1_700_000_010_000,
+                monitoring_started_at_ms: 1_700_000_000_000,
+                detail: quick_detail(focus_k, None),
+                modules: Field::Available(ModuleList {
+                    items: modules,
+                    checked_at_ms: 1_700_000_010_000,
+                    source: "test".to_string(),
+                }),
+                endpoints: Field::Available(EndpointList {
+                    items: endpoints,
+                    checked_at_ms: 1_700_000_010_000,
+                    source: "test".to_string(),
+                }),
+                services: Field::Available(ServiceList {
+                    items: services,
+                    checked_at_ms: 1_700_000_010_000,
+                    source: "test".to_string(),
+                }),
+            })
+            .expect("build roadmap"),
+        )
     }
 
     #[test]
@@ -2292,7 +2349,7 @@ mod tests {
 
         let mut graph = ProcessGraphState {
             view_mode: GraphViewMode::Outline,
-            model: Some(model),
+            model: Some(Arc::new(model)),
             ..Default::default()
         };
         graph.inspector.set_tab(InspectorTab::Modules);
@@ -2440,5 +2497,134 @@ mod tests {
                 .any(|t| t.contains("mod_0020.dll") && t.contains("(Reveal)")),
             "expected search popover Reveal badge option: {pop_texts:?}"
         );
+    }
+
+    #[test]
+    fn open_from_explorer_clears_stale_history_and_refocus_keeps_invariant() {
+        let k_a = key(100, 1_000);
+        let k_b = key(200, 2_000);
+        let k_c = key(300, 3_000);
+
+        let mut graph = ProcessGraphState::default();
+        // Open A -> B
+        graph.open(k_a, "a.exe".to_string(), false);
+        graph.model = Some(sample_roadmap_with_scale(k_a, 1, 0, 0));
+        graph.open(k_b, "b.exe".to_string(), true);
+        graph.model = Some(sample_roadmap_with_scale(k_b, 1, 0, 0));
+        assert_eq!(graph.breadcrumb.len(), 2);
+        assert_eq!(graph.back_stack.len(), 1);
+
+        // Return from Explorer to a different process C (push_history = false):
+        // must wipe stale [A, B] history and prevent Back from jumping to A.
+        graph.open(k_c, "c.exe".to_string(), false);
+        assert_eq!(graph.breadcrumb.len(), 1);
+        assert_eq!(graph.breadcrumb[0].key, k_c);
+        assert!(graph.back_stack.is_empty());
+        assert_eq!(graph.go_back(), None);
+
+        // A -> B -> refocus A (push_history = true): breadcrumb & back_stack stay in sync.
+        graph.open(k_a, "a.exe".to_string(), false);
+        graph.model = Some(sample_roadmap_with_scale(k_a, 1, 0, 0));
+        graph.open(k_b, "b.exe".to_string(), true);
+        graph.model = Some(sample_roadmap_with_scale(k_b, 1, 0, 0));
+        graph.open(k_a, "a.exe".to_string(), true);
+        assert_eq!(graph.breadcrumb.len(), 1);
+        assert_eq!(graph.breadcrumb[0].key, k_a);
+        assert!(graph.back_stack.is_empty());
+        assert_eq!(graph.go_back(), None);
+
+        // A -> B -> C -> refocus B -> Back must return to A, never C.
+        graph.open(k_b, "b.exe".to_string(), true);
+        graph.model = Some(sample_roadmap_with_scale(k_b, 1, 0, 0));
+        graph.open(k_c, "c.exe".to_string(), true);
+        graph.model = Some(sample_roadmap_with_scale(k_c, 1, 0, 0));
+        graph.open(k_b, "b.exe".to_string(), true);
+        assert_eq!(graph.breadcrumb.len(), 2);
+        assert_eq!(graph.back_stack.len(), 1);
+        assert_eq!(graph.breadcrumb[1].key, k_b);
+        assert_eq!(graph.go_back(), Some(k_a));
+        assert_eq!(graph.breadcrumb.len(), 1);
+        assert!(graph.back_stack.is_empty());
+    }
+
+    #[test]
+    fn error_banner_renders_non_destructively_over_existing_model() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let focus_k = key(200, 2_000);
+        let mut graph = ProcessGraphState {
+            view_mode: GraphViewMode::Outline,
+            model: Some(sample_roadmap_with_scale(focus_k, 6, 1, 1)),
+            error: Some("Snapshot read failed".to_string()),
+            ..Default::default()
+        };
+        let sigs = HashMap::new();
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 880.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+            },
+        );
+        out.textures_delta.clear();
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == accesskit::Role::Alert
+                    && n.label() == Some("Snapshot read failed")),
+            "expected Role::Alert error banner"
+        );
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Accessible process graph outline")),
+            "prior model must remain visible behind the non-destructive error banner"
+        );
+
+        let retry_bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Try again"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Try again button bounds in error banner");
+        let pos = pos2(
+            ((retry_bounds.x0 + retry_bounds.x1) * 0.5) as f32,
+            ((retry_bounds.y0 + retry_bounds.y1) * 0.5) as f32,
+        );
+        let mut action = ProcessGraphAction::None;
+        let mut out_click = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                action = render_process_graph(ui, &tokens, &mut graph, &sigs, false);
+            },
+        );
+        out_click.textures_delta.clear();
+        assert_eq!(action, ProcessGraphAction::Refresh);
     }
 }
