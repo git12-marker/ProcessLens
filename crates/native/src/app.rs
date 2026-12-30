@@ -18,7 +18,7 @@ use crate::a11y::Announcer;
 use crate::backend::{Diagnostics, NativeBackend, WorkerResponse};
 use crate::os::{
     ClipboardWriter, SystemClipboard, copy_with_feedback, detect_os_reduced_motion,
-    detect_system_dark_mode,
+    detect_system_dark_mode, format_time_local,
 };
 use crate::persistence::save_to_path;
 use crate::theme::{
@@ -26,6 +26,8 @@ use crate::theme::{
 };
 use crate::views::explorer::{ExplorerAction, ExplorerState, render_explorer};
 use crate::views::explorer_details::{COPIED_FEEDBACK_SECS, CopiedField, SelectionState};
+use crate::views::graph_inspector::INSPECTOR_COPIED_FEEDBACK_SECS;
+use crate::views::process_graph::{ProcessGraphAction, ProcessGraphState, render_process_graph};
 use crate::views::status_bar::render_status_bar;
 use crate::views::top_bar::{ActiveView, TopBarAction, render_top_bar};
 
@@ -46,11 +48,15 @@ pub struct ProcessLensApp {
     active_view: ActiveView,
     explorer: ExplorerState,
     selection: SelectionState,
+    process_graph: ProcessGraphState,
     why_target: Option<WhyTarget>,
     announcer: Announcer,
     records_by_id: BTreeMap<String, ProcessRecord>,
     projected_rows: Vec<TableDisplayRow>,
     counts: ExplorerCounts,
+    latest_snapshot_seq: u64,
+    monitoring_started_at_ms: TimestampMs,
+    last_viewport_width: f32,
     sampled_at_ms: Option<TimestampMs>,
     last_error: Option<String>,
     needs_projection: bool,
@@ -134,11 +140,15 @@ impl ProcessLensApp {
             active_view: ActiveView::Explorer,
             explorer: ExplorerState::default(),
             selection: SelectionState::default(),
+            process_graph: ProcessGraphState::default(),
             why_target: None,
             announcer: Announcer::new(),
             records_by_id: BTreeMap::new(),
             projected_rows: Vec::new(),
             counts: ExplorerCounts::default(),
+            latest_snapshot_seq: 0,
+            monitoring_started_at_ms: 0,
+            last_viewport_width: 1360.0,
             sampled_at_ms: None,
             last_error: None,
             needs_projection: false,
@@ -208,12 +218,22 @@ impl ProcessLensApp {
 
         self.consume_pending_snapshot(&ctx);
         self.consume_worker_responses(&ctx);
+        let vp_w = ctx.content_rect().width();
+        if vp_w.is_finite() && vp_w > 0.0 {
+            self.last_viewport_width = vp_w;
+        }
         let now_s = ctx.input(|i| i.time);
         if self.selection.expire_copied_feedback(now_s) {
             ctx.request_repaint();
         } else if let Some(until) = self.selection.copied_until {
             ctx.request_repaint_after(Duration::from_secs_f64((until - now_s).max(0.01)));
         }
+        if self.process_graph.inspector.expire_copied_feedback(now_s) {
+            ctx.request_repaint();
+        } else if let Some(until) = self.process_graph.inspector.copied_until {
+            ctx.request_repaint_after(Duration::from_secs_f64((until - now_s).max(0.01)));
+        }
+        self.process_graph.sync_mode(self.paused);
         if self.needs_projection {
             self.reproject_rows();
         }
@@ -229,8 +249,24 @@ impl ProcessLensApp {
         }
 
         let selected_record = self.selection.current_record(&self.records_by_id);
-        let roadmap_label = selected_record.map(|r| r.name.as_str());
-        let roadmap_pid = selected_record.map(|r| r.key.pid);
+        let (roadmap_label, roadmap_pid) = match self.active_view {
+            ActiveView::Roadmap => {
+                if let Some(model) = &self.process_graph.model {
+                    (Some(model.focus.label.as_str()), model.focus.pid)
+                } else if let Some(crumb) = self.process_graph.breadcrumb.last() {
+                    (Some(crumb.label.as_str()), Some(crumb.key.pid))
+                } else {
+                    (
+                        selected_record.map(|r| r.name.as_str()),
+                        selected_record.map(|r| r.key.pid),
+                    )
+                }
+            }
+            ActiveView::Explorer => (
+                selected_record.map(|r| r.name.as_str()),
+                selected_record.map(|r| r.key.pid),
+            ),
+        };
 
         // TopBar (46 px)
         let top_action = egui::Panel::top("processlens_topbar")
@@ -276,23 +312,35 @@ impl ProcessLensApp {
         // Main workspace panel
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(tokens.paper))
-            .show(ui, |ui| {
-                let selected_record = self.selection.current_record(&self.records_by_id);
-                let explorer_action = render_explorer(
-                    ui,
-                    &tokens,
-                    self.settings.density,
-                    &mut self.explorer,
-                    &self.projected_rows,
-                    self.counts,
-                    selected_record,
-                    &self.selection,
-                    self.active_interval_ms,
-                    self.paused,
-                    self.last_error.as_deref(),
-                    self.settings.hide_sensitive_values,
-                );
-                self.handle_explorer_action(&ctx, explorer_action);
+            .show(ui, |ui| match self.active_view {
+                ActiveView::Explorer => {
+                    let selected_record = self.selection.current_record(&self.records_by_id);
+                    let explorer_action = render_explorer(
+                        ui,
+                        &tokens,
+                        self.settings.density,
+                        &mut self.explorer,
+                        &self.projected_rows,
+                        self.counts,
+                        selected_record,
+                        &self.selection,
+                        self.active_interval_ms,
+                        self.paused,
+                        self.last_error.as_deref(),
+                        self.settings.hide_sensitive_values,
+                    );
+                    self.handle_explorer_action(&ctx, explorer_action);
+                }
+                ActiveView::Roadmap => {
+                    let graph_action = render_process_graph(
+                        ui,
+                        &tokens,
+                        &mut self.process_graph,
+                        &self.selection.signatures,
+                        self.settings.hide_sensitive_values,
+                    );
+                    self.handle_process_graph_action(&ctx, graph_action);
+                }
             });
 
         self.backend
@@ -327,8 +375,20 @@ impl ProcessLensApp {
 
     fn consume_pending_snapshot(&mut self, ctx: &egui::Context) {
         if let Some(update) = self.backend.take_pending_snapshot() {
+            self.latest_snapshot_seq = update.seq;
             self.sampled_at_ms = Some(update.sampled_at_ms);
+            self.monitoring_started_at_ms = update.monitoring_started_at_ms;
             self.last_error = update.last_error;
+            if self.process_graph.model.is_some() {
+                self.process_graph.record_snapshot_tick(
+                    update.seq,
+                    update.sampled_at_ms,
+                    update.diff.clone(),
+                );
+                if self.active_view == ActiveView::Roadmap {
+                    self.reconcile_process_graph(ctx);
+                }
+            }
             let diff_result = apply_diff_to_map(&mut self.records_by_id, &update.diff);
             if !update.diff.removed.is_empty() {
                 let removed_ids: Vec<String> =
@@ -359,20 +419,130 @@ impl ProcessLensApp {
         }
     }
 
-    fn consume_worker_responses(&mut self, _ctx: &egui::Context) {
+    fn consume_worker_responses(&mut self, ctx: &egui::Context) {
         for response in self.backend.drain_worker_responses() {
             match response {
                 WorkerResponse::Detail { r#gen, key, result } => {
-                    let _ = self.selection.handle_detail_response(r#gen, key, result);
+                    if self.selection.handle_detail_response(r#gen, key, result) {
+                        ctx.request_repaint();
+                    }
                 }
                 WorkerResponse::Signature { r#gen, key, result } => {
+                    let matched_gen = self
+                        .selection
+                        .signatures
+                        .get(&key)
+                        .is_some_and(|s| s.request_gen == r#gen);
                     if let Some(msg) = self.selection.handle_signature_response(r#gen, key, result)
                     {
                         self.announcer.announce(msg);
+                        ctx.request_repaint();
+                    } else if matched_gen
+                        && self.active_view == ActiveView::Roadmap
+                        && self.process_graph.focus_key == Some(key)
+                    {
+                        self.announcer.announce("Signature check completed.");
+                        ctx.request_repaint();
                     }
                 }
-                WorkerResponse::Roadmap { .. } => {}
+                WorkerResponse::Roadmap { r#gen, key, result } => {
+                    if r#gen == self.process_graph.pending_gen
+                        && self.process_graph.focus_key == Some(key)
+                        && let Ok(model) = &result
+                        && let Some(processlens_core::Field::Available(sig)) =
+                            &model.launch_facts.signature
+                    {
+                        let entry = self.selection.signatures.entry(key).or_default();
+                        if !entry.loading && entry.info.is_none() && entry.error.is_none() {
+                            entry.info = Some(sig.clone());
+                        }
+                    }
+                    if self
+                        .process_graph
+                        .handle_roadmap_response(r#gen, key, result)
+                    {
+                        self.reconcile_process_graph(ctx);
+                        self.process_graph.sync_mode(self.paused);
+                        ctx.request_repaint();
+                    }
+                }
             }
+        }
+    }
+
+    fn reconcile_process_graph(&mut self, ctx: &egui::Context) {
+        let mut focus_exits = self
+            .process_graph
+            .reconcile_missed_ticks(self.settings.show_exited_children, |ts| {
+                format_time_local(Some(ts))
+            });
+        let sampled_at = self.sampled_at_ms.unwrap_or(self.monitoring_started_at_ms);
+        focus_exits.extend(self.process_graph.reconcile_against_records(
+            &self.records_by_id,
+            sampled_at,
+            self.settings.show_exited_children,
+            |ts| format_time_local(Some(ts)),
+        ));
+        if let Some(ts) = focus_exits.into_iter().next() {
+            let label = self
+                .process_graph
+                .model
+                .as_ref()
+                .map(|m| m.focus.label.clone())
+                .unwrap_or_else(|| "Process".to_string());
+            self.announcer.announce(format!(
+                "{label} exited at {}.",
+                format_time_local(Some(ts))
+            ));
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_roadmap_for(
+        &mut self,
+        key: ProcessKey,
+        label: String,
+        push_history: bool,
+        ctx: &egui::Context,
+    ) {
+        self.process_graph.open(key, label, push_history);
+        self.dispatch_roadmap_request(key, false);
+        ctx.request_repaint();
+    }
+
+    fn dispatch_roadmap_request(&mut self, key: ProcessKey, refresh: bool) {
+        let options = self
+            .process_graph
+            .options(self.settings.ancestor_depth, self.last_viewport_width);
+        let is_historical = (self.selection.selected_key == Some(key)
+            && self.selection.exited_at_ms.is_some())
+            || !self.records_by_id.contains_key(&key.id());
+        let mode = if is_historical {
+            processlens_core::RoadmapMode::Historical
+        } else if self.paused {
+            processlens_core::RoadmapMode::Paused
+        } else {
+            processlens_core::RoadmapMode::Live
+        };
+        let sampled_at = self.sampled_at_ms.unwrap_or(self.monitoring_started_at_ms);
+        self.process_graph.missed_ticks.clear();
+        self.process_graph.missed_ticks_overflowed = false;
+        self.process_graph.last_reconciled_seq = self.latest_snapshot_seq;
+        self.process_graph.pending_gen = self.backend.request_roadmap(
+            key,
+            options,
+            mode,
+            refresh,
+            sampled_at,
+            self.monitoring_started_at_ms,
+        );
+        self.process_graph.pending_key = Some(key);
+        self.process_graph.loading = true;
+    }
+
+    fn sync_selection_for_key(&mut self, key: ProcessKey) {
+        if let Some(live) = self.records_by_id.get(&key.id()).cloned() {
+            self.select_record(live);
         }
     }
 
@@ -470,8 +640,20 @@ impl ProcessLensApp {
                 self.active_view = ActiveView::Explorer;
             }
             TopBarAction::NavigateRoadmap => {
-                self.announcer
-                    .announce("Process Graph view arrives in the next milestone.");
+                self.active_view = ActiveView::Roadmap;
+                let selected = self
+                    .selection
+                    .current_record(&self.records_by_id)
+                    .map(|r| (r.key, r.name.clone()));
+                let keep_existing = self.process_graph.model.is_some()
+                    && (selected.is_none()
+                        || selected.as_ref().map(|(k, _)| *k) == self.process_graph.focus_key);
+                if keep_existing {
+                    self.reconcile_process_graph(ctx);
+                    self.process_graph.sync_mode(self.paused);
+                } else if let Some((key, label)) = selected {
+                    self.open_roadmap_for(key, label, false, ctx);
+                }
             }
             TopBarAction::ToggleTheme => {
                 self.settings.theme = if currently_dark {
@@ -553,13 +735,18 @@ impl ProcessLensApp {
                 self.select_record(record);
             }
             ExplorerAction::OpenRoadmap(record) => {
+                let key = record.key;
                 let name = record.name.clone();
-                if self.selection.selected_key != Some(record.key) {
+                if self.selection.selected_key != Some(key) {
                     self.select_record(record);
                 }
-                self.announcer.announce(format!(
-                    "Process Graph for {name} arrives in the next milestone."
-                ));
+                self.active_view = ActiveView::Roadmap;
+                if self.process_graph.model.is_some() && self.process_graph.focus_key == Some(key) {
+                    self.reconcile_process_graph(ctx);
+                    self.process_graph.sync_mode(self.paused);
+                } else {
+                    self.open_roadmap_for(key, name, false, ctx);
+                }
             }
             ExplorerAction::ToggleHideSensitive => {
                 self.toggle_hide_sensitive(ctx);
@@ -593,6 +780,72 @@ impl ProcessLensApp {
             }
             ExplorerAction::Announce(msg) => {
                 self.needs_projection = true;
+                self.announcer.announce(msg);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_process_graph_action(&mut self, ctx: &egui::Context, action: ProcessGraphAction) {
+        if action == ProcessGraphAction::None {
+            return;
+        }
+        match action {
+            ProcessGraphAction::None => unreachable!(),
+            ProcessGraphAction::Back => {
+                if let Some(prev_key) = self.process_graph.go_back() {
+                    self.sync_selection_for_key(prev_key);
+                    self.dispatch_roadmap_request(prev_key, false);
+                }
+            }
+            ProcessGraphAction::BackToExplorer => {
+                self.active_view = ActiveView::Explorer;
+            }
+            ProcessGraphAction::JumpBreadcrumb(idx) => {
+                if let Some(key) = self.process_graph.jump_to_breadcrumb(idx) {
+                    self.sync_selection_for_key(key);
+                    self.dispatch_roadmap_request(key, false);
+                }
+            }
+            ProcessGraphAction::Refresh => {
+                if let Some(key) = self.process_graph.focus_key {
+                    self.dispatch_roadmap_request(key, true);
+                    self.announcer.announce("Details refreshed.");
+                }
+            }
+            ProcessGraphAction::Recenter(key, label) => {
+                self.sync_selection_for_key(key);
+                self.open_roadmap_for(key, label, true, ctx);
+                return;
+            }
+            ProcessGraphAction::ExtendAncestors => {
+                self.process_graph
+                    .extend_ancestors(self.settings.ancestor_depth, self.last_viewport_width);
+                if let Some(key) = self.process_graph.focus_key {
+                    self.dispatch_roadmap_request(key, false);
+                }
+            }
+            ProcessGraphAction::OpenWhy(target) => {
+                self.why_target = Some(target);
+            }
+            ProcessGraphAction::VerifySignature(key) => {
+                let request_gen = self.backend.request_signature(key);
+                self.selection.begin_signature_request(key, request_gen);
+            }
+            ProcessGraphAction::Copy {
+                field,
+                label,
+                value,
+            } => {
+                let mut clipboard = SystemClipboard;
+                let (ok, msg) = copy_with_feedback(&mut clipboard, label, &value);
+                if ok {
+                    let now_s = ctx.input(|i| i.time);
+                    self.process_graph.inspector.mark_copied(field, now_s);
+                    ctx.request_repaint_after(Duration::from_secs_f64(
+                        INSPECTOR_COPIED_FEEDBACK_SECS,
+                    ));
+                }
                 self.announcer.announce(msg);
             }
         }
@@ -1115,5 +1368,118 @@ mod tests {
         assert_eq!(app.selection.detail.as_ref(), Some(&detail));
         assert!(!app.selection.detail_loading);
         assert_eq!(app.selection.detail_gen, gen_before);
+    }
+
+    #[test]
+    fn app_opens_roadmap_and_reconciles_missed_ticks_on_reentry() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        let inspector = Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000));
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            inspector,
+            false,
+            None,
+            Instant::now(),
+            settings,
+            std::env::temp_dir().join("processlens_unused_task10_app.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let code_rec = app
+            .records_by_id
+            .values()
+            .find(|r| r.name == "Code.exe" && r.key.pid == 6240)
+            .expect("Code.exe (6240) in mock data")
+            .clone();
+        let child_rec = app
+            .records_by_id
+            .values()
+            .find(|r| r.ppid == 6240)
+            .expect("child of Code.exe")
+            .clone();
+
+        app.handle_explorer_action(&ctx, ExplorerAction::OpenRoadmap(code_rec.clone()));
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+
+        // Settle worker roadmap build.
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        for step in 0..40 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            out.textures_delta.clear();
+            if app.process_graph.model.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.process_graph
+                .model
+                .as_ref()
+                .expect("roadmap built")
+                .focus
+                .key,
+            Some(code_rec.key)
+        );
+
+        // Return to Explorer, record a tick where a child exited while away from Graph tab.
+        app.handle_top_bar_action(&ctx, TopBarAction::NavigateExplorer, true);
+        assert_eq!(app.active_view, ActiveView::Explorer);
+        let next_seq = app.latest_snapshot_seq + 1;
+        app.latest_snapshot_seq = next_seq;
+        app.records_by_id.remove(&child_rec.key.id());
+        app.process_graph.record_snapshot_tick(
+            next_seq,
+            1_700_000_050_000,
+            processlens_core::SnapshotDiff {
+                removed: vec![processlens_core::RemovedRow {
+                    id: child_rec.key.id(),
+                    key: child_rec.key,
+                    name: child_rec.name.clone(),
+                }],
+                ..processlens_core::SnapshotDiff::default()
+            },
+        );
+        // Missed tick not yet applied while on Explorer.
+        assert!(
+            app.process_graph
+                .model
+                .as_ref()
+                .unwrap()
+                .children
+                .iter()
+                .find(|c| c.id == child_rec.key.id())
+                .unwrap()
+                .is_alive
+        );
+
+        // Switching back to Graph tab reconciles the missed exit immediately.
+        app.handle_top_bar_action(&ctx, TopBarAction::NavigateRoadmap, true);
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        assert_eq!(app.process_graph.last_reconciled_seq, next_seq);
+        let reconciled_child = app
+            .process_graph
+            .model
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .find(|c| c.id == child_rec.key.id())
+            .expect("child retained when show_exited_children=true");
+        assert!(!reconciled_child.is_alive);
+        assert_eq!(reconciled_child.exited_at_ms, Some(1_700_000_050_000));
     }
 }
