@@ -6,9 +6,11 @@
 
 pub mod availability;
 pub mod detail;
+pub mod format;
 pub mod identity;
 pub mod inspector;
 pub mod roadmap;
+pub mod settings;
 pub mod tree;
 
 pub use availability::{
@@ -20,6 +22,10 @@ pub use detail::{
     NetworkEndpoint, ParentLinkSummary, QuickDetail, ServiceEntry, ServiceList, SignatureInfo,
     SignatureStatus,
 };
+pub use format::{
+    elevation_label, format_base_address, format_bytes, format_cpu, inference_label,
+    signature_status_label, state_label, unavailable_text,
+};
 pub use identity::{
     AccessStatus, CPU_DELTA_DEADBAND, CpuTracker, MEMORY_DELTA_DEADBAND_BYTES, MetricDelta,
     ProcessKey, ProcessRecord, RemovedRow, SnapshotDiff, cpu_percent, diff_rows,
@@ -29,6 +35,10 @@ pub use roadmap::{
     DEFAULT_ANCESTOR_DEPTH, DEFAULT_MAX_CHILDREN, HubKind, HubPreviewItem, HubState, LaunchFacts,
     MAX_HUB_PREVIEW_ITEMS, NodeKind, NodeRole, ResourceHub, RoadmapEdge, RoadmapError,
     RoadmapInputs, RoadmapMode, RoadmapModel, RoadmapNode, RoadmapOptions, build_roadmap,
+};
+pub use settings::{
+    AppSettings, DensitySetting, MAX_ANCESTOR_DEPTH, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
+    MIN_REFRESH_INTERVAL_MS, SensitiveKind, SettingsError, ThemeSetting, mask_sensitive,
 };
 pub use tree::{
     PARENT_EVIDENCE_LIMIT, PARENT_EVIDENCE_SOURCE, build_children_index, build_pid_index,
