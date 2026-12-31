@@ -1,0 +1,10 @@
+{
+  "theme": "dark",
+  "density": "compact",
+  "reduceMotion": false,
+  "refreshIntervalMs": 1000,
+  "startPaused": false,
+  "ancestorDepth": 5,
+  "showExitedChildren": true,
+  "hideSensitiveValues": false
+}

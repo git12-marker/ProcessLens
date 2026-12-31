@@ -6,9 +6,16 @@
 
 pub mod availability;
 pub mod detail;
+pub mod explorer;
+pub mod format;
+pub mod glossary;
+pub mod highlight;
 pub mod identity;
 pub mod inspector;
+pub mod layout;
 pub mod roadmap;
+pub mod roadmap_runtime;
+pub mod settings;
 pub mod tree;
 
 pub use availability::{
@@ -20,15 +27,41 @@ pub use detail::{
     NetworkEndpoint, ParentLinkSummary, QuickDetail, ServiceEntry, ServiceList, SignatureInfo,
     SignatureStatus,
 };
+pub use explorer::{
+    DiffApplyResult, ExplorerCounts, ORPHAN_GROUP_ID, QuickFilter, SortColumn, SortDirection,
+    TableDisplayRow, apply_diff_to_map, default_sort_direction, pick_initial_selection,
+    project_explorer_rows,
+};
+pub use format::{
+    elevation_label, format_base_address, format_bytes, format_cpu, inference_label,
+    signature_status_label, state_label, unavailable_text,
+};
+pub use glossary::{GLOSSARY_ENTRIES, GlossaryEntry, filter_glossary};
+pub use highlight::{
+    RelationshipGraph, RelationshipHighlight, build_relationship_graph,
+    compute_relationship_highlight, resolve_highlight_anchor,
+};
 pub use identity::{
     AccessStatus, CPU_DELTA_DEADBAND, CpuTracker, MEMORY_DELTA_DEADBAND_BYTES, MetricDelta,
     ProcessKey, ProcessRecord, RemovedRow, SnapshotDiff, cpu_percent, diff_rows,
 };
 pub use inspector::{Capabilities, MockInspector, SystemInspector};
+pub use layout::{
+    GraphLayoutMode, LayoutBounds, LayoutColumns, LayoutEdge, LayoutFilters, LayoutNode,
+    LayoutNodeKind, LayoutOptions, LayoutRegion, LayoutResult, layout_constants, layout_roadmap,
+};
 pub use roadmap::{
     DEFAULT_ANCESTOR_DEPTH, DEFAULT_MAX_CHILDREN, HubKind, HubPreviewItem, HubState, LaunchFacts,
     MAX_HUB_PREVIEW_ITEMS, NodeKind, NodeRole, ResourceHub, RoadmapEdge, RoadmapError,
     RoadmapInputs, RoadmapMode, RoadmapModel, RoadmapNode, RoadmapOptions, build_roadmap,
+};
+pub use roadmap_runtime::{
+    NodeSearchMatch, ROADMAP_LRU_CAP, RoadmapCache, TickRoadmapOutcome, WhyTarget,
+    apply_tick_to_roadmap, get_edge_by_id, get_node_by_id, search_roadmap_nodes,
+};
+pub use settings::{
+    AppSettings, DensitySetting, MAX_ANCESTOR_DEPTH, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
+    MIN_REFRESH_INTERVAL_MS, SensitiveKind, SettingsError, ThemeSetting, mask_sensitive,
 };
 pub use tree::{
     PARENT_EVIDENCE_LIMIT, PARENT_EVIDENCE_SOURCE, build_children_index, build_pid_index,
