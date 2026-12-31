@@ -57,6 +57,28 @@ ProcessLens includes light, dark, and system themes, a built-in glossary, and co
 
 See [SECURITY.md](SECURITY.md) for the project’s privacy and security details.
 
+## Why we rewrote it in native Rust
+
+ProcessLens originally shipped with a Tauri 2 + Svelte frontend (now archived separately as `ProcessLens-Legacy`). It worked, and the Rust backend itself was light (~28–30 MB), but WebView2 wasn’t. Just keeping the Explorer window open meant seven extra `msedgewebview2.exe` processes and around 450 MB of RAM—which felt wrong for a tool you open specifically to figure out what is eating your machine’s resources.
+
+In `v0.1.3-beta`, we replaced the HTML/WebView2 layer with a native Rust UI built on `egui`, `eframe`, and `wgpu` (DirectX 12). Everything now runs inside a single executable, with no browser runtime, no Node/JS frontend, and no IPC bridge serializing snapshots back and forth.
+
+### How it affected performance
+
+Measured side-by-side on Windows 11 x64 (Intel N150, 4 logical cores, ~265 live processes in Explorer view; full methodology in [the native vs. Tauri benchmark report](docs/benchmarks/native-egui-vs-tauri.md)):
+
+| Metric | Native `v0.1.3-beta` | Legacy Tauri `v0.1.2` |
+| --- | ---: | ---: |
+| Running processes (release) | **1** | 8 (1 app + 7 WebView2) |
+| Working set (live 1 s) | **143.48 MB** | 453.32 MB (−66%) |
+| Private memory (live 1 s) | **129.34 MB** | 215.45 MB (−39%) |
+| CPU at 1 s refresh (4 cores) | **0.452%** | 1.318% |
+| CPU at 500 ms refresh (4 cores) | **0.724%** | 2.999% (4.1× lower) |
+| Paused idle CPU / repaints | **0.000% / 0 repaints/s** | 0.672% |
+| Cold start to first painted table | **484.4 ms** median | — |
+
+It isn’t tiny like a bare Win32 GDI utility—GPU-backed rendering through `wgpu` still holds ~143 MB of working set—but cutting total memory by two-thirds, dropping idle CPU to literally zero when paused, and getting down to a single process makes a noticeable difference on lower-RAM laptops.
+
 ## Build locally
 
 ### Windows
@@ -130,16 +152,7 @@ The core builds a semantic graph model. The frontend’s [layout module](ui/src/
 
 ### Performance snapshot
 
-The [Phase 1.1 performance report](docs/phase1.1/PERFORMANCE_REPORT.md) records a release-build baseline on a Windows 11 laptop with an Intel N150 and 7.75 GB RAM.
-
-| Measurement | Reported result |
-| --- | --- |
-| Median sample time, 274 processes | ~29.4 ms |
-| Typical update payload | ~10 KB |
-| Backend graph build time | 156–289 µs |
-| Rust backend working set at a 1 s interval | ~30 MB |
-
-Results depend on the machine, process count, and refresh interval. The report includes the methodology and measurement limits.
+See [Why we rewrote it in native Rust](#why-we-rewrote-it-in-native-rust) above and the [native vs. Tauri benchmark report](docs/benchmarks/native-egui-vs-tauri.md) for current `v0.1.3-beta` numbers (the historical Tauri baseline is kept in the [Phase 1.1 performance report](docs/phase1.1/PERFORMANCE_REPORT.md)).
 
 ## Keyboard shortcuts
 
