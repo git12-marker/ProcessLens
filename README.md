@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="crates/app/icons/128x128.png" alt="ProcessLens logo" width="96" />
+  <img src="crates/native/icons/128x128.png" alt="ProcessLens logo" width="96" />
 
 # ProcessLens
 
@@ -163,7 +163,7 @@ Results depend on the machine, process count, and refresh interval. The report i
 - Windows limits access to some processes in a standard-user session. Fields may appear as **Not visible**.
 - Parent information is reported by Windows and may be incomplete. The graph labels inferred links and explains the reason.
 - Monitoring uses periodic snapshots from the time the app starts. Very short-lived processes can appear and exit between samples.
-- Signature checks cover embedded signatures in v0.1.2. Catalog signatures are outside this release’s scope.
+- Signature checks cover embedded signatures in v0.1.3-beta. Catalog signatures are outside this release’s scope.
 - CPU percentages use total logical processor capacity and may differ from Task Manager’s display.
 
 The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
@@ -172,7 +172,8 @@ The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
 
 | Release | Status | Highlights |
 | --- | --- | --- |
-| **v0.1.2** | Current | Process Graph relationship highlighting |
+| **v0.1.3-beta** | Current | Native Rust (`egui` / `wgpu`) engine rewrite |
+| **v0.1.2** | Previous | Process Graph relationship highlighting |
 | **v0.1.1** | Previous | Graph controls and app-wide theme refresh |
 | **v0.2** | Planned | Filters, command palette, expanded process details, export, and sparklines |
 | **v0.3** | Planned | Session timeline and additional opt-in capabilities |

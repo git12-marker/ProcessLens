@@ -7,6 +7,14 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3-beta] - 2026-12-31
+
+### Changed
+
+- Replaced the legacy Tauri/WebView2 + Svelte desktop shell with the standalone native Rust (`egui` / `eframe` / `wgpu` DX12) engine (`crates/native`).
+- Hardened Windows PE version metadata parsing in `crates/windows` with strict-provenance bounds checking and regression tests.
+- Moved the legacy Tauri/Svelte implementation out of the main workspace and updated workspace CI and version metadata to `0.1.3-beta`.
+
 ## [0.1.2] - 2026-12-25
 
 ### Added
