@@ -9,7 +9,7 @@ use egui::{
 };
 use processlens_core::{DensitySetting, ThemeSetting};
 
-const BRAND_ICON_PNG: &[u8] = include_bytes!("../../app/icons/128x128.png");
+const BRAND_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 const UNICODE_FALLBACK_LOADED_KEY: &str = "processlens_unicode_fallback_loaded";
 const BRAND_TEXTURE_KEY: &str = "processlens_brand_texture";
 

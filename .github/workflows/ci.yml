@@ -13,8 +13,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  core-and-ui:
-    name: Core & UI (ubuntu-latest)
+  core:
+    name: Core & Format (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,29 +37,6 @@ jobs:
       - name: Test (processlens-core)
         run: cargo test -p processlens-core
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Install UI dependencies
-        working-directory: ui
-        run: npm ci
-
-      - name: Type-check UI
-        working-directory: ui
-        run: npm run check
-
-      - name: Test UI
-        working-directory: ui
-        run: npm test
-
-      - name: Build UI
-        working-directory: ui
-        run: npm run build
-
   windows-build-and-test:
     name: Windows Build & Test (windows-latest)
     runs-on: windows-latest
@@ -81,22 +58,5 @@ jobs:
       - name: Test (workspace)
         run: cargo test --workspace
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Install UI dependencies
-        working-directory: ui
-        run: npm ci
-
-      - name: Build UI
-        working-directory: ui
-        run: npm run build
-
-      - name: Build Tauri release binary (no bundle)
-        working-directory: crates/app
-        shell: pwsh
-        run: ..\..\ui\node_modules\.bin\tauri.cmd build --no-bundle
+      - name: Build native release binary
+        run: cargo build -p processlens-native --release

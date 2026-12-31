@@ -2,8 +2,6 @@
 /target
 /crates/**/target
 /ProcessLens.exe
-ui/dist/
-ui/node_modules/
 
 # Local tooling / spike leftover
 prototype/
