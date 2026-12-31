@@ -24,7 +24,9 @@ pub mod token;
 pub use baseline::SampleError;
 pub use handle::recorded_access_masks;
 
-use baseline::{BaselineSampler, query_process_image_path, query_process_memory};
+use baseline::{
+    BaselineSampler, query_process_image_path, query_process_memory, verify_process_identity,
+};
 use cache::BoundedLru;
 use error::now_unix_ms;
 use processlens_core::{
@@ -145,6 +147,9 @@ impl WindowsInspector {
         if let Some(path) = self.lock_state().known_paths.get(key).cloned() {
             return Field::Available(path);
         }
+        if let Err(reason) = verify_process_identity(key) {
+            return Field::Unavailable(reason);
+        }
         let queried = query_process_image_path(key.pid);
         if let Field::Available(ref path) = queried {
             self.lock_state().known_paths.insert(*key, path.clone());
@@ -225,15 +230,40 @@ impl SystemInspector for WindowsInspector {
     fn quick_detail(&self, key: &ProcessKey) -> QuickDetail {
         let observed_at_ms = now_unix_ms();
 
-        let image_path = self.resolve_path(key);
-        let (working_set_bytes, private_working_set_bytes, commit_bytes) =
-            query_process_memory(key.pid);
+        let identity_status = verify_process_identity(key);
+        let image_path = match identity_status {
+            Ok(()) => self.resolve_path(key),
+            Err(reason) => self
+                .lock_state()
+                .known_paths
+                .get(key)
+                .cloned()
+                .map(Field::Available)
+                .unwrap_or(Field::Unavailable(reason)),
+        };
 
-        self.counts.cmdline.fetch_add(1, Ordering::Relaxed);
-        let command_line = cmdline::query_command_line(key.pid);
-
-        self.counts.token.fetch_add(1, Ordering::Relaxed);
-        let tok = token::query_user_elevation_session(key.pid);
+        let (working_set_bytes, private_working_set_bytes, commit_bytes, command_line, tok) =
+            match identity_status {
+                Ok(()) => {
+                    let (ws, pws, commit) = query_process_memory(key.pid);
+                    self.counts.cmdline.fetch_add(1, Ordering::Relaxed);
+                    let cmd = cmdline::query_command_line(key.pid);
+                    self.counts.token.fetch_add(1, Ordering::Relaxed);
+                    let t = token::query_user_elevation_session(key.pid);
+                    (ws, pws, commit, cmd, t)
+                }
+                Err(reason) => (
+                    Field::Unavailable(reason),
+                    Field::Unavailable(reason),
+                    Field::Unavailable(reason),
+                    Field::Unavailable(reason),
+                    token::TokenSummary {
+                        user: Field::Unavailable(reason),
+                        session_id: Field::Unavailable(reason),
+                        elevation: Field::Unavailable(reason),
+                    },
+                ),
+            };
 
         let (file_metadata, cached_sig) = match &image_path {
             Field::Available(path) => (
@@ -283,6 +313,9 @@ impl SystemInspector for WindowsInspector {
         if !refresh && let Some(cached) = self.lock_state().modules_cache.get(key) {
             return cached;
         }
+        if let Err(reason) = verify_process_identity(key) {
+            return Field::Unavailable(reason);
+        }
         self.counts.modules.fetch_add(1, Ordering::Relaxed);
         let result = modules::collect_modules(key.pid);
         self.lock_state().modules_cache.insert(*key, result.clone());
@@ -292,6 +325,9 @@ impl SystemInspector for WindowsInspector {
     fn network_endpoints(&self, key: &ProcessKey, refresh: bool) -> Field<EndpointList> {
         if !refresh && let Some(cached) = self.lock_state().network_cache.get(key) {
             return cached;
+        }
+        if let Err(reason) = verify_process_identity(key) {
+            return Field::Unavailable(reason);
         }
         self.counts.network.fetch_add(1, Ordering::Relaxed);
         let result = network::collect_network_endpoints(key.pid);
@@ -303,6 +339,9 @@ impl SystemInspector for WindowsInspector {
         if !refresh && let Some(cached) = self.lock_state().services_cache.get(key) {
             return cached;
         }
+        if let Err(reason) = verify_process_identity(key) {
+            return Field::Unavailable(reason);
+        }
         self.counts.services.fetch_add(1, Ordering::Relaxed);
         let result = services::collect_services(key.pid);
         self.lock_state()
@@ -312,11 +351,11 @@ impl SystemInspector for WindowsInspector {
     }
 
     fn verify_signature(&self, key: &ProcessKey) -> Field<SignatureInfo> {
-        self.counts.signature.fetch_add(1, Ordering::Relaxed);
         let path = match self.resolve_path(key) {
             Field::Available(p) => p,
             Field::Unavailable(reason) => return Field::Unavailable(reason),
         };
+        self.counts.signature.fetch_add(1, Ordering::Relaxed);
         if path.is_empty() {
             return Field::Unavailable(UnavailableReason::NotSupportedOnThisSystem);
         }

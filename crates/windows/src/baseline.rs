@@ -319,3 +319,35 @@ pub fn query_process_image_path(pid: u32) -> Field<String> {
         Err(err) => Field::Unavailable(map_win32_error(win32_code(&err))),
     }
 }
+
+/// Verify that `key.pid` still refers to the same process instance identified by
+/// `key.creation_time_ms` using only `PROCESS_QUERY_LIMITED_INFORMATION`.
+///
+/// Unverified keys (`creation_time_ms.is_none()`) cannot be verified by timestamp
+/// and are allowed through to preserve existing behavior for inaccessible processes.
+pub fn verify_process_identity(key: &ProcessKey) -> Result<(), UnavailableReason> {
+    let Some(expected_ms) = key.creation_time_ms else {
+        return Ok(());
+    };
+    let handle = open_process_limited(key.pid)?;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetProcessTimes(
+            handle.raw(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .map_err(|err| map_win32_error(win32_code(&err)))?;
+
+    if filetime_to_unix_ms(creation) == Some(expected_ms) {
+        Ok(())
+    } else {
+        Err(UnavailableReason::ProcessExited)
+    }
+}
