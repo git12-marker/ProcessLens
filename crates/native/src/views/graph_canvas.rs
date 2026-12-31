@@ -418,35 +418,39 @@ pub fn stroke_dashed_polyline(
         return;
     }
     let period = dash + gap;
-    let mut s = 0.0_f32;
+    // Track position within the dash pattern incrementally (never re-derived from absolute
+    // arc length) so f32 rounding can't stall progress and emit unbounded tiny segments.
+    const EPS: f32 = 1e-3;
+    let mut pat = phase.rem_euclid(period);
+    if !pat.is_finite() {
+        pat = 0.0;
+    }
     for pair in pts.windows(2) {
         let a = pair[0];
         let b = pair[1];
         let delta = b - a;
         let seg_len = delta.length();
-        if seg_len <= 1e-4 {
+        if !seg_len.is_finite() || seg_len <= 1e-4 {
             continue;
         }
         let dir = delta / seg_len;
         let mut local = 0.0_f32;
-        while local < seg_len {
-            let pat = (s + local + phase).rem_euclid(period);
-            if pat < dash {
-                let step = (dash - pat).min(seg_len - local);
-                if step <= 1e-5 {
-                    break;
-                }
+        while seg_len - local > EPS {
+            let remaining = seg_len - local;
+            if dash - pat > EPS {
+                let step = (dash - pat).min(remaining);
                 painter.line_segment([a + dir * local, a + dir * (local + step)], stroke);
                 local += step;
+                pat += step;
             } else {
-                let step = (period - pat).min(seg_len - local);
-                if step <= 1e-5 {
-                    break;
-                }
+                let step = (period - pat).max(EPS).min(remaining);
                 local += step;
+                pat += step;
+            }
+            if period - pat <= EPS {
+                pat = 0.0;
             }
         }
-        s += seg_len;
     }
 }
 
@@ -652,6 +656,51 @@ pub fn build_context_menu_items(
         });
     }
     items
+}
+
+/// Computes the combined zoom multiplier for raw mouse-wheel events in a single frame.
+///
+/// Inspects raw [`egui::Event::MouseWheel`] events directly instead of
+/// `InputState::smooth_scroll_delta`, which smears a single discrete wheel notch
+/// across many animation frames and would otherwise multiply zoom repeatedly.
+pub fn wheel_zoom_factor_from_events(events: &[egui::Event]) -> f32 {
+    let mut factor = 1.0_f32;
+    for ev in events {
+        let egui::Event::MouseWheel {
+            unit, delta, phase, ..
+        } = ev
+        else {
+            continue;
+        };
+        if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel)
+            || delta.y.abs() <= 0.001
+        {
+            continue;
+        }
+        let step = match unit {
+            egui::MouseWheelUnit::Line => {
+                let notches = if delta.y.abs() >= 1.0 {
+                    delta.y.signum()
+                } else {
+                    delta.y
+                };
+                WHEEL_ZOOM_FACTOR.powf(notches)
+            }
+            egui::MouseWheelUnit::Page => {
+                if delta.y > 0.0 {
+                    WHEEL_ZOOM_FACTOR
+                } else {
+                    1.0 / WHEEL_ZOOM_FACTOR
+                }
+            }
+            egui::MouseWheelUnit::Point => {
+                let notches = (delta.y / 40.0).clamp(-1.0, 1.0);
+                WHEEL_ZOOM_FACTOR.powf(notches)
+            }
+        };
+        factor *= step;
+    }
+    factor
 }
 
 fn module_preview_secondary(
@@ -1036,31 +1085,20 @@ pub fn render_graph_canvas(
     });
 
     // Close context menu when clicking anywhere outside it.
-    let (primary_pressed, primary_released, secondary_released, double_clicked, scroll_y) =
+    let (primary_pressed, primary_released, secondary_released, double_clicked, wheel_factor) =
         if input_enabled {
             ui.ctx().input(|i| {
-                let wheel_y = if i.smooth_scroll_delta.y.abs() > 0.01 {
-                    i.smooth_scroll_delta.y
-                } else {
-                    i.events
-                        .iter()
-                        .filter_map(|ev| match ev {
-                            egui::Event::MouseWheel { delta, .. } => Some(delta.y),
-                            _ => None,
-                        })
-                        .sum()
-                };
                 (
                     i.pointer.primary_pressed(),
                     i.pointer.primary_released(),
                     i.pointer.secondary_released(),
                     i.pointer
                         .button_double_clicked(egui::PointerButton::Primary),
-                    wheel_y,
+                    wheel_zoom_factor_from_events(&i.events),
                 )
             })
         } else {
-            (false, false, false, false, 0.0)
+            (false, false, false, false, 1.0)
         };
     let menu_was_open_outside = state.context_menu.is_some() && !over_menu;
     if (primary_pressed || secondary_released) && menu_was_open_outside {
@@ -1112,7 +1150,7 @@ pub fn render_graph_canvas(
 
     // Wheel zoom (anchored to viewport center when hovering minimap, else pointer).
     if input_enabled
-        && scroll_y.abs() > 0.01
+        && (wheel_factor - 1.0).abs() > 0.0001
         && !state.locked
         && !over_menu
         && !over_popover
@@ -1123,12 +1161,7 @@ pub fn render_graph_canvas(
         } else {
             pointer_pos.unwrap_or(vp_rect.center()) - vp_rect.min
         };
-        let factor = if scroll_y > 0.0 {
-            WHEEL_ZOOM_FACTOR
-        } else {
-            1.0 / WHEEL_ZOOM_FACTOR
-        };
-        state.zoom_by(factor, anchor);
+        state.zoom_by(wheel_factor, anchor);
         ui.ctx().request_repaint();
     }
 
@@ -4918,6 +4951,214 @@ mod tests {
         assert!(
             raw_texts.iter().any(|t| t.contains("SecretAlice")),
             "unmasked HubItem card should render SecretAlice; got {raw_texts:?}"
+        );
+    }
+
+    #[test]
+    fn single_mouse_wheel_tick_zooms_once_across_smooth_scroll_frames() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            ..Default::default()
+        };
+        let mut time = 0.0_f64;
+
+        let render_frame =
+            |state: &mut GraphCanvasState, events: Vec<egui::Event>, t: f64| -> Vec2 {
+                let mut smooth = Vec2::ZERO;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        predicted_dt: 1.0 / 60.0,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        smooth = ui.ctx().input(|i| i.smooth_scroll_delta);
+                        let _ = render_graph_canvas(
+                            ui,
+                            &tokens,
+                            state,
+                            GraphCanvasParams {
+                                model: &model,
+                                selected_node_id: Some(&model.focus.id),
+                                expanded_hubs: &expanded,
+                                filters: LayoutFilters::default(),
+                                layout_mode: GraphLayoutMode::Standard,
+                                search_query: "",
+                                records_by_id: &live,
+                                hide_sensitive: false,
+                                search_popover_rect: None,
+                                reduce_motion: true,
+                            },
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                smooth
+            };
+
+        // Warm up initial auto-fit, then set zoom explicitly to 165%.
+        let _ = render_frame(&mut state, vec![], time);
+        time += 0.016;
+        state.zoom = 1.65;
+        let cursor = pos2(600.0, 400.0);
+
+        // One discrete Windows 3-line wheel-down tick at 165%.
+        let _ = render_frame(
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(cursor),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, -3.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            time,
+        );
+        let expected_after_down = 1.65 / WHEEL_ZOOM_FACTOR;
+        assert!(
+            (state.zoom - expected_after_down).abs() < 1e-4,
+            "expected one wheel-down notch -> {expected_after_down}, got {}",
+            state.zoom
+        );
+
+        // Subsequent 15 frames emit non-zero smooth_scroll_delta in egui 0.38.1
+        // and must NOT zoom further.
+        let mut saw_nonzero_smooth = false;
+        for _ in 0..15 {
+            time += 0.016;
+            let smooth = render_frame(&mut state, vec![], time);
+            if smooth.y.abs() > 0.01 {
+                saw_nonzero_smooth = true;
+            }
+            assert!(
+                (state.zoom - expected_after_down).abs() < 1e-4,
+                "zoom drifted on smoothed frame (smooth_y={}): got {}, expected {expected_after_down}",
+                smooth.y,
+                state.zoom
+            );
+        }
+        assert!(
+            saw_nonzero_smooth,
+            "expected egui WheelState to emit non-zero smooth_scroll_delta across follow-up frames"
+        );
+
+        // One discrete wheel-up tick returns cleanly to 165%.
+        time += 0.016;
+        let _ = render_frame(
+            &mut state,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 3.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            time,
+        );
+        assert!(
+            (state.zoom - 1.65).abs() < 1e-4,
+            "expected one wheel-up notch -> 1.65, got {}",
+            state.zoom
+        );
+
+        // Pure helper checks for fractional Line, Point, Page, and End/Cancel phases.
+        let frac_line = wheel_zoom_factor_from_events(&[egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -0.25),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!((frac_line - WHEEL_ZOOM_FACTOR.powf(-0.25)).abs() < 1e-5);
+
+        let point_step = wheel_zoom_factor_from_events(&[egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!((point_step - WHEEL_ZOOM_FACTOR.powf(-0.5)).abs() < 1e-5);
+
+        let page_up = wheel_zoom_factor_from_events(&[egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!((page_up - WHEEL_ZOOM_FACTOR).abs() < 1e-5);
+
+        let page_down = wheel_zoom_factor_from_events(&[egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!((page_down - 1.0 / WHEEL_ZOOM_FACTOR).abs() < 1e-5);
+
+        let ignored = wheel_zoom_factor_from_events(&[
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -3.0),
+                phase: egui::TouchPhase::End,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -3.0),
+                phase: egui::TouchPhase::Cancel,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!((ignored - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dashed_polyline_segment_count_is_bounded_for_far_offset_long_paths() {
+        let ctx = egui::Context::default();
+        // Far-from-origin, many short segments: worst case for f32 rounding.
+        let pts: Vec<Pos2> = (0..400)
+            .map(|i| {
+                pos2(
+                    100_000.0 + i as f32 * 3.7,
+                    50_000.0 + (i as f32 * 0.3).sin() * 40.0,
+                )
+            })
+            .collect();
+        let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            let stroke = Stroke::new(1.0, Color32::WHITE);
+            stroke_dashed_polyline(&painter, &pts, 7.425, 7.425, -3.3, stroke);
+            stroke_dashed_polyline(&painter, &pts, 2.2275, 5.94, 0.0, stroke);
+        });
+        out.textures_delta.clear();
+        let segments = out
+            .shapes
+            .iter()
+            .filter(|cs| matches!(cs.shape, Shape::LineSegment { .. }))
+            .count();
+        // Each dash may split at polyline vertices: bound by dashes + vertices per call.
+        let bound = (total / 14.85) as usize + (total / 8.1675) as usize + 2 * pts.len() + 4;
+        assert!(segments > 0);
+        assert!(
+            segments <= bound,
+            "dashed polyline emitted {segments} segments, expected <= {bound}"
         );
     }
 }
