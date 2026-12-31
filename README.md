@@ -7,7 +7,7 @@
 
 Browse live activity, follow process relationships, and inspect the context behind each connection.
 
-[![Version](https://img.shields.io/badge/version-0.1.3--beta-397cf6?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.1.3--beta.2-397cf6?style=flat-square)](CHANGELOG.md)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078d4?style=flat-square)](#build-locally)
 [![Rust](https://img.shields.io/badge/Rust-egui%20%2B%20wgpu-253247?style=flat-square)](#how-it-works)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-16836b?style=flat-square)](#license)

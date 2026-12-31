@@ -499,7 +499,7 @@ fn signature_for(record: &ProcessRecord, checked_at_ms: TimestampMs) -> Field<Si
             issuer: None,
             checked_at_ms,
             cache_only: true,
-            note: "No embedded Authenticode signature found. Catalog signatures are not checked in v0.1.3-beta.".to_string(),
+            note: "No embedded Authenticode signature found. Catalog signatures are not checked in v0.1.3-beta.2.".to_string(),
             technical_code: Some(0x800B_0100),
         }),
         "log-collector.exe" => Field::Available(SignatureInfo {

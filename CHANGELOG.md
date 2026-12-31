@@ -7,6 +7,21 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3-beta.2] - 2026-12-31
+
+### Fixed
+
+- **Fit Graph for large layouts**: allow fitting below the interactive minimum zoom (`0.35`, down to `0.04`) so full 32-ancestor and expanded-hub graphs fit in minimum-size windows with the Inspector open; keep pointer hit-testing, edge tolerances, and minimap viewport tracking accurate at low zoom; fix zoom-out ratcheting after zooming in from a fitted view.
+- **Reversible Settings reset**: stage default settings in the draft preview instead of immediately deleting `settings.json`, so **Cancel** restores original settings and **Save** persists defaults.
+- **Process Graph selection persistence**: retain the selected node across same-focus refreshes when it still exists (falling back to the focus process if removed) while resetting selection when navigating to another process.
+- **Immediate monitoring resume**: trigger an immediate sample when resuming paused monitoring (including with long polling intervals), cancel queued automatic resume samples when paused again, preserve explicit manual refreshes while paused, and avoid unnecessary samples when changing polling intervals while active.
+- **Iterative Explorer tree traversal**: replace recursive tree traversal with an explicit stack to prevent stack overflows on deep process chains and cycles.
+
+### Changed
+
+- Updated `README.md`, `CONTRIBUTING.md`, and crate documentation for the native Rust workspace (`fda80a8`, `cea56ba`, `ddba634`).
+- Updated workspace version metadata and in-app version strings to `0.1.3-beta.2`.
+
 ## [0.1.3-beta] - 2026-12-31
 
 ### Changed
