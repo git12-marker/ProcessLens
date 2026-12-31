@@ -11,7 +11,7 @@
   import { processStore } from './lib/stores/processes.svelte';
   import { roadmapStore, type NodeSearchMatch, type RelationFilters } from './lib/stores/roadmap.svelte';
   import { selectionStore } from './lib/stores/selection.svelte';
-  import { settingsStore } from './lib/stores/settings.svelte';
+  import { settingsStore, shouldSyncRefreshInterval } from './lib/stores/settings.svelte';
   import { processKeyId, type ProcessKey, type ProcessRecord, type WhyTarget } from './lib/types';
 
   let activeView = $state<'explorer' | 'roadmap'>('explorer');
@@ -24,6 +24,9 @@
 
   let displayRows = $derived(processStore.getDisplayRows());
   let selectedRecord = $derived(selectionStore.currentRecord);
+  let roadmapDisplayModel = $derived(
+    roadmapStore.getDisplayModel(settingsStore.value.showExitedChildren)
+  );
   let roadmapSelectedNode = $derived(
     roadmapStore.selectedNodeId ? roadmapStore.getNodeById(roadmapStore.selectedNodeId) : null
   );
@@ -50,7 +53,7 @@
         if (preferred) selectionStore.select(preferred);
       }
 
-      unsubTicks = processStore.addTickListener((tick) => {
+      unsubTicks = processStore.addTickListener((tick, resynced) => {
         if (tick.diff.removed.length > 0) {
           selectionStore.handleProcessRemoved(
             tick.diff.removed.map((r) => r.id),
@@ -58,8 +61,12 @@
           );
         }
         selectionStore.syncPinnedSnapshot();
-        if (activeView === 'roadmap') {
-          roadmapStore.applyTick(tick);
+        if (roadmapStore.model) {
+          if (resynced) {
+            roadmapStore.reconcileWithSnapshot(processStore.byId, tick.sampledAtMs);
+          } else {
+            roadmapStore.applyTick(tick);
+          }
         }
       });
     })();
@@ -277,7 +284,7 @@
     {:else}
       <ProcessGraphView
         bind:this={roadmapRef}
-        model={roadmapStore.model}
+        model={roadmapDisplayModel}
         loading={roadmapStore.loading}
         error={roadmapStore.error}
         breadcrumb={roadmapStore.breadcrumb}
@@ -348,8 +355,19 @@
   {#if settingsOpen}
     <SettingsModal
       settings={settingsStore.value}
-      onSave={(patch) => void settingsStore.update(patch)}
-      onReset={() => void settingsStore.reset()}
+      onSave={(patch) => {
+        const prevInterval = settingsStore.value.refreshIntervalMs;
+        void settingsStore.update(patch).then((saved) => {
+          if (shouldSyncRefreshInterval(patch, prevInterval, saved.refreshIntervalMs)) {
+            void processStore.setInterval(saved.refreshIntervalMs);
+          }
+        });
+      }}
+      onReset={() => {
+        void settingsStore.reset().then((reset) => {
+          void processStore.setInterval(reset.startPaused ? null : reset.refreshIntervalMs);
+        });
+      }}
       onClose={() => (settingsOpen = false)}
     />
   {/if}

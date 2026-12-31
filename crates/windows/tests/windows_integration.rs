@@ -188,3 +188,70 @@ fn on_demand_collectors_work_on_self() {
     assert_eq!(counts.services, 1);
     assert_eq!(counts.signature, 1);
 }
+
+#[test]
+fn stale_process_key_with_mismatched_creation_time_is_rejected() {
+    let inspector = WindowsInspector::new();
+    let records = inspector
+        .sample_processes()
+        .expect("sample_processes should succeed");
+    let self_pid = std::process::id();
+    let self_key = records
+        .iter()
+        .find(|r| r.pid() == self_pid)
+        .expect("current process must appear in snapshot")
+        .key;
+
+    // Simulate PID reuse: same live PID, different creation timestamp.
+    let stale_key = ProcessKey {
+        pid: self_key.pid,
+        creation_time_ms: Some(
+            self_key
+                .creation_time_ms
+                .unwrap_or(1_000)
+                .saturating_sub(60_000),
+        ),
+    };
+    assert_ne!(stale_key, self_key);
+
+    let detail = inspector.quick_detail(&stale_key);
+    assert_eq!(
+        detail.image_path,
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+    assert_eq!(
+        detail.working_set_bytes,
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+    assert_eq!(
+        detail.user,
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+    assert_eq!(
+        detail.command_line,
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+
+    assert_eq!(
+        inspector.modules(&stale_key, false),
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+    assert_eq!(
+        inspector.network_endpoints(&stale_key, false),
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+    assert_eq!(
+        inspector.services(&stale_key, false),
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+    assert_eq!(
+        inspector.verify_signature(&stale_key),
+        Field::Unavailable(processlens_core::UnavailableReason::ProcessExited)
+    );
+
+    // Must not have invoked enrichment collectors against the reused PID.
+    assert_eq!(
+        inspector.enrichment_call_counts(),
+        EnrichmentCallCounts::default()
+    );
+}

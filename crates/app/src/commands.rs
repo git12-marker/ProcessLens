@@ -25,7 +25,7 @@ pub fn subscribe_ticks(
 ) -> Result<(), ApiError> {
     let (lock, cvar) = &*state.control;
     let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
-    ctrl.channel = Some(channel);
+    ctrl.channel.replace(channel);
     cvar.notify_all();
     Ok(())
 }
@@ -172,23 +172,35 @@ pub fn get_settings(state: State<'_, AppState>) -> SettingsDto {
         .clone()
 }
 
+pub(crate) fn apply_saved_interval(
+    ctrl: &mut crate::state::ControlState,
+    prev_interval_ms: Option<u32>,
+    next_interval_ms: Option<u32>,
+) {
+    ctrl.interval_ms = next_interval_ms;
+    if next_interval_ms.is_none() {
+        ctrl.paused = true;
+    } else if prev_interval_ms.is_none() {
+        ctrl.paused = false;
+    }
+}
+
 #[tauri::command]
 pub fn save_settings(
     state: State<'_, AppState>,
     settings: SettingsDto,
 ) -> Result<SettingsDto, ApiError> {
     let saved = settings::save_to_path(&state.settings_path, &settings)?;
-    {
+    let prev_interval_ms = {
         let mut current = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = current.refresh_interval_ms;
         *current = saved.clone();
-    }
+        prev
+    };
     {
         let (lock, cvar) = &*state.control;
         let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl.interval_ms = saved.refresh_interval_ms;
-        if saved.refresh_interval_ms.is_none() {
-            ctrl.paused = true;
-        }
+        apply_saved_interval(&mut ctrl, prev_interval_ms, saved.refresh_interval_ms);
         cvar.notify_all();
     }
     Ok(saved)
@@ -273,5 +285,31 @@ mod tests {
         assert_eq!(after.seq, 2);
         assert!(!after.rows.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_saved_interval_resumes_from_paused_and_preserves_manual_pause() {
+        let mut ctrl = crate::state::ControlState {
+            interval_ms: Some(1_000),
+            paused: false,
+            stop: false,
+            channel: crate::state::ChannelSlot::default(),
+        };
+
+        // Saving interval = None pauses monitoring.
+        apply_saved_interval(&mut ctrl, Some(1_000), None);
+        assert_eq!(ctrl.interval_ms, None);
+        assert!(ctrl.paused);
+
+        // Switching from None back to Some(2000) resumes monitoring.
+        apply_saved_interval(&mut ctrl, None, Some(2_000));
+        assert_eq!(ctrl.interval_ms, Some(2_000));
+        assert!(!ctrl.paused);
+
+        // Manually pausing and saving an unrelated setting (same interval) preserves paused = true.
+        ctrl.paused = true;
+        apply_saved_interval(&mut ctrl, Some(2_000), Some(2_000));
+        assert_eq!(ctrl.interval_ms, Some(2_000));
+        assert!(ctrl.paused);
     }
 }

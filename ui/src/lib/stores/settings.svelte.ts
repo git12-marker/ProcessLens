@@ -12,6 +12,14 @@ const FALLBACK_SETTINGS: SettingsDto = {
   hideSensitiveValues: false
 };
 
+export function shouldSyncRefreshInterval(
+  patch: Partial<SettingsDto>,
+  prevIntervalMs: number | null,
+  nextIntervalMs: number | null
+): boolean {
+  return 'refreshIntervalMs' in patch && prevIntervalMs !== nextIntervalMs;
+}
+
 function resolveTheme(theme: SettingsDto['theme']): 'dark' | 'light' {
   if (theme === 'dark' || theme === 'light') return theme;
   if (typeof window !== 'undefined' && window.matchMedia) {

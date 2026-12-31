@@ -28,11 +28,54 @@ pub struct SharedState {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct ChannelSlot<T> {
+    generation: u64,
+    channel: Option<T>,
+}
+
+impl<T> Default for ChannelSlot<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            channel: None,
+        }
+    }
+}
+
+impl<T: Clone> ChannelSlot<T> {
+    pub fn replace(&mut self, channel: T) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.channel = Some(channel);
+        self.generation
+    }
+
+    pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.channel = None;
+    }
+
+    pub fn current(&self) -> Option<(u64, T)> {
+        self.channel
+            .as_ref()
+            .map(|ch| (self.generation, ch.clone()))
+    }
+
+    pub fn clear_if_generation(&mut self, expected_generation: u64) -> bool {
+        if self.generation == expected_generation && self.channel.is_some() {
+            self.channel = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct ControlState {
     pub interval_ms: Option<u32>,
     pub paused: bool,
     pub stop: bool,
-    pub channel: Option<Channel<TickDiffDto>>,
+    pub channel: ChannelSlot<Channel<TickDiffDto>>,
 }
 
 pub struct AppState {
@@ -74,7 +117,7 @@ impl AppState {
                 interval_ms: loaded_settings.refresh_interval_ms,
                 paused: initial_paused,
                 stop: false,
-                channel: None,
+                channel: ChannelSlot::default(),
             }),
             Condvar::new(),
         ));
@@ -170,7 +213,7 @@ impl AppState {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
             ctrl.stop = true;
-            ctrl.channel = None;
+            ctrl.channel.clear();
             cvar.notify_all();
         }
         if let Some(handle) = self
@@ -247,10 +290,10 @@ fn sampler_loop(
                     if ctrl.stop {
                         return;
                     }
-                    ctrl.channel.clone()
+                    ctrl.channel.current()
                 };
 
-                if let Some(channel) = channel_opt {
+                if let Some((channel_gen, channel)) = channel_opt {
                     let payload_bytes = estimate_diff_bytes(&diff);
                     let dto = TickDiffDto {
                         schema_version: SCHEMA_VERSION,
@@ -262,7 +305,7 @@ fn sampler_loop(
                     };
                     if channel.send(dto).is_err() {
                         let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        ctrl.channel = None;
+                        ctrl.channel.clear_if_generation(channel_gen);
                     }
                 }
             }
@@ -271,5 +314,26 @@ fn sampler_loop(
                 st.last_error = Some(err_msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_channel_generation_does_not_clear_newer_subscription() {
+        let mut slot: ChannelSlot<u32> = ChannelSlot::default();
+        let gen1 = slot.replace(10);
+        let gen2 = slot.replace(20);
+        assert_ne!(gen1, gen2);
+
+        // Stale send error from gen1 must NOT clear gen2.
+        assert!(!slot.clear_if_generation(gen1));
+        assert_eq!(slot.current(), Some((gen2, 20)));
+
+        // Current generation error clears it.
+        assert!(slot.clear_if_generation(gen2));
+        assert_eq!(slot.current(), None);
     }
 }

@@ -5,6 +5,7 @@ import {
   formatTime,
   processKeyId,
   type ProcessKey,
+  type ProcessRecord,
   type RoadmapEdge,
   type RoadmapModel,
   type RoadmapNode,
@@ -37,6 +38,104 @@ export interface BreadcrumbEntry {
 }
 
 export type SidePanelTab = 'selected' | 'children' | 'modules' | 'network' | 'services';
+
+export function projectRoadmapModel(
+  model: RoadmapModel | null,
+  showExitedChildren: boolean
+): RoadmapModel | null {
+  if (!model || showExitedChildren) return model;
+  const children = model.children.filter((c) => c.isAlive);
+  const overflowChildren = model.overflowChildren.filter((c) => c.isAlive);
+  const visibleChildIds = new Set(children.map((c) => c.id));
+  const childEdges = model.childEdges.filter((e) => visibleChildIds.has(e.target));
+  return {
+    ...model,
+    children,
+    overflowChildren,
+    childEdges,
+    totalChildrenCount: children.length + overflowChildren.length
+  };
+}
+
+export function reconcileRoadmapWithSnapshot(
+  model: RoadmapModel,
+  liveById: Map<string, ProcessRecord>,
+  sampledAtMs: number
+): RoadmapModel {
+  if (model.mode === 'historical') return model;
+
+  let changed = false;
+  let mode: RoadmapModel['mode'] = model.mode;
+  let focus = model.focus;
+
+  if (!liveById.has(focus.id)) {
+    mode = 'historical';
+    focus = { ...focus, isAlive: false, exitedAtMs: sampledAtMs };
+    changed = true;
+  }
+
+  const ancestors = model.ancestors.map((a) => {
+    if (a.kind === 'process' && !liveById.has(a.id)) {
+      changed = true;
+      return {
+        ...a,
+        kind: 'missingParent' as const,
+        isAlive: false,
+        exitedAtMs: sampledAtMs,
+        state: 'inferred' as const,
+        inference: 'parentExited' as const,
+        subtitle: `Exited at ${formatTime(sampledAtMs)}`,
+        evidence: {
+          ...a.evidence,
+          observedAtMs: sampledAtMs,
+          note: `Parent ${a.label} (PID ${a.pid}) exited at ${formatTime(sampledAtMs)} while monitoring.`
+        }
+      };
+    }
+    return a;
+  });
+
+  const ancestorEdges = model.ancestorEdges.map((e) => {
+    const src = ancestors.find((a) => a.id === e.source);
+    if (src && src.kind === 'missingParent' && e.state === 'reportedByWindows') {
+      changed = true;
+      return {
+        ...e,
+        state: 'inferred' as const,
+        inference: 'parentExited' as const,
+        label: 'Inferred — parent exited'
+      };
+    }
+    return e;
+  });
+
+  const markExitedChild = (c: RoadmapNode): RoadmapNode => {
+    if (c.isAlive && !liveById.has(c.id)) {
+      changed = true;
+      return {
+        ...c,
+        isAlive: false,
+        exitedAtMs: sampledAtMs,
+        subtitle: `Exited at ${formatTime(sampledAtMs)}`
+      };
+    }
+    return c;
+  };
+
+  const children = model.children.map(markExitedChild);
+  const overflowChildren = model.overflowChildren.map(markExitedChild);
+
+  if (!changed) return model;
+  return {
+    ...model,
+    mode,
+    focus,
+    ancestors,
+    ancestorEdges,
+    children,
+    overflowChildren
+  };
+}
 
 class RoadmapStore {
   model = $state.raw<RoadmapModel | null>(null);
@@ -370,9 +469,13 @@ class RoadmapStore {
     return null;
   }
 
+  getDisplayModel(showExitedChildren = settingsStore.value.showExitedChildren): RoadmapModel | null {
+    return projectRoadmapModel(this.model, showExitedChildren);
+  }
+
   getSearchMatches(): NodeSearchMatch[] {
     const q = this.searchQuery.trim().toLowerCase();
-    const m = this.model;
+    const m = this.getDisplayModel();
     if (!q || !m) return [];
     const matches: NodeSearchMatch[] = [];
 
@@ -474,7 +577,7 @@ class RoadmapStore {
       return e;
     });
 
-    const children = m.children.map((c) => {
+    const markExitedChild = (c: RoadmapNode): RoadmapNode => {
       if (c.isAlive && removedSet.has(c.id)) {
         changed = true;
         return {
@@ -485,7 +588,10 @@ class RoadmapStore {
         };
       }
       return c;
-    });
+    };
+
+    const children = m.children.map(markExitedChild);
+    const overflowChildren = m.overflowChildren.map(markExitedChild);
 
     if (changed) {
       this.model = {
@@ -494,8 +600,21 @@ class RoadmapStore {
         focus,
         ancestors,
         ancestorEdges,
-        children
+        children,
+        overflowChildren
       };
+    }
+  }
+
+  reconcileWithSnapshot(liveById: Map<string, ProcessRecord>, sampledAtMs: number): void {
+    const m = this.model;
+    if (!m || m.mode === 'historical') return;
+    const next = reconcileRoadmapWithSnapshot(m, liveById, sampledAtMs);
+    if (next !== m) {
+      if (m.focus.isAlive && !next.focus.isAlive) {
+        selectionStore.announce(`${next.focus.label} exited at ${formatTime(sampledAtMs)}.`);
+      }
+      this.model = next;
     }
   }
 }
