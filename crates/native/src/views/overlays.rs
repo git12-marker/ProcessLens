@@ -117,9 +117,8 @@ impl SettingsTransaction {
         self.baseline
     }
 
-    /// Refreshes the buffer in place (e.g. after `Reset defaults`).
-    pub fn reset_to(&mut self, settings: &AppSettings) {
-        self.baseline = settings.clone();
+    /// Stages new draft values (e.g. defaults) while preserving `baseline` so Cancel can revert.
+    pub fn reset_draft_to(&mut self, settings: &AppSettings) {
         self.draft = settings.clone();
         self.error = None;
         self.depth_text = settings.ancestor_depth.to_string();
@@ -1660,6 +1659,84 @@ mod tests {
             !app.roadmap_has_exited_children(),
             "Save with show_exited_children=false must immediately prune exited children"
         );
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn settings_reset_stages_defaults_until_save_and_cancel_restores_original() {
+        let path = unique_settings_path("reset_tx");
+        let initial = AppSettings {
+            theme: ThemeSetting::Light,
+            density: DensitySetting::Comfortable,
+            reduce_motion: true,
+            refresh_interval_ms: Some(2_000),
+            start_paused: true,
+            ancestor_depth: 8,
+            show_exited_children: false,
+            hide_sensitive_values: true,
+        };
+        save_to_path(&path, &initial).expect("seed non-default settings");
+        let disk_before = fs::read_to_string(&path).expect("read seed");
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            initial.clone(),
+            path.clone(),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        // 1. Open Settings and click Reset defaults -> stages defaults in draft, previews visuals, leaves disk untouched.
+        app.open_settings(&ctx);
+        app.reset_settings_defaults_for_test(&ctx);
+        let defaults = AppSettings::default();
+        assert_eq!(app.settings().theme, defaults.theme);
+        assert_eq!(app.settings().density, defaults.density);
+        assert_eq!(app.settings().reduce_motion, defaults.reduce_motion);
+        assert_eq!(
+            app.settings().hide_sensitive_values,
+            defaults.hide_sensitive_values
+        );
+        // Non-preview runtime settings remain at baseline until Save.
+        assert_eq!(
+            app.settings().refresh_interval_ms,
+            initial.refresh_interval_ms
+        );
+        assert_eq!(app.settings().ancestor_depth, initial.ancestor_depth);
+        assert_eq!(
+            app.settings().show_exited_children,
+            initial.show_exited_children
+        );
+        assert_eq!(app.settings().start_paused, initial.start_paused);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read after reset"),
+            disk_before,
+            "Reset defaults must not delete or modify settings.json before Save"
+        );
+
+        // 2. Cancel restores original baseline and leaves disk file untouched.
+        app.cancel_settings(&ctx);
+        assert_eq!(app.settings(), &initial);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read after cancel"),
+            disk_before,
+            "Cancel after Reset must keep original settings.json intact"
+        );
+
+        // 3. Reopen, Reset defaults, then Save -> persists defaults to disk and applies live.
+        app.open_settings(&ctx);
+        app.reset_settings_defaults_for_test(&ctx);
+        assert!(app.save_settings(&ctx).is_ok());
+        assert_eq!(app.settings(), &defaults);
+        assert_eq!(load_from_path(&path), defaults);
+        assert_eq!(app.active_interval_ms(), defaults.refresh_interval_ms);
 
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }

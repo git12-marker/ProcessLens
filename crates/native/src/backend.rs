@@ -73,6 +73,7 @@ struct ControlState {
     interval_ms: Option<u32>,
     paused: bool,
     manual_pending: bool,
+    resume_sample_pending: bool,
     stop: bool,
 }
 
@@ -199,6 +200,7 @@ impl NativeBackend {
                 interval_ms: initial_interval_ms,
                 paused: initial_paused,
                 manual_pending: false,
+                resume_sample_pending: false,
                 stop: false,
             }),
             Condvar::new(),
@@ -289,11 +291,23 @@ impl NativeBackend {
     }
 
     /// Updates polling interval and pause state and wakes the sampler immediately.
+    ///
+    /// Resuming from a paused or disabled interval queues one automatic sample, which is
+    /// cancelled if monitoring pauses or disables again before the sample starts.
+    /// Explicit manual refreshes queued via [`Self::trigger_manual_sample`] are preserved.
+    /// Changing the interval while already active does not trigger an extra sample.
     pub fn set_monitoring(&self, interval_ms: Option<u32>, paused: bool) {
         let (lock, cvar) = &*self.control;
         let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_inactive = ctrl.paused || ctrl.interval_ms.is_none();
+        let will_be_active = !paused && interval_ms.is_some();
         ctrl.interval_ms = interval_ms;
         ctrl.paused = paused;
+        if !will_be_active {
+            ctrl.resume_sample_pending = false;
+        } else if was_inactive && !ctrl.stop {
+            ctrl.resume_sample_pending = true;
+        }
         cvar.notify_all();
     }
 
@@ -443,12 +457,18 @@ fn sampler_loop(
                 }
                 if ctrl.manual_pending {
                     ctrl.manual_pending = false;
+                    ctrl.resume_sample_pending = false;
                     break;
                 }
                 if ctrl.paused || ctrl.interval_ms.is_none() {
+                    ctrl.resume_sample_pending = false;
                     // Zero OS polling while paused.
                     ctrl = cvar.wait(ctrl).unwrap_or_else(|e| e.into_inner());
                     continue;
+                }
+                if ctrl.resume_sample_pending {
+                    ctrl.resume_sample_pending = false;
+                    break;
                 }
                 let wait =
                     Duration::from_millis(u64::from(ctrl.interval_ms.unwrap_or(1_000).max(1)));
@@ -461,9 +481,14 @@ fn sampler_loop(
                 }
                 if ctrl.manual_pending {
                     ctrl.manual_pending = false;
+                    ctrl.resume_sample_pending = false;
                     break;
                 }
-                if timeout.timed_out() && !ctrl.paused && ctrl.interval_ms.is_some() {
+                if !ctrl.paused
+                    && ctrl.interval_ms.is_some()
+                    && (timeout.timed_out() || ctrl.resume_sample_pending)
+                {
+                    ctrl.resume_sample_pending = false;
                     break;
                 }
             }
@@ -1146,6 +1171,166 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
+
+        backend.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn sampler_samples_immediately_on_resume_with_long_interval() {
+        let inspector = Arc::new(StubInspector::new());
+        let wake_count = Arc::new(AtomicU64::new(0));
+        let wake_ref = Arc::clone(&wake_count);
+        let backend = NativeBackend::new(
+            inspector.clone(),
+            Some(10_000),
+            true,
+            Arc::new(move || {
+                wake_ref.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+
+        let baseline = backend.take_pending_snapshot().expect("baseline");
+        assert_eq!(baseline.seq, 1);
+        assert_eq!(baseline.rows.len(), 1);
+        assert_eq!(backend.diagnostics().tick_count.load(Ordering::Acquire), 0);
+
+        // Mutate mock inspector and resume with a 10s interval.
+        inspector.extra_pid.store(300, Ordering::Release);
+        let resumed_at = Instant::now();
+        backend.set_monitoring(Some(10_000), false);
+
+        let deadline = resumed_at + Duration::from_secs(1);
+        while backend.diagnostics().tick_count.load(Ordering::Acquire) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for immediate resume sample with 10s interval"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(resumed_at.elapsed() < Duration::from_secs(1));
+
+        let resumed = backend
+            .take_pending_snapshot()
+            .expect("immediate resume snapshot");
+        assert_eq!(resumed.seq, 2);
+        assert_eq!(resumed.rows.len(), 2);
+        assert_eq!(resumed.diff.added[0].key.pid, 300);
+
+        // Confirm no immediate burst of extra ticks occurs during the 10s wait.
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(backend.diagnostics().tick_count.load(Ordering::Acquire), 1);
+        assert_eq!(backend.diagnostics().poll_count.load(Ordering::Acquire), 2);
+
+        backend.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn sampler_interval_change_while_running_does_not_force_extra_sample() {
+        let inspector = Arc::new(StubInspector::new());
+        let backend = NativeBackend::new(inspector, Some(10_000), false, Arc::new(|| {}));
+
+        assert_eq!(backend.diagnostics().poll_count.load(Ordering::Acquire), 1);
+        assert_eq!(backend.diagnostics().tick_count.load(Ordering::Acquire), 0);
+
+        // Changing interval while already active must not queue a manual sample.
+        backend.set_monitoring(Some(5_000), false);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(backend.diagnostics().poll_count.load(Ordering::Acquire), 1);
+        assert_eq!(backend.diagnostics().tick_count.load(Ordering::Acquire), 0);
+
+        backend.shutdown(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn sampler_cancels_pending_resume_sample_when_paused_while_preserving_manual_refresh() {
+        let inspector = Arc::new(StubInspector::new());
+        let backend = NativeBackend::new(inspector.clone(), Some(10_000), true, Arc::new(|| {}));
+        let _ = backend.take_pending_snapshot().expect("baseline");
+
+        // Close the sample gate so the sampler blocks deterministically inside sample_processes().
+        {
+            let (lock, _) = &*inspector.sample_gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        let (started_tx, started_rx) = mpsc::channel();
+        *inspector
+            .sample_started_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(started_tx);
+        inspector.block_next_sample.store(true, Ordering::Release);
+
+        // Trigger one explicit manual refresh and wait until the sampler is blocked inside it.
+        backend.trigger_manual_sample();
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sampler should enter blocked manual sample");
+
+        // While the sampler is busy, resume (queues automatic resume sample) then pause (must cancel it).
+        backend.set_monitoring(Some(10_000), false);
+        {
+            let (lock, _) = &*backend.control;
+            let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(ctrl.resume_sample_pending);
+            assert!(!ctrl.manual_pending);
+        }
+        backend.set_monitoring(Some(10_000), true);
+        {
+            let (lock, _) = &*backend.control;
+            let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !ctrl.resume_sample_pending,
+                "pausing must cancel any pending automatic resume sample"
+            );
+        }
+
+        // Release gate and confirm only the 1 manual sample runs (no trailing automatic resume sample).
+        {
+            let (lock, cvar) = &*inspector.sample_gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while backend.diagnostics().tick_count.load(Ordering::Acquire) < 1 {
+            assert!(Instant::now() < deadline, "manual sample did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(backend.diagnostics().tick_count.load(Ordering::Acquire), 1);
+        assert_eq!(backend.diagnostics().poll_count.load(Ordering::Acquire), 2);
+
+        // Now verify an explicit manual refresh queued while paused is preserved across re-pausing.
+        {
+            let (lock, _) = &*inspector.sample_gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        let (started_tx2, started_rx2) = mpsc::channel();
+        *inspector
+            .sample_started_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(started_tx2);
+        inspector.block_next_sample.store(true, Ordering::Release);
+
+        backend.trigger_manual_sample();
+        backend.set_monitoring(Some(10_000), true);
+        started_rx2
+            .recv_timeout(Duration::from_secs(1))
+            .expect("explicit manual refresh must survive set_monitoring(..., true)");
+        {
+            let (lock, cvar) = &*inspector.sample_gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+        let deadline2 = Instant::now() + Duration::from_secs(1);
+        while backend.diagnostics().tick_count.load(Ordering::Acquire) < 2 {
+            assert!(
+                Instant::now() < deadline2,
+                "second manual sample did not finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(backend.diagnostics().tick_count.load(Ordering::Acquire), 2);
+        assert_eq!(backend.diagnostics().poll_count.load(Ordering::Acquire), 3);
 
         backend.shutdown(Duration::from_millis(100));
     }

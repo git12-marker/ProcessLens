@@ -25,7 +25,9 @@ pub const MIN_ZOOM: f32 = 0.35;
 /// Maximum allowed interactive zoom factor.
 pub const MAX_ZOOM: f32 = 1.85;
 /// Minimum zoom allowed by [`compute_fit_view`].
-pub const FIT_MIN_ZOOM: f32 = 0.35;
+pub const FIT_MIN_ZOOM: f32 = 0.04;
+/// Internal floor guarding coordinate division when fitted below [`MIN_ZOOM`].
+const MIN_EFFECTIVE_ZOOM: f32 = 0.01;
 /// Maximum zoom allowed by [`compute_fit_view`].
 pub const FIT_MAX_ZOOM: f32 = 1.04;
 /// Margin in screen pixels around bounds for [`compute_fit_view`].
@@ -208,6 +210,7 @@ enum PressTarget {
 pub struct GraphCanvasState {
     pub pan: Vec2,
     pub zoom: f32,
+    min_zoom_floor: f32,
     pub is_panning: bool,
     pub locked: bool,
     pub show_minimap: bool,
@@ -231,6 +234,7 @@ impl Default for GraphCanvasState {
         Self {
             pan: Vec2::new(420.0, 320.0),
             zoom: 0.95,
+            min_zoom_floor: MIN_ZOOM,
             is_panning: false,
             locked: false,
             show_minimap: true,
@@ -281,6 +285,7 @@ impl GraphCanvasState {
         now_s: f64,
     ) {
         self.cancel_animation();
+        self.min_zoom_floor = target_zoom.clamp(FIT_MIN_ZOOM, MIN_ZOOM);
         let unchanged = (target_zoom - self.zoom).abs() < 0.0005
             && (target_pan.x - self.pan.x).abs() < 0.5
             && (target_pan.y - self.pan.y).abs() < 0.5;
@@ -300,8 +305,12 @@ impl GraphCanvasState {
 
     fn zoom_by(&mut self, factor: f32, anchor_local: Vec2) {
         self.cancel_animation();
-        let prev_zoom = self.zoom.max(MIN_ZOOM);
-        let next_zoom = (prev_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let prev_zoom = self.zoom.max(MIN_EFFECTIVE_ZOOM);
+        self.min_zoom_floor = self
+            .min_zoom_floor
+            .min(prev_zoom)
+            .clamp(FIT_MIN_ZOOM, MIN_ZOOM);
+        let next_zoom = (prev_zoom * factor).clamp(self.min_zoom_floor, MAX_ZOOM);
         let world_x = (anchor_local.x - self.pan.x) / prev_zoom;
         let world_y = (anchor_local.y - self.pan.y) / prev_zoom;
         self.zoom = next_zoom;
@@ -489,7 +498,7 @@ pub fn hit_test_edge(
     if node_rects.iter().any(|rect| rect.contains(cursor_world)) {
         return None;
     }
-    let tol_world = EDGE_HIT_SCREEN_RADIUS / zoom.max(MIN_ZOOM);
+    let tol_world = EDGE_HIT_SCREEN_RADIUS / zoom.max(MIN_EFFECTIVE_ZOOM);
     let mut best: Option<(&str, f32)> = None;
     for (edge, pts) in edges {
         let d = distance_to_polyline(cursor_world, pts);
@@ -500,14 +509,14 @@ pub fn hit_test_edge(
     best.map(|(id, _)| id.to_string())
 }
 
-/// Computes `(zoom, pan)` fitting `bounds` inside `viewport` with `44 px` padding clamped to `[0.35, 1.04]`.
+/// Computes `(zoom, pan)` fitting `bounds` inside `viewport` with `44 px` padding clamped to `[0.04, 1.04]`.
 pub fn compute_fit_view(bounds: LayoutBounds, viewport: Vec2) -> (f32, Vec2) {
     let graph_w = (bounds.max_x - bounds.min_x).max(200.0) as f32;
     let graph_h = (bounds.max_y - bounds.min_y).max(160.0) as f32;
     let vw = viewport.x.max(1.0);
     let vh = viewport.y.max(1.0);
-    let zx = (vw - FIT_PAD * 2.0) / graph_w;
-    let zy = (vh - FIT_PAD * 2.0) / graph_h;
+    let zx = (vw - FIT_PAD * 2.0).max(1.0) / graph_w;
+    let zy = (vh - FIT_PAD * 2.0).max(1.0) / graph_h;
     let zoom = zx.min(zy).clamp(FIT_MIN_ZOOM, FIT_MAX_ZOOM);
     let center_x = ((bounds.min_x + bounds.max_x) * 0.5) as f32;
     let center_y = ((bounds.min_y + bounds.max_y) * 0.5) as f32;
@@ -847,7 +856,7 @@ fn world_to_screen(vp_origin: Pos2, pan: Vec2, zoom: f32, p: Pos2) -> Pos2 {
 }
 
 fn screen_to_world(vp_origin: Pos2, pan: Vec2, zoom: f32, p: Pos2) -> Pos2 {
-    let z = zoom.max(MIN_ZOOM);
+    let z = zoom.max(MIN_EFFECTIVE_ZOOM);
     pos2(
         (p.x - vp_origin.x - pan.x) / z,
         (p.y - vp_origin.y - pan.y) / z,
@@ -2780,6 +2789,25 @@ fn render_node_toolbar(
     action
 }
 
+fn compute_minimap_viewport_rect(
+    pan: Vec2,
+    zoom: f32,
+    vp_size: Vec2,
+    mini_rect: Rect,
+    tx: f64,
+    ty: f64,
+    scale: f64,
+) -> Rect {
+    let z = zoom.max(MIN_EFFECTIVE_ZOOM);
+    let view_left = (-pan.x / z) as f64;
+    let view_top = (-pan.y / z) as f64;
+    let vx = mini_rect.left() + (tx + view_left * scale) as f32;
+    let vy = mini_rect.top() + (ty + view_top * scale) as f32;
+    let vw = ((vp_size.x / z) as f64 * scale).max(4.0) as f32;
+    let vh = ((vp_size.y / z) as f64 * scale).max(4.0) as f32;
+    Rect::from_min_size(pos2(vx, vy), vec2(vw, vh))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_minimap(
     ui: &mut egui::Ui,
@@ -2873,13 +2901,9 @@ fn render_minimap(
         }
     }
 
-    let view_left = (-state.pan.x / state.zoom.max(MIN_ZOOM)) as f64;
-    let view_top = (-state.pan.y / state.zoom.max(MIN_ZOOM)) as f64;
-    let vx = mini_rect.left() + (tx + view_left * scale) as f32;
-    let vy = mini_rect.top() + (ty + view_top * scale) as f32;
-    let vw = ((vp_size.x / state.zoom.max(MIN_ZOOM)) as f64 * scale).max(4.0) as f32;
-    let vh = ((vp_size.y / state.zoom.max(MIN_ZOOM)) as f64 * scale).max(4.0) as f32;
-    let vr = Rect::from_min_size(pos2(vx, vy), vec2(vw, vh)).intersect(mini_rect);
+    let raw_vr =
+        compute_minimap_viewport_rect(state.pan, state.zoom, vp_size, mini_rect, tx, ty, scale);
+    let vr = raw_vr.intersect(mini_rect);
 
     // 4-strip mask outside the current viewport indicator (avoids winding-rule issues).
     let mask = palette.mini_mask;
@@ -2921,7 +2945,7 @@ fn render_minimap(
         );
     }
     mp.rect_stroke(
-        Rect::from_min_size(pos2(vx, vy), vec2(vw, vh)),
+        raw_vr,
         CornerRadius::same(4),
         Stroke::new(1.25, tokens.signal),
         StrokeKind::Inside,
@@ -3638,15 +3662,16 @@ mod tests {
 
     #[test]
     fn fit_view_clamps_zoom_and_centers_bounds() {
-        // Huge bounds clamp down to MIN_ZOOM (0.35).
+        // Huge bounds clamp down to FIT_MIN_ZOOM (0.04), below interactive MIN_ZOOM (0.35).
         let huge = LayoutBounds {
-            min_x: -4000.0,
-            min_y: -3000.0,
-            max_x: 4000.0,
-            max_y: 3000.0,
+            min_x: -12_000.0,
+            min_y: -8_000.0,
+            max_x: 12_000.0,
+            max_y: 8_000.0,
         };
         let (z_min, p_min) = compute_fit_view(huge, vec2(800.0, 600.0));
-        assert!((z_min - MIN_ZOOM).abs() < 1e-4);
+        assert!((z_min - FIT_MIN_ZOOM).abs() < 1e-4);
+        assert!(z_min < MIN_ZOOM);
         assert!((p_min.x - 400.0).abs() < 1e-3);
         assert!((p_min.y - 300.0).abs() < 1e-3);
 
@@ -5160,5 +5185,310 @@ mod tests {
             segments <= bound,
             "dashed polyline emitted {segments} segments, expected <= {bound}"
         );
+    }
+
+    fn build_expanded_chain_layout(ancestor_count: u32) -> processlens_core::LayoutResult {
+        let mut records = Vec::new();
+        let mut prev_pid = 0;
+        for i in 0..ancestor_count {
+            let pid = 100 + i;
+            records.push(test_rec(
+                pid,
+                prev_pid,
+                1_000 + i64::from(i),
+                &format!("anc_{i}.exe"),
+            ));
+            prev_pid = pid;
+        }
+        let focus_k = test_key(1000, 5_000);
+        records.push(test_rec(1000, prev_pid, 5_000, "focus.exe"));
+        for i in 0..8 {
+            records.push(test_rec(
+                2000 + i,
+                1000,
+                6_000 + i64::from(i),
+                &format!("child_{i}.exe"),
+            ));
+        }
+
+        let modules = (0..12_u64)
+            .map(|i| ModuleEntry {
+                name: format!("mod_{i}.dll"),
+                path: format!(r"C:\Test\mod_{i}.dll"),
+                base_address: 0x1000_0000 + i * 0x10000,
+                size_bytes: 64 * 1024,
+                company_name: Some("Test".to_string()),
+            })
+            .collect();
+        let endpoints = (0..12)
+            .map(|i| processlens_core::NetworkEndpoint {
+                protocol: processlens_core::NetProtocol::Tcp4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 8000 + i as u16,
+                remote_addr: Some("10.0.0.1".to_string()),
+                remote_port: Some(443),
+                state: Some("ESTABLISHED".to_string()),
+            })
+            .collect();
+        let services = (0..12)
+            .map(|i| processlens_core::ServiceEntry {
+                service_name: format!("svc_{i}"),
+                display_name: format!("Service {i}"),
+                state: "Running".to_string(),
+                start_type: Some("Automatic".to_string()),
+            })
+            .collect();
+
+        let model = build_roadmap(RoadmapInputs {
+            records,
+            focus_key: focus_k,
+            options: RoadmapOptions {
+                ancestor_depth: ancestor_count as usize,
+                max_children: 8,
+            },
+            mode: RoadmapMode::Live,
+            observed_at_ms: 1_700_000_010_000,
+            monitoring_started_at_ms: 1_700_000_000_000,
+            detail: test_detail(focus_k),
+            modules: Field::Available(ModuleList {
+                items: modules,
+                checked_at_ms: 1_700_000_010_000,
+                source: "Test".to_string(),
+            }),
+            endpoints: Field::Available(EndpointList {
+                items: endpoints,
+                checked_at_ms: 1_700_000_010_000,
+                source: "Test".to_string(),
+            }),
+            services: Field::Available(processlens_core::ServiceList {
+                items: services,
+                checked_at_ms: 1_700_000_010_000,
+                source: "Test".to_string(),
+            }),
+        })
+        .expect("build large roadmap");
+
+        let mut expanded_hubs = BTreeSet::new();
+        expanded_hubs.insert(model.modules_hub.id.clone());
+        expanded_hubs.insert(model.network_hub.id.clone());
+        expanded_hubs.insert(model.services_hub.id.clone());
+        layout_roadmap(
+            &model,
+            &LayoutOptions {
+                expanded_hubs,
+                filters: LayoutFilters::default(),
+                layout_mode: GraphLayoutMode::Standard,
+            },
+        )
+    }
+
+    #[test]
+    fn large_expanded_graph_fits_inside_small_viewport_below_min_zoom() {
+        let layout = build_expanded_chain_layout(12);
+        let vp = vec2(600.0, 480.0);
+        let (zoom, pan) = compute_fit_view(layout.bounds.clone(), vp);
+        assert!(
+            (FIT_MIN_ZOOM..MIN_ZOOM).contains(&zoom),
+            "expected zoom in [{FIT_MIN_ZOOM}, {MIN_ZOOM}), got {zoom}"
+        );
+
+        let left = layout.bounds.min_x as f32 * zoom + pan.x;
+        let right = layout.bounds.max_x as f32 * zoom + pan.x;
+        let top = layout.bounds.min_y as f32 * zoom + pan.y;
+        let bottom = layout.bounds.max_y as f32 * zoom + pan.y;
+        assert!(left >= FIT_PAD - 0.5, "left {left} clipped past FIT_PAD");
+        assert!(
+            right <= vp.x - FIT_PAD + 0.5,
+            "right {right} clipped past vp.x - FIT_PAD"
+        );
+        assert!(top >= FIT_PAD - 0.5, "top {top} clipped past FIT_PAD");
+        assert!(
+            bottom <= vp.y - FIT_PAD + 0.5,
+            "bottom {bottom} clipped past vp.y - FIT_PAD"
+        );
+    }
+
+    #[test]
+    fn max_32_ancestor_graph_fits_at_min_window_with_inspector_open() {
+        let layout = build_expanded_chain_layout(32);
+
+        // Min window (1024x640) with default Inspector (380 px) and max Inspector (520 px) open.
+        for vp in [vec2(639.0, 450.0), vec2(499.0, 430.0)] {
+            let (zoom, pan) = compute_fit_view(layout.bounds.clone(), vp);
+            assert!(
+                (FIT_MIN_ZOOM..MIN_ZOOM).contains(&zoom),
+                "expected 32-ancestor graph in {vp:?} to fit in [{FIT_MIN_ZOOM}, {MIN_ZOOM}), got {zoom}"
+            );
+            let left = layout.bounds.min_x as f32 * zoom + pan.x;
+            let right = layout.bounds.max_x as f32 * zoom + pan.x;
+            let top = layout.bounds.min_y as f32 * zoom + pan.y;
+            let bottom = layout.bounds.max_y as f32 * zoom + pan.y;
+            assert!(left >= FIT_PAD - 0.5, "vp {vp:?}: left {left} clipped");
+            assert!(
+                right <= vp.x - FIT_PAD + 0.5,
+                "vp {vp:?}: right {right} clipped"
+            );
+            assert!(top >= FIT_PAD - 0.5, "vp {vp:?}: top {top} clipped");
+            assert!(
+                bottom <= vp.y - FIT_PAD + 0.5,
+                "vp {vp:?}: bottom {bottom} clipped"
+            );
+
+            // Verify coordinate round-trip, edge hit tolerance, and minimap math stay consistent at this low zoom.
+            let vp_origin = pos2(16.0, 72.0);
+            let world_pt = pos2(-8_200.0, 0.0);
+            let screen_pt = world_to_screen(vp_origin, pan, zoom, world_pt);
+            let recovered = screen_to_world(vp_origin, pan, zoom, screen_pt);
+            assert!((recovered.x - world_pt.x).abs() < 1e-2);
+            assert!((recovered.y - world_pt.y).abs() < 1e-2);
+
+            let edge = LayoutEdge {
+                id: "e:lowz".to_string(),
+                source: "a".to_string(),
+                target: "b".to_string(),
+                state: RelationState::ReportedByWindows,
+                label: String::new(),
+            };
+            let curve = vec![pos2(0.0, 0.0), pos2(200.0, 0.0)];
+            let edges = vec![(&edge, curve)];
+            let within = (EDGE_HIT_SCREEN_RADIUS / zoom) * 0.85;
+            let outside = (EDGE_HIT_SCREEN_RADIUS / zoom) * 1.15;
+            assert_eq!(
+                hit_test_edge(pos2(100.0, within), zoom, &edges, &[]),
+                Some("e:lowz".to_string())
+            );
+            assert_eq!(hit_test_edge(pos2(100.0, outside), zoom, &edges, &[]), None);
+
+            let mini_rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(MINI_W, MINI_H));
+            let scale = 0.015_f64;
+            let tx = 140.0_f64;
+            let ty = 56.0_f64;
+            let vr = compute_minimap_viewport_rect(pan, zoom, vp, mini_rect, tx, ty, scale);
+            let expected_vw = ((vp.x / zoom) as f64 * scale).max(4.0);
+            let expected_vh = ((vp.y / zoom) as f64 * scale).max(4.0);
+            assert!((f64::from(vr.width()) - expected_vw).abs() < 1e-2);
+            assert!((f64::from(vr.height()) - expected_vh).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn zoom_in_from_fitted_sub_min_zoom_allows_zooming_back_out_without_ratchet() {
+        let fit_zoom = 0.06_f32;
+        let fit_pan = vec2(520.0, 225.0);
+        let mut st = GraphCanvasState::default();
+        st.set_view_or_animate(fit_zoom, fit_pan, false, true, 0.0);
+        assert!((st.zoom - fit_zoom).abs() < 1e-5);
+
+        let anchor = vec2(300.0, 200.0);
+        let world_before = screen_to_world(Pos2::ZERO, st.pan, st.zoom, anchor.to_pos2());
+
+        // Zoom out immediately at fitted floor stays at fitted floor.
+        st.zoom_by(1.0 / BTN_ZOOM_FACTOR, anchor);
+        assert!((st.zoom - fit_zoom).abs() < 1e-5);
+
+        // Zoom in repeatedly until crossing well above MIN_ZOOM (0.35).
+        let mut steps = 0;
+        while st.zoom < 0.50 {
+            st.zoom_by(BTN_ZOOM_FACTOR, anchor);
+            steps += 1;
+            assert!(steps < 30);
+        }
+        assert!(st.zoom > MIN_ZOOM);
+
+        // Zoom back out the same number of steps -> returns smoothly to fit_zoom without ratcheting.
+        for _ in 0..steps {
+            st.zoom_by(1.0 / BTN_ZOOM_FACTOR, anchor);
+        }
+        assert!(
+            (st.zoom - fit_zoom).abs() < 1e-4,
+            "expected zoom-out to return to fitted floor {fit_zoom}, got {}",
+            st.zoom
+        );
+        let world_after = screen_to_world(Pos2::ZERO, st.pan, st.zoom, anchor.to_pos2());
+        assert!((world_after.x - world_before.x).abs() < 1e-2);
+        assert!((world_after.y - world_before.y).abs() < 1e-2);
+
+        // Refitting a normal graph (>= MIN_ZOOM) restores MIN_ZOOM as the interactive zoom-out floor.
+        st.set_view_or_animate(0.85, vec2(200.0, 200.0), false, true, 1.0);
+        for _ in 0..10 {
+            st.zoom_by(1.0 / BTN_ZOOM_FACTOR, anchor);
+        }
+        assert!(
+            (st.zoom - MIN_ZOOM).abs() < 1e-4,
+            "expected normal fit to restore MIN_ZOOM ({MIN_ZOOM}) floor, got {}",
+            st.zoom
+        );
+    }
+
+    #[test]
+    fn sub_min_zoom_coordinates_edges_zoom_and_minimap_stay_consistent() {
+        let vp_origin = pos2(40.0, 60.0);
+        let vp_size = vec2(640.0, 480.0);
+        let zoom = 0.2_f32;
+        assert!((FIT_MIN_ZOOM..MIN_ZOOM).contains(&zoom));
+        let pan = vec2(320.0, 240.0);
+
+        // 1. world_to_screen / screen_to_world round-trips accurately below MIN_ZOOM.
+        let world_pt = pos2(-1250.0, 480.0);
+        let screen_pt = world_to_screen(vp_origin, pan, zoom, world_pt);
+        let recovered = screen_to_world(vp_origin, pan, zoom, screen_pt);
+        assert!((recovered.x - world_pt.x).abs() < 1e-3);
+        assert!((recovered.y - world_pt.y).abs() < 1e-3);
+
+        // 2. hit_test_edge scales tolerance by true zoom (8 / 0.2 = 40 world px), not MIN_ZOOM (8 / 0.35 ≈ 22.86 px).
+        let edge = LayoutEdge {
+            id: "e:wide".to_string(),
+            source: "a".to_string(),
+            target: "b".to_string(),
+            state: RelationState::ReportedByWindows,
+            label: String::new(),
+        };
+        let curve = vec![pos2(0.0, 0.0), pos2(200.0, 0.0)];
+        let edges = vec![(&edge, curve)];
+        assert_eq!(
+            hit_test_edge(pos2(100.0, 32.0), zoom, &edges, &[]),
+            Some("e:wide".to_string())
+        );
+        assert_eq!(hit_test_edge(pos2(100.0, 45.0), zoom, &edges, &[]), None);
+
+        // 3. zoom_by from a fitted zoom < MIN_ZOOM preserves anchor and does not jump up when zooming out.
+        let mut st = GraphCanvasState {
+            pan,
+            zoom,
+            ..Default::default()
+        };
+        let anchor_local = vec2(200.0, 150.0);
+        let world_before = screen_to_world(Pos2::ZERO, st.pan, st.zoom, anchor_local.to_pos2());
+        st.zoom_by(1.0 / BTN_ZOOM_FACTOR, anchor_local);
+        assert!(
+            (st.zoom - zoom).abs() < 1e-5,
+            "zooming out below MIN_ZOOM must stay at current fitted zoom {zoom}, got {}",
+            st.zoom
+        );
+        st.zoom_by(BTN_ZOOM_FACTOR, anchor_local);
+        let expected_in = zoom * BTN_ZOOM_FACTOR;
+        assert!(
+            (st.zoom - expected_in).abs() < 1e-5,
+            "zooming in from {zoom} should step smoothly to {expected_in}, got {}",
+            st.zoom
+        );
+        let world_after = screen_to_world(Pos2::ZERO, st.pan, st.zoom, anchor_local.to_pos2());
+        assert!((world_after.x - world_before.x).abs() < 1e-3);
+        assert!((world_after.y - world_before.y).abs() < 1e-3);
+
+        // 4. Minimap viewport rect uses the true zoom instead of clamping to MIN_ZOOM.
+        let mini_rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(MINI_W, MINI_H));
+        let scale = 0.05_f64;
+        let tx = 89.0_f64;
+        let ty = 56.0_f64;
+        let vr = compute_minimap_viewport_rect(pan, zoom, vp_size, mini_rect, tx, ty, scale);
+        let expected_vw = (vp_size.x / zoom) as f64 * scale;
+        let expected_vh = (vp_size.y / zoom) as f64 * scale;
+        let expected_vx = mini_rect.left() as f64 + tx + (-pan.x / zoom) as f64 * scale;
+        let expected_vy = mini_rect.top() as f64 + ty + (-pan.y / zoom) as f64 * scale;
+        assert!((f64::from(vr.width()) - expected_vw).abs() < 1e-2);
+        assert!((f64::from(vr.height()) - expected_vh).abs() < 1e-2);
+        assert!((f64::from(vr.left()) - expected_vx).abs() < 1e-2);
+        assert!((f64::from(vr.top()) - expected_vy).abs() < 1e-2);
     }
 }

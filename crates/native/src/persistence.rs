@@ -1,7 +1,9 @@
 //! Atomic settings persistence backed by `settings.json`.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+#[cfg(test)]
+use std::io::ErrorKind;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,6 +67,7 @@ pub fn save_to_path(path: &Path, settings: &AppSettings) -> Result<AppSettings, 
 }
 
 /// Deletes the persisted settings file at `path` (if present) and returns defaults.
+#[cfg(test)]
 pub fn reset_at_path(path: &Path) -> Result<AppSettings, String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(AppSettings::default()),

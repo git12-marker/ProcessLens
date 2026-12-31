@@ -21,7 +21,7 @@ use crate::os::{
     ClipboardWriter, SystemClipboard, copy_with_feedback, detect_os_reduced_motion,
     detect_system_dark_mode, format_time_local,
 };
-use crate::persistence::{reset_at_path, save_to_path};
+use crate::persistence::save_to_path;
 use crate::shortcuts::{
     ShortcutAction, ShortcutContext, route_escape, route_shortcut, set_modal_open,
 };
@@ -319,27 +319,14 @@ impl ProcessLensApp {
     }
 
     fn reset_settings_defaults(&mut self, ctx: &egui::Context) {
-        match reset_at_path(&self.settings_path) {
-            Ok(defaults) => {
-                let prev = self
-                    .settings_tx
-                    .as_ref()
-                    .map(|tx| tx.baseline.clone())
-                    .unwrap_or_else(|| self.settings.clone());
-                self.apply_saved_settings(ctx, &prev, defaults.clone());
-                if let Some(tx) = &mut self.settings_tx {
-                    tx.reset_to(&defaults);
-                }
-                self.announcer.announce("Settings reset to defaults.");
-                ctx.request_repaint();
-            }
-            Err(err) => {
-                if let Some(tx) = &mut self.settings_tx {
-                    tx.error = Some(err);
-                }
-                ctx.request_repaint();
-            }
+        let defaults = AppSettings::default();
+        if let Some(tx) = &mut self.settings_tx {
+            tx.reset_draft_to(&defaults);
         }
+        self.apply_preview_from_draft(ctx);
+        self.announcer
+            .announce("Defaults staged. Save to apply or Cancel to keep current settings.");
+        ctx.request_repaint();
     }
 
     fn apply_preview_from_draft(&mut self, ctx: &egui::Context) {
@@ -718,6 +705,11 @@ impl ProcessLensApp {
             f(&mut tx.draft);
             tx.depth_text = tx.draft.ancestor_depth.to_string();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_settings_defaults_for_test(&mut self, ctx: &egui::Context) {
+        self.reset_settings_defaults(ctx);
     }
 
     #[cfg(test)]
@@ -2505,13 +2497,31 @@ mod tests {
         assert!(!saved_disk.show_exited_children);
         click_label(&ctx, &mut app, &mut t, "Open settings");
         click_label(&ctx, &mut app, &mut t, "Reset defaults");
-        assert_eq!(app.settings, AppSettings::default());
-        assert!(
-            !settings_path.exists(),
-            "Reset defaults must delete settings.json on disk"
+        assert_eq!(
+            app.settings_tx.as_ref().unwrap().draft,
+            AppSettings::default()
+        );
+        assert_eq!(
+            crate::persistence::load_from_path(&settings_path),
+            saved_disk,
+            "Reset defaults must not modify settings.json before Save"
         );
         click_label(&ctx, &mut app, &mut t, "Close settings");
         assert!(app.settings_tx.is_none());
+        assert_eq!(app.settings, saved_disk);
+        assert_eq!(
+            crate::persistence::load_from_path(&settings_path),
+            saved_disk
+        );
+        click_label(&ctx, &mut app, &mut t, "Open settings");
+        click_label(&ctx, &mut app, &mut t, "Reset defaults");
+        click_label(&ctx, &mut app, &mut t, "Save");
+        assert!(app.settings_tx.is_none());
+        assert_eq!(app.settings, AppSettings::default());
+        assert_eq!(
+            crate::persistence::load_from_path(&settings_path),
+            AppSettings::default()
+        );
 
         // 2. StatusBar: Hide sensitive values toggle
         click_label(&ctx, &mut app, &mut t, "Hide sensitive values");

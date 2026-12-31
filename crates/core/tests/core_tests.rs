@@ -687,3 +687,119 @@ fn canonical_serde_shapes_and_helpers() {
     assert_eq!(cpu_percent(10_000_000, 0, 4), None);
     assert_eq!(cpu_percent(10_000_000, 1_000, 0), None);
 }
+
+#[test]
+fn project_explorer_rows_handles_deep_chain_without_stack_overflow() {
+    use std::collections::BTreeMap;
+
+    const CHAIN_LEN: u32 = 10_000;
+    let mut by_id = BTreeMap::new();
+    for i in 1..=CHAIN_LEN {
+        let ppid = if i == 1 { 0 } else { i - 1 };
+        let rec = make_record(i, Some(i64::from(i) * 10), ppid, &format!("p{i:05}.exe"));
+        by_id.insert(rec.key.id(), rec);
+    }
+
+    let (rows, counts) = project_explorer_rows(
+        &by_id,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert_eq!(counts.total_count, CHAIN_LEN as usize);
+    assert_eq!(rows.len(), CHAIN_LEN as usize);
+
+    for (idx, row) in rows.iter().enumerate() {
+        match row {
+            TableDisplayRow::Process {
+                depth,
+                has_children,
+                record,
+                ..
+            } => {
+                let expected_pid = (idx + 1) as u32;
+                let expected_depth = idx.min(10);
+                assert_eq!(record.pid(), expected_pid);
+                assert_eq!(*depth, expected_depth);
+                assert_eq!(*has_children, expected_pid < CHAIN_LEN);
+            }
+            TableDisplayRow::Group { .. } => panic!("unexpected group row in deep linear chain"),
+        }
+    }
+}
+
+#[test]
+fn project_explorer_rows_handles_small_and_deep_cycles_iteratively() {
+    use std::collections::BTreeMap;
+
+    // 1. Small 3-node cycle (10 -> 20 -> 30 -> 10).
+    let mut small = BTreeMap::new();
+    for (pid, ppid) in [(10, 30), (20, 10), (30, 20)] {
+        let rec = make_record(pid, Some(100), ppid, &format!("c{pid}.exe"));
+        small.insert(rec.key.id(), rec);
+    }
+    let (small_rows, _) = project_explorer_rows(
+        &small,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert!(matches!(
+        &small_rows[0],
+        TableDisplayRow::Group { id, count, .. } if id == ORPHAN_GROUP_ID && *count == 3
+    ));
+    let small_pids: HashSet<u32> = small_rows
+        .iter()
+        .filter_map(|r| match r {
+            TableDisplayRow::Process { record, .. } => Some(record.pid()),
+            TableDisplayRow::Group { .. } => None,
+        })
+        .collect();
+    assert_eq!(small_pids, HashSet::from([10, 20, 30]));
+    assert_eq!(small_rows.len(), 4);
+
+    // 2. Deep 2,000-node cycle.
+    const CYCLE_LEN: u32 = 2_000;
+    let mut deep = BTreeMap::new();
+    for i in 1..=CYCLE_LEN {
+        let ppid = if i == 1 { CYCLE_LEN } else { i - 1 };
+        let rec = make_record(i, Some(500), ppid, &format!("cyc{i:04}.exe"));
+        deep.insert(rec.key.id(), rec);
+    }
+    let (deep_rows, deep_counts) = project_explorer_rows(
+        &deep,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::Pid,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    assert_eq!(deep_counts.total_count, CYCLE_LEN as usize);
+    assert_eq!(deep_rows.len(), CYCLE_LEN as usize + 1);
+    assert!(matches!(
+        &deep_rows[0],
+        TableDisplayRow::Group { id, count, .. } if id == ORPHAN_GROUP_ID && *count == CYCLE_LEN as usize
+    ));
+    let mut seen_pids = HashSet::with_capacity(CYCLE_LEN as usize);
+    for row in &deep_rows[1..] {
+        match row {
+            TableDisplayRow::Process { record, depth, .. } => {
+                assert!(
+                    seen_pids.insert(record.pid()),
+                    "duplicate pid {}",
+                    record.pid()
+                );
+                assert!(*depth <= 10);
+            }
+            TableDisplayRow::Group { .. } => panic!("unexpected extra group row"),
+        }
+    }
+    assert_eq!(seen_pids.len(), CYCLE_LEN as usize);
+}

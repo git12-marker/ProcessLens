@@ -290,6 +290,9 @@ impl ProcessGraphState {
     }
 
     /// Applies a `WorkerResponse::Roadmap`, discarding stale generations or mismatched keys.
+    ///
+    /// Preserves the current selection during same-focus refreshes when the node still
+    /// exists; resets to the new focus node when navigating to another process.
     pub fn handle_roadmap_response(
         &mut self,
         generation: u64,
@@ -302,7 +305,21 @@ impl ProcessGraphState {
         self.loading = false;
         match result {
             Ok(model) => {
-                self.selected_node_id = Some(model.focus.id.clone());
+                let same_focus = self
+                    .model
+                    .as_ref()
+                    .is_some_and(|prev| prev.focus.id == model.focus.id);
+                if same_focus {
+                    let keep_selection = self
+                        .selected_node_id
+                        .as_deref()
+                        .is_some_and(|id| selectable_node_exists(&model, id));
+                    if self.selected_node_id.is_some() && !keep_selection {
+                        self.selected_node_id = Some(model.focus.id.clone());
+                    }
+                } else {
+                    self.selected_node_id = Some(model.focus.id.clone());
+                }
                 if let Some(last) = self.breadcrumb.last_mut()
                     && last.key == key
                 {
@@ -709,6 +726,20 @@ pub fn render_process_graph(
     );
 
     action
+}
+
+fn selectable_node_exists(model: &RoadmapModel, id: &str) -> bool {
+    if model.focus.id == id
+        || model.modules_hub.id == id
+        || model.network_hub.id == id
+        || model.services_hub.id == id
+    {
+        return true;
+    }
+    if id == format!("overflow:{}", model.focus.id) {
+        return !model.overflow_children.is_empty() || model.children.len() > DEFAULT_MAX_CHILDREN;
+    }
+    model.ancestors.iter().any(|n| n.id == id) || model.children.iter().any(|n| n.id == id)
 }
 
 fn apply_canvas_action(
@@ -2958,5 +2989,118 @@ mod tests {
         graph.focus_search_requested = true;
         assert!(render_once(&mut graph, vec![]));
         assert!(graph.search_popover_open);
+    }
+
+    #[test]
+    fn roadmap_refresh_preserves_valid_selection_and_navigation_resets_it() {
+        let focus_k = key(200, 2_000);
+        let other_k = key(100, 1_000);
+        let initial = (*sample_roadmap_with_scale(focus_k, 4, 2, 10)).clone();
+        let kept_child_id = initial.children[0].id.clone();
+        let overflow_id = format!("overflow:{}", initial.focus.id);
+        let modules_hub_id = initial.modules_hub.id.clone();
+
+        let mut graph = ProcessGraphState::default();
+        graph.open(focus_k, "focus.exe".to_string(), false);
+        graph.pending_gen = 1;
+        assert!(graph.handle_roadmap_response(1, focus_k, Ok(initial.clone())));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(initial.focus.id.as_str())
+        );
+
+        // 1. Same-focus refresh retains selected child when still present.
+        graph.selected_node_id = Some(kept_child_id.clone());
+        let refreshed_same = (*sample_roadmap_with_scale(focus_k, 4, 2, 10)).clone();
+        graph.pending_gen = 2;
+        assert!(graph.handle_roadmap_response(2, focus_k, Ok(refreshed_same)));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(kept_child_id.as_str())
+        );
+
+        // 2. Same-focus refresh retains selected hub node.
+        graph.selected_node_id = Some(modules_hub_id.clone());
+        let refreshed_hub = (*sample_roadmap_with_scale(focus_k, 4, 2, 10)).clone();
+        graph.pending_gen = 3;
+        assert!(graph.handle_roadmap_response(3, focus_k, Ok(refreshed_hub)));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(modules_hub_id.as_str())
+        );
+
+        // 3. Same-focus refresh retains None if user cleared selection.
+        graph.selected_node_id = None;
+        let refreshed_none = (*sample_roadmap_with_scale(focus_k, 4, 2, 10)).clone();
+        graph.pending_gen = 4;
+        assert!(graph.handle_roadmap_response(4, focus_k, Ok(refreshed_none)));
+        assert_eq!(graph.selected_node_id, None);
+
+        // 4. Same-focus refresh falls back to focus when selected child disappears.
+        graph.selected_node_id = Some(kept_child_id);
+        let refreshed_no_children = (*sample_roadmap_with_scale(focus_k, 4, 2, 0)).clone();
+        graph.pending_gen = 5;
+        assert!(graph.handle_roadmap_response(5, focus_k, Ok(refreshed_no_children)));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(initial.focus.id.as_str())
+        );
+
+        // 5. Same-focus refresh retains overflow when overflow exists, falls back when it disappears.
+        let with_overflow = (*sample_roadmap_with_scale(focus_k, 4, 2, 10)).clone();
+        graph.pending_gen = 6;
+        assert!(graph.handle_roadmap_response(6, focus_k, Ok(with_overflow)));
+        graph.selected_node_id = Some(overflow_id.clone());
+        let still_overflow = (*sample_roadmap_with_scale(focus_k, 4, 2, 10)).clone();
+        graph.pending_gen = 7;
+        assert!(graph.handle_roadmap_response(7, focus_k, Ok(still_overflow)));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(overflow_id.as_str())
+        );
+
+        let no_overflow = (*sample_roadmap_with_scale(focus_k, 4, 2, 2)).clone();
+        graph.pending_gen = 8;
+        assert!(graph.handle_roadmap_response(8, focus_k, Ok(no_overflow)));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(initial.focus.id.as_str())
+        );
+
+        // 6. Navigating to another process resets selection to the new focus node.
+        graph.selected_node_id = Some(modules_hub_id.clone());
+        graph.open(other_k, "root.exe".to_string(), true);
+        let other_model = (*sample_roadmap_with_scale(other_k, 2, 1, 1)).clone();
+        graph.pending_gen = 9;
+        assert!(graph.handle_roadmap_response(9, other_k, Ok(other_model.clone())));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(other_model.focus.id.as_str())
+        );
+
+        // 7. go_back resets selection to the previous focus node.
+        graph.selected_node_id = Some(other_model.modules_hub.id.clone());
+        assert_eq!(graph.go_back(), Some(focus_k));
+        let back_model = (*sample_roadmap_with_scale(focus_k, 4, 2, 2)).clone();
+        graph.pending_gen = 10;
+        assert!(graph.handle_roadmap_response(10, focus_k, Ok(back_model.clone())));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(back_model.focus.id.as_str())
+        );
+
+        // 8. jump_to_breadcrumb resets selection to the target focus node.
+        graph.open(other_k, "root.exe".to_string(), true);
+        graph.pending_gen = 11;
+        assert!(graph.handle_roadmap_response(11, other_k, Ok(other_model.clone())));
+        graph.selected_node_id = Some(other_model.modules_hub.id.clone());
+        assert_eq!(graph.jump_to_breadcrumb(0), Some(focus_k));
+        let jumped_model = (*sample_roadmap_with_scale(focus_k, 4, 2, 2)).clone();
+        graph.pending_gen = 12;
+        assert!(graph.handle_roadmap_response(12, focus_k, Ok(jumped_model.clone())));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(jumped_model.focus.id.as_str())
+        );
     }
 }

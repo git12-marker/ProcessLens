@@ -322,31 +322,34 @@ struct TreeVisitContext<'a> {
 }
 
 fn visit_tree_node(proc_record: &ProcessRecord, depth: usize, ctx: &mut TreeVisitContext<'_>) {
-    let id = proc_record.key.id();
-    if !ctx.visited.insert(id.clone()) {
-        return;
-    }
+    let mut stack: Vec<(ProcessRecord, usize)> = vec![(proc_record.clone(), depth)];
+    while let Some((record, cur_depth)) = stack.pop() {
+        let id = record.key.id();
+        if !ctx.visited.insert(id.clone()) {
+            continue;
+        }
 
-    let kids = ctx.children_map.remove(&id);
-    let has_children = kids.as_ref().is_some_and(|k| !k.is_empty());
-    let expanded = !ctx.collapsed_groups.contains(&id);
+        let kids = ctx.children_map.remove(&id);
+        let has_children = kids.as_ref().is_some_and(|k| !k.is_empty());
+        let expanded = !ctx.collapsed_groups.contains(&id);
 
-    ctx.out.push(TableDisplayRow::Process {
-        id,
-        depth,
-        has_children,
-        expanded,
-        record: proc_record.clone(),
-    });
+        ctx.out.push(TableDisplayRow::Process {
+            id,
+            depth: cur_depth,
+            has_children,
+            expanded,
+            record,
+        });
 
-    if has_children
-        && expanded
-        && let Some(mut kids) = kids
-    {
-        kids.sort_by(|a, b| compare_records(a, b, ctx.sort_column, ctx.sort_direction));
-        let next_depth = (depth + 1).min(MAX_TREE_DEPTH);
-        for child in &kids {
-            visit_tree_node(child, next_depth, ctx);
+        if has_children
+            && expanded
+            && let Some(mut kids) = kids
+        {
+            kids.sort_by(|a, b| compare_records(a, b, ctx.sort_column, ctx.sort_direction));
+            let next_depth = (cur_depth + 1).min(MAX_TREE_DEPTH);
+            for child in kids.into_iter().rev() {
+                stack.push((child, next_depth));
+            }
         }
     }
 }
