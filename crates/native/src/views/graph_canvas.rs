@@ -10,9 +10,9 @@ use egui::{
 use processlens_core::{
     Field, GraphLayoutMode, HubKind, HubState, LayoutBounds, LayoutEdge, LayoutFilters, LayoutNode,
     LayoutNodeKind, NodeKind, ProcessKey, ProcessRecord, RelationState, ResourceHub, RoadmapMode,
-    RoadmapModel, RoadmapNode, TimestampMs, WhyTarget, build_relationship_graph,
+    RoadmapModel, RoadmapNode, SensitiveKind, TimestampMs, WhyTarget, build_relationship_graph,
     compute_relationship_highlight, format_bytes, format_cpu, get_edge_by_id, get_node_by_id,
-    layout_roadmap, resolve_highlight_anchor, search_roadmap_nodes,
+    layout_roadmap, mask_sensitive, resolve_highlight_anchor, search_roadmap_nodes,
 };
 
 use crate::a11y::{annotate_named_button, annotate_toggle_button};
@@ -654,6 +654,29 @@ pub fn build_context_menu_items(
     items
 }
 
+fn module_preview_secondary(
+    model: &RoadmapModel,
+    item_id: &str,
+    secondary: &str,
+    hide_sensitive: bool,
+) -> String {
+    if !hide_sensitive {
+        return secondary.to_string();
+    }
+    let idx = item_id
+        .strip_prefix("mod:")
+        .and_then(|raw| raw.parse::<usize>().ok());
+    let has_company = idx
+        .and_then(|i| model.modules_hub.items.get(i))
+        .and_then(|m| m.company_name.as_deref())
+        .is_some();
+    if has_company {
+        secondary.to_string()
+    } else {
+        mask_sensitive(secondary, SensitiveKind::Path, true)
+    }
+}
+
 /// Computes node IDs matching `search_query`, including owning hub cards for matched preview items.
 pub fn compute_search_match_ids(
     model: &RoadmapModel,
@@ -673,22 +696,29 @@ pub fn compute_search_match_ids(
         }
     }
     let q = trimmed.to_lowercase();
-    fn check_hub<T>(hub: &ResourceHub<T>, q: &str, ids: &mut BTreeSet<String>) {
+    fn check_hub<T>(
+        hub: &ResourceHub<T>,
+        q: &str,
+        ids: &mut BTreeSet<String>,
+        format_secondary: impl Fn(&str, &str) -> String,
+    ) {
         for item in &hub.preview_items {
             let hit = item.primary.to_lowercase().contains(q)
                 || item
                     .secondary
                     .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(q));
+                    .is_some_and(|s| format_secondary(&item.id, s).to_lowercase().contains(q));
             if hit {
                 ids.insert(item.id.clone());
                 ids.insert(hub.id.clone());
             }
         }
     }
-    check_hub(&model.modules_hub, &q, &mut ids);
-    check_hub(&model.network_hub, &q, &mut ids);
-    check_hub(&model.services_hub, &q, &mut ids);
+    check_hub(&model.modules_hub, &q, &mut ids, |id, s| {
+        module_preview_secondary(model, id, s, hide_sensitive)
+    });
+    check_hub(&model.network_hub, &q, &mut ids, |_, s| s.to_string());
+    check_hub(&model.services_hub, &q, &mut ids, |_, s| s.to_string());
     ids
 }
 
@@ -1266,6 +1296,7 @@ pub fn render_graph_canvas(
                 is_hovered,
                 is_search_match,
                 is_dimmed,
+                hide_sensitive: params.hide_sensitive,
             },
             &format_time,
         );
@@ -1576,6 +1607,7 @@ struct NodeVisualFlags {
     is_hovered: bool,
     is_search_match: bool,
     is_dimmed: bool,
+    hide_sensitive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2385,7 +2417,12 @@ fn draw_node_card(
                 ink,
                 max_w,
             );
-            if node.subtitle.is_empty() {
+            let subtitle = if node.parent_hub_id.as_deref() == Some(model.modules_hub.id.as_str()) {
+                module_preview_secondary(model, &node.id, &node.subtitle, flags.hide_sensitive)
+            } else {
+                node.subtitle.clone()
+            };
+            if subtitle.is_empty() {
                 card_painter.galley(
                     pos2(rect.left() + ipx, rect.center().y - pg.size().y * 0.5),
                     pg,
@@ -2394,7 +2431,7 @@ fn draw_node_card(
             } else {
                 let sg = layout_truncated_text(
                     &card_painter,
-                    &node.subtitle,
+                    &subtitle,
                     FontId::monospace((10.0 * zoom).clamp(4.5, 11.5)),
                     ink_3,
                     max_w,
@@ -4750,5 +4787,137 @@ mod tests {
             );
             edge.state = RelationState::Inferred;
         }
+    }
+
+    #[test]
+    fn module_preview_items_mask_path_in_search_and_card_subtitle_when_hide_sensitive() {
+        let mut model = sample_model_with_empty_and_filled_hubs(2);
+        model.modules_hub.items.push(ModuleEntry {
+            name: "alias_mod".to_string(),
+            path: r"C:\Users\SecretAlice\plugins\secretmod.dll".to_string(),
+            base_address: 0x3000_0000,
+            size_bytes: 8192,
+            company_name: None,
+        });
+        let raw_idx = model.modules_hub.items.len() - 1;
+        let raw_id = format!("mod:{raw_idx}");
+        model
+            .modules_hub
+            .preview_items
+            .push(processlens_core::HubPreviewItem {
+                id: raw_id.clone(),
+                primary: "alias_mod".to_string(),
+                secondary: Some(r"C:\Users\SecretAlice\plugins\secretmod.dll".to_string()),
+            });
+        model.modules_hub.items.push(ModuleEntry {
+            name: "signed_mod.dll".to_string(),
+            path: r"C:\Users\SecretBob\bin\signed_mod.dll".to_string(),
+            base_address: 0x4000_0000,
+            size_bytes: 4096,
+            company_name: Some("Acme Corp".to_string()),
+        });
+        let co_idx = model.modules_hub.items.len() - 1;
+        let co_id = format!("mod:{co_idx}");
+        model
+            .modules_hub
+            .preview_items
+            .push(processlens_core::HubPreviewItem {
+                id: co_id.clone(),
+                primary: "signed_mod.dll".to_string(),
+                secondary: Some("Acme Corp".to_string()),
+            });
+        let expanded = BTreeSet::from([model.modules_hub.id.clone()]);
+
+        // Masked folder/username segment must NOT match item or owning hub when hide_sensitive is true.
+        let hidden_secret = compute_search_match_ids(&model, "SecretAlice", &expanded, true);
+        assert!(
+            !hidden_secret.contains(&raw_id) && !hidden_secret.contains(&model.modules_hub.id),
+            "hide_sensitive=true must not match masked path segment; got {hidden_secret:?}"
+        );
+
+        // Visible filename (primary) and masked path basename (secondary) still match when hide_sensitive is true.
+        let by_primary = compute_search_match_ids(&model, "alias_mod", &expanded, true);
+        assert!(by_primary.contains(&raw_id));
+        assert!(by_primary.contains(&model.modules_hub.id));
+
+        let by_basename = compute_search_match_ids(&model, "secretmod.dll", &expanded, true);
+        assert!(by_basename.contains(&raw_id));
+        assert!(by_basename.contains(&model.modules_hub.id));
+
+        // Company name secondary is preserved verbatim even when hide_sensitive is true.
+        let by_company = compute_search_match_ids(&model, "Acme Corp", &expanded, true);
+        assert!(by_company.contains(&co_id));
+        assert!(by_company.contains(&model.modules_hub.id));
+
+        // Raw path segment still matches when hide_sensitive is false.
+        let visible_secret = compute_search_match_ids(&model, "SecretAlice", &expanded, false);
+        assert!(visible_secret.contains(&raw_id));
+        assert!(visible_secret.contains(&model.modules_hub.id));
+
+        // draw_node_card masks module preview subtitle when hide_sensitive is true, preserves raw when false.
+        let layout = layout_roadmap(
+            &model,
+            &LayoutOptions {
+                expanded_hubs: expanded,
+                ..Default::default()
+            },
+        );
+        let mod_node = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == raw_id)
+            .expect("raw module preview node");
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let palette = CanvasPalette::from_tokens(&tokens);
+        let card_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(260.0, 56.0));
+        let rendered_texts = |hide_sensitive: bool| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_node_card(
+                        ui.painter(),
+                        &tokens,
+                        &palette,
+                        &model,
+                        mod_node,
+                        None,
+                        None,
+                        card_rect,
+                        1.0,
+                        NodeVisualFlags {
+                            is_selected: false,
+                            is_hovered: false,
+                            is_search_match: false,
+                            is_dimmed: false,
+                            hide_sensitive,
+                        },
+                        &|_| "10:00".to_string(),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|cs| match cs.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let masked_texts = rendered_texts(true);
+        assert!(
+            masked_texts.iter().all(|t| !t.contains("SecretAlice")),
+            "masked HubItem card must not render SecretAlice; got {masked_texts:?}"
+        );
+        let raw_texts = rendered_texts(false);
+        assert!(
+            raw_texts.iter().any(|t| t.contains("SecretAlice")),
+            "unmasked HubItem card should render SecretAlice; got {raw_texts:?}"
+        );
     }
 }
