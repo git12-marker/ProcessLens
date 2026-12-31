@@ -441,7 +441,11 @@ fn synthesize_hub_node<T>(
         identity_verified: true,
         is_alive: true,
         exited_at_ms: None,
-        state: hub.edge_state,
+        state: if hub.state == HubState::NotVisible {
+            RelationState::Unavailable
+        } else {
+            hub.edge_state
+        },
         inference: None,
         evidence: hub.evidence.clone(),
     }
@@ -618,10 +622,14 @@ fn protocol_label(protocol: NetProtocol) -> &'static str {
 }
 
 /// Searches nodes and full hub item lists in `model`, capping results at 40.
+///
+/// When `hide_sensitive` is `true`, module paths are masked before matching and returning
+/// so sensitive path segments cannot be probed through search.
 pub fn search_roadmap_nodes(
     model: &RoadmapModel,
     query: &str,
     expanded_hubs: &BTreeSet<String>,
+    hide_sensitive: bool,
 ) -> Vec<NodeSearchMatch> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -689,9 +697,14 @@ pub fn search_roadmap_nodes(
     let mod_collapsed =
         (!expanded_hubs.contains(&model.modules_hub.id)).then(|| model.modules_hub.id.clone());
     for mod_entry in &model.modules_hub.items {
+        let display_path = crate::settings::mask_sensitive(
+            &mod_entry.path,
+            crate::settings::SensitiveKind::Path,
+            hide_sensitive,
+        );
         let subtitle = match &mod_entry.company_name {
-            Some(company) if !company.is_empty() => format!("{} · {company}", mod_entry.path),
-            _ => mod_entry.path.clone(),
+            Some(company) if !company.is_empty() => format!("{display_path} · {company}"),
+            _ => display_path,
         };
         push_match_if(
             &mut matches,
@@ -757,4 +770,36 @@ pub fn search_roadmap_nodes(
     }
 
     matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::availability::UnavailableReason;
+    use crate::roadmap::{HubKind, HubState, ResourceHub};
+
+    #[test]
+    fn synthesize_hub_node_normalizes_not_visible_to_unavailable() {
+        let hub: ResourceHub<()> = ResourceHub {
+            id: "hub:services:200".to_string(),
+            kind: HubKind::Services,
+            label: "Services".to_string(),
+            state: HubState::NotVisible,
+            unavailable_reason: Some(UnavailableReason::AccessDenied),
+            count: 0,
+            checked_at_ms: 1_700_000_000_000,
+            edge_state: RelationState::ReportedByWindows,
+            evidence: Evidence {
+                source: "SCM".to_string(),
+                observed_at_ms: 1_700_000_000_000,
+                note: "not visible".to_string(),
+                limit: "access denied".to_string(),
+                technical_detail: None,
+            },
+            preview_items: Vec::new(),
+            items: Vec::new(),
+        };
+        let node = synthesize_hub_node(&hub, Some(200), &|_| "10:00".to_string());
+        assert_eq!(node.state, RelationState::Unavailable);
+    }
 }

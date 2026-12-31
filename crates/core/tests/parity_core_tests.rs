@@ -2997,7 +2997,7 @@ fn roadmap_why_synthesis_and_search_extended_fields() {
 
     // Search matches remote_port, company_name (even beyond preview cap 12!), and service state.
     let collapsed = BTreeSet::new();
-    let net_matches: Vec<NodeSearchMatch> = search_roadmap_nodes(&model, "8443", &collapsed);
+    let net_matches: Vec<NodeSearchMatch> = search_roadmap_nodes(&model, "8443", &collapsed, false);
     assert_eq!(net_matches.len(), 1);
     assert_eq!(net_matches[0].region, LayoutRegion::Network);
     assert_eq!(
@@ -3006,7 +3006,7 @@ fn roadmap_why_synthesis_and_search_extended_fields() {
     );
     assert_eq!(net_matches[0].inspect_tab, Some(HubKind::Network));
 
-    let mod_matches = search_roadmap_nodes(&model, "contoso security", &collapsed);
+    let mod_matches = search_roadmap_nodes(&model, "contoso security", &collapsed, false);
     assert_eq!(mod_matches.len(), 1);
     assert_eq!(mod_matches[0].region, LayoutRegion::Modules);
     assert_eq!(
@@ -3017,18 +3017,18 @@ fn roadmap_why_synthesis_and_search_extended_fields() {
 
     // When expanded, collapsed_hub_id is None while inspect_tab stays set even beyond item 12.
     let expanded = BTreeSet::from([model.modules_hub.id.clone()]);
-    let mod_expanded_matches = search_roadmap_nodes(&model, "contoso security", &expanded);
+    let mod_expanded_matches = search_roadmap_nodes(&model, "contoso security", &expanded, false);
     assert_eq!(mod_expanded_matches.len(), 1);
     assert_eq!(mod_expanded_matches[0].collapsed_hub_id, None);
     assert_eq!(mod_expanded_matches[0].inspect_tab, Some(HubKind::Modules));
 
-    let svc_matches = search_roadmap_nodes(&model, "paused", &collapsed);
+    let svc_matches = search_roadmap_nodes(&model, "paused", &collapsed, false);
     assert_eq!(svc_matches.len(), 1);
     assert_eq!(svc_matches[0].region, LayoutRegion::Services);
     assert_eq!(svc_matches[0].inspect_tab, Some(HubKind::Services));
 
     // Cap at 40 results.
-    let bulk_matches = search_roadmap_nodes(&model, "BulkVendor", &collapsed);
+    let bulk_matches = search_roadmap_nodes(&model, "BulkVendor", &collapsed, false);
     assert_eq!(bulk_matches.len(), 40);
 }
 
@@ -3051,4 +3051,153 @@ fn glossary_contains_20_entries_and_filters() {
     assert_eq!(svchost[0].term, "Shared service host (svchost)");
 
     assert!(filter_glossary("no_such_glossary_term_xyz").is_empty());
+}
+
+#[test]
+fn explorer_tree_sweeps_disconnected_parent_cycles_without_sweeping_collapsed_children() {
+    let root = make_explorer_proc(
+        100,
+        Some(1_000),
+        0,
+        "root.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let child_of_root = make_explorer_proc(
+        101,
+        Some(2_000),
+        100,
+        "child.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    // Disconnected 2-node parent cycle: 200 -> 201 -> 200.
+    let cycle_a = make_explorer_proc(
+        200,
+        Some(3_000),
+        201,
+        "cycle_a.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let cycle_b = make_explorer_proc(
+        201,
+        Some(4_000),
+        200,
+        "cycle_b.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let records = by_id_from(vec![root.clone(), child_of_root, cycle_a, cycle_b]);
+
+    // Collapse root so child_of_root is hidden — it must NOT be swept into orphans.
+    let mut collapsed = BTreeSet::new();
+    collapsed.insert(root.key.id());
+    let (rows, counts) = project_explorer_rows(
+        &records,
+        "",
+        QuickFilter::All,
+        true,
+        SortColumn::Name,
+        SortDirection::Asc,
+        &collapsed,
+    );
+    assert_eq!(counts.total_count, 4);
+
+    let orphan_group = rows
+        .iter()
+        .find_map(|row| match row {
+            TableDisplayRow::Group { id, count, .. } if id == ORPHAN_GROUP_ID => Some(*count),
+            _ => None,
+        })
+        .expect("cycle nodes must create orphan group");
+    assert_eq!(
+        orphan_group, 2,
+        "only cycle_a and cycle_b belong in orphans"
+    );
+
+    let names: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| match row {
+            TableDisplayRow::Process { record, .. } => Some(record.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(names.contains(&"root.exe"));
+    assert!(names.contains(&"cycle_a.exe"));
+    assert!(names.contains(&"cycle_b.exe"));
+    assert!(
+        !names.contains(&"child.exe"),
+        "child of collapsed root must stay hidden, not leak into orphans"
+    );
+}
+
+#[test]
+fn search_roadmap_nodes_respects_hide_sensitive_on_module_paths() {
+    let focus_rec = make_explorer_proc(
+        500,
+        Some(5_000),
+        0,
+        "app.exe",
+        Field::Available(1.0),
+        AccessStatus::Accessible,
+    );
+    let records = vec![focus_rec.clone()];
+    let inspector = MockInspector::new(records.clone(), 10_000)
+        .with_modules(
+            focus_rec.key,
+            Field::Available(ModuleList {
+                items: vec![ModuleEntry {
+                    name: "plugin.dll".to_string(),
+                    path: r"C:\Users\SecretAlice\plugins\plugin.dll".to_string(),
+                    base_address: 0x1000_0000,
+                    size_bytes: 4096,
+                    company_name: Some("Acme".to_string()),
+                }],
+                checked_at_ms: 10_000,
+                source: "Mock".to_string(),
+            }),
+        )
+        .with_endpoints(
+            focus_rec.key,
+            Field::Available(EndpointList {
+                items: vec![],
+                checked_at_ms: 10_000,
+                source: "Mock".to_string(),
+            }),
+        )
+        .with_services(
+            focus_rec.key,
+            Field::Available(ServiceList {
+                items: vec![],
+                checked_at_ms: 10_000,
+                source: "Mock".to_string(),
+            }),
+        );
+    let model = build_roadmap(RoadmapInputs {
+        records,
+        focus_key: focus_rec.key,
+        options: RoadmapOptions::default(),
+        mode: RoadmapMode::Live,
+        observed_at_ms: 10_000,
+        monitoring_started_at_ms: 5_000,
+        detail: inspector.quick_detail(&focus_rec.key),
+        modules: inspector.modules(&focus_rec.key, false),
+        endpoints: inspector.network_endpoints(&focus_rec.key, false),
+        services: inspector.services(&focus_rec.key, false),
+    })
+    .expect("build roadmap");
+    let collapsed = BTreeSet::new();
+
+    assert!(
+        search_roadmap_nodes(&model, "SecretAlice", &collapsed, true).is_empty(),
+        "masked path segments must not be searchable when hide_sensitive is true"
+    );
+    assert_eq!(
+        search_roadmap_nodes(&model, "SecretAlice", &collapsed, false).len(),
+        1
+    );
+    let by_name = search_roadmap_nodes(&model, "plugin.dll", &collapsed, true);
+    assert_eq!(by_name.len(), 1);
+    assert!(!by_name[0].subtitle.contains("SecretAlice"));
 }

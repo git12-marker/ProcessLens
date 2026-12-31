@@ -8,7 +8,7 @@
 - **Overall Milestone 1 Gate Status:** **Automated CI & smoke checks PASS; manual acceptance & §11 budget decisions pending before cutover.**
 
 > **Cutover & Deferred-Scope Boundary (Explicit):**
-> - **Removal of `crates/app` and `ui/`** and the **binary rename (`processlens-native` → `processlens`)** (plus enabling `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so standalone launches drop `conhost.exe`) happen **only in a separate, explicitly approved cutover PR**. Both `crates/app` and `ui/` remain intact and unmodified by this branch (`git diff --stat bfbae68..HEAD -- crates/app crates/windows ui` is empty).
+> - **Removal of `crates/app` and `ui/`** and the **binary rename (`processlens-native` → `processlens`)** happen **only in a separate, explicitly approved cutover PR**. Both `crates/app` and `ui/` remain intact and unmodified by this branch (`git diff --stat bfbae68..HEAD -- crates/app crates/windows ui` is empty). (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` was enabled in the final fix wave so standalone release launches spawn zero `conhost.exe` children.)
 > - **Deferred to Milestone 2:** *Restart app for Administrator* (opt-in UAC elevation) and *Kill process* (single process / process tree). (*Kill a module* is explicitly dropped.)
 > - **Deferred to Milestone 3:** *60-tick sparklines* and *Tree CPU / Tree Memory* rollups.
 
@@ -68,7 +68,7 @@ All commands executed on Windows 11 Home Single Language x64 (`10.0.26300`) with
 | Status bar: process count, Live rate / Paused timestamp pill, privilege label (`Standard user — read-only` / `Elevated — read-only`), `Hide sensitive values` toggle, version `v0.1.2` | **PASS** | `crates/native/src/views/status_bar.rs` (`env!("CARGO_PKG_VERSION")` = `0.1.2`, `annotate_toggle_button`), `app::tests::every_button_and_overlay_works_end_to_end` |
 | Light, dark, and `Follow Windows` themes use `tokens.css` colors (no default gray `egui` leaks) | **PASS (automated) / Pending manual visual** | `theme::tests::tokens_match_css_hex_values`, `theme::tests::apply_theme_disables_keyboard_zoom_and_sets_visuals`; human side-by-side visual confirmation pending (§6) |
 | Density switches cleanly between `Compact` (28 px) and `Comfortable` (36 px) | **PASS** | `views::overlays::tests::settings_cancel_restores_visual_preview_and_save_applies_live`, `persistence::tests::persistence_migration_matrix` |
-| Standalone release launch without `conhost.exe` | **Cutover follow-up** | `crates/native/src/main.rs` omits `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so `--diagnostics` prints to stderr; tracked in `native-egui-vs-tauri.md` §5 |
+| Standalone release launch without `conhost.exe` | **PASS** | `crates/native/src/main.rs` sets `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`; standalone release launch spawns `0` `conhost.exe` children while redirected `--diagnostics` prints cleanly to stderr |
 
 ### 7.2 Explorer
 
@@ -181,7 +181,7 @@ Full methodology, hardware specs, and raw captures are in [`docs/benchmarks/nati
 
 | Metric | §11 Budget | Native `egui` Measured | Tauri v0.1.2 (Measured Explorer) | Status |
 | --- | --- | ---: | ---: | --- |
-| Process count (live 1 s) | `1` | `1` app (`+1 conhost.exe` standalone) | `8` (`1` + `7` WebView2) | **PASS (app)** / caveat (`windows_subsystem`) |
+| Process count (live 1 s) | `1` | `1` app (`0` `conhost.exe` standalone after fix; §4 benchmark predated `windows_subsystem`) | `8` (`1` + `7` WebView2) | **PASS** |
 | Working set (live 1 s) | `≤ 70 MB` | `143.48 MB` root (`153.30 MB` tree) | `453.32 MB` | **MISS** (−66.2% vs Tauri; Intel DX12 driver heap) |
 | Private bytes (live 1 s) | `≤ 45 MB` | `129.34 MB` root (`130.89 MB` tree) | `215.45 MB` | **MISS** (−39.2% vs Tauri) |
 | CPU % (4 cores, live 1 s) | `≤ 1.5%` | `0.452%` | `1.318%` | **PASS** (3.3× headroom) |

@@ -77,6 +77,19 @@ const SHORTCUT_ROWS: &[ShortcutRow] = &[
     },
 ];
 
+/// Strictly parses and range-checks `SettingsTransaction::depth_text`.
+pub fn validate_ancestor_depth_text(raw: &str) -> Result<usize, String> {
+    let err_msg = format!(
+        "Default ancestor depth must be a whole number from {MIN_ANCESTOR_DEPTH} to {MAX_ANCESTOR_DEPTH}."
+    );
+    let parsed = raw.trim().parse::<usize>().map_err(|_| err_msg.clone())?;
+    if (MIN_ANCESTOR_DEPTH..=MAX_ANCESTOR_DEPTH).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(err_msg)
+    }
+}
+
 /// Transactional edit buffer backing `SettingsModal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsTransaction {
@@ -578,15 +591,16 @@ pub fn render_settings_modal(
                                                         node.set_label("Default ancestor depth");
                                                     });
                                                     depth_ids.push(edit.id);
-                                                    if edit.changed()
-                                                        && let Ok(parsed) = tx.depth_text.trim().parse::<usize>()
-                                                    {
-                                                        let clamped = parsed.clamp(MIN_ANCESTOR_DEPTH, MAX_ANCESTOR_DEPTH);
-                                                        tx.draft.ancestor_depth = clamped;
-                                                        tx.error = None;
-                                                    }
-                                                    if edit.lost_focus() {
-                                                        tx.depth_text = tx.draft.ancestor_depth.to_string();
+                                                    if edit.changed() {
+                                                        match validate_ancestor_depth_text(&tx.depth_text) {
+                                                            Ok(parsed) => {
+                                                                tx.draft.ancestor_depth = parsed;
+                                                                tx.error = None;
+                                                            }
+                                                            Err(msg) => {
+                                                                tx.error = Some(msg);
+                                                            }
+                                                        }
                                                     }
 
                                                     let inc_enabled = tx.draft.ancestor_depth < MAX_ANCESTOR_DEPTH;
@@ -680,7 +694,17 @@ pub fn render_settings_modal(
                                         let save_resp = draw_text_btn(ui, tokens, "Save", BtnVariant::Primary);
                                         annotate_named_button(&save_resp, "Save");
                                         if save_resp.clicked() {
-                                            action = SettingsModalAction::Save;
+                                            match validate_ancestor_depth_text(&tx.depth_text) {
+                                                Ok(parsed) => {
+                                                    tx.draft.ancestor_depth = parsed;
+                                                    tx.depth_text = parsed.to_string();
+                                                    tx.error = None;
+                                                    action = SettingsModalAction::Save;
+                                                }
+                                                Err(msg) => {
+                                                    tx.error = Some(msg);
+                                                }
+                                            }
                                         }
 
                                         let cancel_resp = draw_text_btn(ui, tokens, "Cancel", BtnVariant::Secondary);
@@ -1498,6 +1522,11 @@ mod tests {
     use crate::app::ProcessLensApp;
     use crate::demo_mock::DemoMockInspector;
     use crate::persistence::{load_from_path, save_to_path};
+    use crate::theme::tokens_for;
+    use crate::views::overlays::{
+        SettingsModalAction, SettingsTransaction, render_settings_modal,
+        validate_ancestor_depth_text,
+    };
 
     fn unique_settings_path(tag: &str) -> std::path::PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -1878,5 +1907,115 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn settings_depth_text_rejects_invalid_and_out_of_range_and_blocks_save() {
+        assert_eq!(validate_ancestor_depth_text("3"), Ok(3));
+        assert_eq!(validate_ancestor_depth_text(" 10 "), Ok(10));
+        assert!(validate_ancestor_depth_text("2").is_err());
+        assert!(validate_ancestor_depth_text("11").is_err());
+        assert!(validate_ancestor_depth_text("abc").is_err());
+        assert!(validate_ancestor_depth_text("").is_err());
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let mut tx = SettingsTransaction::begin(&AppSettings::default());
+        tx.depth_text = "99".to_string();
+
+        let run = |tx: &mut SettingsTransaction, events: Vec<egui::Event>| {
+            let mut action = SettingsModalAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = render_settings_modal(ui, &tokens, tx);
+                },
+            );
+            out.textures_delta.clear();
+            let update = out.platform_output.accesskit_update.expect("accesskit");
+            (action, update)
+        };
+
+        // Warm one frame so Area::anchor(CENTER_CENTER) settles its final AccessKit bounds.
+        let _ = run(&mut tx, vec![]);
+        let (_, u1) = run(&mut tx, vec![]);
+        let save_bounds = u1
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Save"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Save button bounds");
+        let save_pos = egui::pos2(
+            ((save_bounds.x0 + save_bounds.x1) * 0.5) as f32,
+            ((save_bounds.y0 + save_bounds.y1) * 0.5) as f32,
+        );
+
+        let (save_act, _) = run(
+            &mut tx,
+            vec![
+                egui::Event::PointerMoved(save_pos),
+                egui::Event::PointerButton {
+                    pos: save_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: save_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(save_act, SettingsModalAction::None);
+        assert!(
+            tx.error
+                .as_deref()
+                .is_some_and(|e| e.contains("3") && e.contains("10")),
+            "expected bounds error, got {:?}",
+            tx.error
+        );
+        assert_eq!(tx.depth_text, "99", "invalid text must remain visible");
+
+        // Re-read `+` bounds after the error banner shifts layout vertically.
+        let _ = run(&mut tx, vec![]);
+        let (_, u2) = run(&mut tx, vec![]);
+        let inc_bounds = u2
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Increase ancestor depth"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Increase button bounds");
+        let inc_pos = egui::pos2(
+            ((inc_bounds.x0 + inc_bounds.x1) * 0.5) as f32,
+            ((inc_bounds.y0 + inc_bounds.y1) * 0.5) as f32,
+        );
+        let _ = run(
+            &mut tx,
+            vec![
+                egui::Event::PointerMoved(inc_pos),
+                egui::Event::PointerButton {
+                    pos: inc_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: inc_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(tx.error.is_none());
+        assert_eq!(tx.depth_text, tx.draft.ancestor_depth.to_string());
     }
 }

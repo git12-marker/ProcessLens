@@ -232,6 +232,35 @@ pub fn project_explorer_rows(
     let mut rows = Vec::with_capacity(pool.len() + usize::from(!orphans.is_empty()));
     let mut visited = HashSet::with_capacity(pool.len());
 
+    // Sweep disconnected parent cycles (e.g. A -> B -> A) that are unreachable from roots/orphans.
+    // Must run BEFORE `visit_tree_node` removes entries from `children_map`, and ignores
+    // `collapsed_groups` so hidden children of collapsed nodes are never misclassified as orphans.
+    let mut reachable: HashSet<String> = roots
+        .iter()
+        .chain(orphans.iter())
+        .map(|r| r.key.id())
+        .collect();
+    let mut stack: Vec<String> = reachable.iter().cloned().collect();
+    while let Some(parent_id) = stack.pop() {
+        if let Some(kids) = children_map.get(&parent_id) {
+            for kid in kids {
+                let kid_id = kid.key.id();
+                if reachable.insert(kid_id.clone()) {
+                    stack.push(kid_id);
+                }
+            }
+        }
+    }
+    let mut cycle_nodes: Vec<ProcessRecord> = pool
+        .iter()
+        .filter(|r| !reachable.contains(&r.key.id()))
+        .cloned()
+        .collect();
+    if !cycle_nodes.is_empty() {
+        cycle_nodes.sort_by(|a, b| compare_records(a, b, sort_column, sort_direction));
+        orphans.extend(cycle_nodes);
+    }
+
     roots.sort_by(|a, b| compare_records(a, b, sort_column, sort_direction));
     let mut ctx = TreeVisitContext {
         children_map: &mut children_map,

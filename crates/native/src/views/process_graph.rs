@@ -92,6 +92,8 @@ pub struct ProcessGraphState {
     pub canvas: GraphCanvasState,
     pub last_why_trigger_id: Option<egui::Id>,
     pub search_query: String,
+    pub search_popover_open: bool,
+    pub search_popover_rect: Option<Rect>,
     pub focus_search_requested: bool,
     pub search_input_id: Option<egui::Id>,
     pub hint_dismissed: bool,
@@ -122,6 +124,8 @@ impl Default for ProcessGraphState {
             canvas: GraphCanvasState::default(),
             last_why_trigger_id: None,
             search_query: String::new(),
+            search_popover_open: true,
+            search_popover_rect: None,
             focus_search_requested: false,
             search_input_id: None,
             hint_dismissed: false,
@@ -149,7 +153,18 @@ impl ProcessGraphState {
     /// Transitions focus to `key`, updating `back_stack` and `breadcrumb` identically to v0.1.2.
     pub fn open(&mut self, key: ProcessKey, label: String, push_history: bool) {
         let prev_key = self.focus_key;
-        let prev_label = self.model.as_ref().map(|m| m.focus.label.clone());
+        let prev_label = self
+            .model
+            .as_ref()
+            .map(|m| m.focus.label.clone())
+            .or_else(|| {
+                prev_key.and_then(|pk| {
+                    self.breadcrumb
+                        .last()
+                        .filter(|b| b.key == pk)
+                        .map(|b| b.label.clone())
+                })
+            });
 
         if push_history
             && let (Some(pk), Some(pl)) = (prev_key, prev_label)
@@ -580,7 +595,8 @@ pub fn render_process_graph(
                     action = ProcessGraphAction::Refresh;
                 }
 
-                let header_action = render_two_bar_header(ui, tokens, state, &model_snapshot);
+                let (header_action, search_popover_rect) =
+                    render_two_bar_header(ui, tokens, state, &model_snapshot, hide_sensitive);
                 if action == ProcessGraphAction::None && header_action != ProcessGraphAction::None {
                     action = header_action;
                 }
@@ -625,6 +641,8 @@ pub fn render_process_graph(
                                 layout_mode: state.layout_mode,
                                 search_query: &state.search_query,
                                 records_by_id,
+                                hide_sensitive,
+                                search_popover_rect,
                                 reduce_motion,
                             },
                         );
@@ -897,7 +915,8 @@ fn render_two_bar_header(
     tokens: &ThemeTokens,
     state: &mut ProcessGraphState,
     model: &RoadmapModel,
-) -> ProcessGraphAction {
+    hide_sensitive: bool,
+) -> (ProcessGraphAction, Option<Rect>) {
     let mut action = ProcessGraphAction::None;
     let mut search_box_rect = Rect::NOTHING;
 
@@ -1313,11 +1332,43 @@ fn render_two_bar_header(
         Stroke::new(1.0, tokens.rule),
     );
 
-    if !state.search_query.trim().is_empty() && search_box_rect.is_positive() {
-        render_search_popover(ui, tokens, state, model, search_box_rect);
+    let mut search_popover_rect: Option<Rect> = None;
+    let popover_allowed = ui.is_enabled() && !crate::shortcuts::is_modal_open(ui.ctx());
+    if popover_allowed
+        && state.search_popover_open
+        && !state.search_query.trim().is_empty()
+        && search_box_rect.is_positive()
+    {
+        let (primary_pressed, pointer_pos) = ui.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
+            )
+        });
+        let pop_w = 320.0_f32.max(search_box_rect.width());
+        let viewport = ui.ctx().content_rect();
+        let pop_x = search_box_rect
+            .left()
+            .min((viewport.right() - pop_w - 8.0).max(8.0));
+        let pop_y = search_box_rect.bottom() + 4.0;
+        let fallback_rect = Rect::from_min_size(pos2(pop_x, pop_y), Vec2::new(pop_w, 42.0));
+        let hit_rect = state.search_popover_rect.unwrap_or(fallback_rect);
+        let outside_click = primary_pressed
+            && pointer_pos.is_some_and(|p| !search_box_rect.contains(p) && !hit_rect.contains(p));
+        if outside_click {
+            state.search_popover_open = false;
+            state.search_popover_rect = None;
+            ui.ctx().request_repaint();
+        } else {
+            search_popover_rect =
+                render_search_popover(ui, tokens, state, model, search_box_rect, hide_sensitive);
+            state.search_popover_rect = search_popover_rect;
+        }
+    } else {
+        state.search_popover_rect = None;
     }
 
-    action
+    (action, search_popover_rect)
 }
 
 fn render_search_box(
@@ -1369,16 +1420,11 @@ fn render_search_box(
 
     if state.focus_search_requested {
         edit_resp.request_focus();
+        state.search_popover_open = true;
         state.focus_search_requested = false;
     }
-    if edit_resp.has_focus()
-        && has_text
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    {
-        state.search_query.clear();
-        ui.ctx().request_repaint();
+    if edit_resp.gained_focus() || edit_resp.changed() {
+        state.search_popover_open = true;
     }
     if edit_resp.changed() {
         ui.ctx().request_repaint();
@@ -1409,6 +1455,8 @@ fn render_search_box(
         annotate_named_button(&clear_resp, "Clear search");
         if clear_resp.clicked() {
             state.search_query.clear();
+            state.search_popover_open = true;
+            state.search_popover_rect = None;
             ui.ctx().request_repaint();
         }
     }
@@ -1422,8 +1470,14 @@ fn render_search_popover(
     state: &mut ProcessGraphState,
     model: &RoadmapModel,
     anchor: Rect,
-) {
-    let matches = search_roadmap_nodes(model, &state.search_query, &state.expanded_hubs);
+    hide_sensitive: bool,
+) -> Option<Rect> {
+    let matches = search_roadmap_nodes(
+        model,
+        &state.search_query,
+        &state.expanded_hubs,
+        hide_sensitive,
+    );
     let pop_w = 320.0_f32.max(anchor.width());
     let viewport = ui.ctx().content_rect();
     let x = anchor.left().min((viewport.right() - pop_w - 8.0).max(8.0));
@@ -1567,12 +1621,15 @@ fn render_search_popover(
                     );
                 });
         });
-    let _ = area_resp;
+    let pop_rect = area_resp.response.rect;
 
     if let Some(m) = chosen {
         state.reveal_match(&m);
+        state.search_popover_open = true;
+        state.search_popover_rect = None;
         ui.ctx().request_repaint();
     }
+    Some(pop_rect)
 }
 
 fn render_centered_state(
@@ -2124,7 +2181,8 @@ mod tests {
             ..Default::default()
         };
 
-        let matches = search_roadmap_nodes(&model, &graph.search_query, &graph.expanded_hubs);
+        let matches =
+            search_roadmap_nodes(&model, &graph.search_query, &graph.expanded_hubs, false);
         assert_eq!(matches.len(), 1);
         assert_eq!(
             matches[0].collapsed_hub_id.as_deref(),
@@ -2756,5 +2814,149 @@ mod tests {
         );
         out_click.textures_delta.clear();
         assert_eq!(action, ProcessGraphAction::Refresh);
+    }
+
+    #[test]
+    fn open_while_loading_preserves_previous_breadcrumb_label() {
+        let mut graph = ProcessGraphState::default();
+        let k_a = key(100, 1_000);
+        let k_b = key(200, 2_000);
+        graph.open(k_a, "alpha.exe".to_string(), false);
+        assert!(graph.model.is_none());
+        graph.open(k_b, "beta.exe".to_string(), true);
+
+        assert_eq!(graph.back_stack.len(), 1);
+        assert_eq!(graph.back_stack[0].key, k_a);
+        assert_eq!(graph.back_stack[0].label, "alpha.exe");
+        assert_eq!(graph.breadcrumb.len(), 2);
+        assert_eq!(graph.breadcrumb[0].label, "alpha.exe");
+        assert_eq!(graph.breadcrumb[1].label, "beta.exe");
+    }
+
+    #[test]
+    fn search_box_escape_does_not_clear_query_in_standalone_render() {
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let mut graph = ProcessGraphState {
+            search_query: "alpha".to_string(),
+            focus_search_requested: true,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(600.0, 100.0));
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_search_box(ui, &tokens, &mut graph);
+            },
+        );
+        out1.textures_delta.clear();
+
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_search_box(ui, &tokens, &mut graph);
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(
+            graph.search_query, "alpha",
+            "standalone render_search_box must leave Escape to the 6-level router"
+        );
+    }
+
+    #[test]
+    fn search_popover_hidden_when_modal_open_and_dismisses_on_outside_click() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let focus_k = key(200, 2_000);
+        let model = sample_roadmap_with_scale(focus_k, 20, 0, 0);
+        let sigs = HashMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 880.0));
+        let mut graph = ProcessGraphState {
+            model: Some(model),
+            search_query: "mod_0015.dll".to_string(),
+            ..Default::default()
+        };
+
+        let render_once = |graph: &mut ProcessGraphState, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_process_graph(
+                        ui,
+                        &tokens,
+                        graph,
+                        &sigs,
+                        &BTreeMap::new(),
+                        false,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|u| {
+                    u.nodes
+                        .iter()
+                        .any(|(_, n)| n.role() == egui::accesskit::Role::ListBox)
+                })
+                .unwrap_or(false)
+        };
+
+        // Visible initially.
+        let _ = render_once(&mut graph, vec![]);
+        assert!(render_once(&mut graph, vec![]));
+        assert!(graph.search_popover_rect.is_some());
+
+        // Hidden while a modal is open.
+        crate::shortcuts::set_modal_open(&ctx, true);
+        assert!(!render_once(&mut graph, vec![]));
+        assert!(graph.search_popover_rect.is_none());
+        crate::shortcuts::set_modal_open(&ctx, false);
+
+        // Reappears after modal closes.
+        assert!(render_once(&mut graph, vec![]));
+
+        // Dismisses on outside primary press.
+        let outside = pos2(200.0, 500.0);
+        assert!(!render_once(
+            &mut graph,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        assert!(!graph.search_popover_open);
+        assert!(graph.search_popover_rect.is_none());
+
+        // Reopens when focus is requested on the search box.
+        graph.focus_search_requested = true;
+        assert!(render_once(&mut graph, vec![]));
+        assert!(graph.search_popover_open);
     }
 }

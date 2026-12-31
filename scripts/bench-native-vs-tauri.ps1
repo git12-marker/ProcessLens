@@ -317,6 +317,7 @@ function Measure-NativeWindowScenario {
     )
     $exitSec = $WarmupSec + $WindowSec + 2
     $errFile = [System.IO.Path]::GetTempFileName()
+    $proc = $null
     try {
         $argList = @("--diagnostics", "--bench-exit-after=$exitSec") + $ExtraArgs
         $proc = Start-Process -FilePath $NativeExe -ArgumentList $argList -PassThru -RedirectStandardError $errFile
@@ -324,10 +325,7 @@ function Measure-NativeWindowScenario {
         $snap1 = Get-TreeSnapshot -RootPid $proc.Id
         Start-Sleep -Seconds $WindowSec
         $snap2 = Get-TreeSnapshot -RootPid $proc.Id
-        $exited = $proc.WaitForExit(15000)
-        if (-not $exited) {
-            Stop-ProcessTree -RootPid $proc.Id
-        }
+        $null = $proc.WaitForExit(15000)
         $tree = Compute-TreeSummary -Snap1 $snap1 -Snap2 $snap2 -LogicalProcessors $LogicalProcessors
         $diag = Parse-NativeStderr -ErrPath $errFile
         return [PSCustomObject]@{
@@ -337,6 +335,9 @@ function Measure-NativeWindowScenario {
             ExitDiag   = $diag["exit"]
         }
     } finally {
+        if ($null -ne $proc -and -not $proc.HasExited) {
+            Stop-ProcessTree -RootPid $proc.Id
+        }
         Remove-Item $errFile -Force -ErrorAction SilentlyContinue
     }
 }
@@ -401,10 +402,10 @@ try {
 
     for ($i = 1; $i -le $ColdStartRuns; $i++) {
         $errFile = [System.IO.Path]::GetTempFileName()
+        $proc = $null
         try {
             $proc = Start-Process -FilePath $NativeExe -ArgumentList "--diagnostics", "--bench-exit-after=3" -PassThru -RedirectStandardError $errFile
             $null = $proc.WaitForExit(15000)
-            if (-not $proc.HasExited) { Stop-ProcessTree -RootPid $proc.Id }
             $diag = Parse-NativeStderr -ErrPath $errFile
             $first = $diag["first_populated_frame"]
             if ($null -ne $first) {
@@ -417,6 +418,9 @@ try {
                 $nativeSampleUs += $diag["exit"].LastSampleUs
             }
         } finally {
+            if ($null -ne $proc -and -not $proc.HasExited) {
+                Stop-ProcessTree -RootPid $proc.Id
+            }
             Remove-Item $errFile -Force -ErrorAction SilentlyContinue
         }
         Start-Sleep -Milliseconds 300
@@ -473,13 +477,16 @@ try {
     # Short 4s baseline to separate initial window-activation repaints from steady-state idle
     $pausedShortErr = [System.IO.Path]::GetTempFileName()
     $pausedShortExit = $null
+    $pShort = $null
     try {
         $pShort = Start-Process -FilePath $NativeExe -ArgumentList "--diagnostics", "--bench-exit-after=4" -PassThru -RedirectStandardError $pausedShortErr
         $null = $pShort.WaitForExit(15000)
-        if (-not $pShort.HasExited) { Stop-ProcessTree -RootPid $pShort.Id }
         $pausedShortDiag = Parse-NativeStderr -ErrPath $pausedShortErr
         $pausedShortExit = $pausedShortDiag["exit"]
     } finally {
+        if ($null -ne $pShort -and -not $pShort.HasExited) {
+            Stop-ProcessTree -RootPid $pShort.Id
+        }
         Remove-Item $pausedShortErr -Force -ErrorAction SilentlyContinue
     }
 

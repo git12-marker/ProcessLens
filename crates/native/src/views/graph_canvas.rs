@@ -374,6 +374,8 @@ pub struct GraphCanvasParams<'a> {
     pub layout_mode: GraphLayoutMode,
     pub search_query: &'a str,
     pub records_by_id: &'a BTreeMap<String, ProcessRecord>,
+    pub hide_sensitive: bool,
+    pub search_popover_rect: Option<Rect>,
     pub reduce_motion: bool,
 }
 
@@ -657,13 +659,14 @@ pub fn compute_search_match_ids(
     model: &RoadmapModel,
     query: &str,
     expanded_hubs: &BTreeSet<String>,
+    hide_sensitive: bool,
 ) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return ids;
     }
-    for m in search_roadmap_nodes(model, trimmed, expanded_hubs) {
+    for m in search_roadmap_nodes(model, trimmed, expanded_hubs, hide_sensitive) {
         ids.insert(m.id);
         if let Some(hub_id) = m.collapsed_hub_id {
             ids.insert(hub_id);
@@ -889,8 +892,12 @@ pub fn render_graph_canvas(
         state.context_menu = None;
     }
 
-    let search_match_ids =
-        compute_search_match_ids(params.model, params.search_query, params.expanded_hubs);
+    let search_match_ids = compute_search_match_ids(
+        params.model,
+        params.search_query,
+        params.expanded_hubs,
+        params.hide_sensitive,
+    );
 
     // Precompute flattened world-space edges and node rects for rendering and hit-testing.
     let node_world_rects: Vec<Rect> = layout.nodes.iter().map(node_world_rect).collect();
@@ -958,8 +965,21 @@ pub fn render_graph_canvas(
     world_painter.rect_filled(vp_rect, CornerRadius::ZERO, tokens.paper);
     draw_dot_grid(&world_painter, vp_rect, state.pan, state.zoom, &palette);
 
+    // Early-gate all raw ctx.input() pointer/wheel/hover/key mutation blocks when disabled or modal open.
+    let input_enabled = ui.is_enabled() && !crate::shortcuts::is_modal_open(ui.ctx());
+    if !input_enabled {
+        state.is_panning = false;
+        state.mini_dragging = false;
+        state.press_target = None;
+        state.bg_press_start = None;
+        state.hovered_node_id = None;
+        state.hovered_edge_id = None;
+    }
+
     // Canvas hover & input handling (yielding to overlays).
-    let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+    let pointer_pos = input_enabled
+        .then(|| ui.ctx().input(|i| i.pointer.hover_pos()))
+        .flatten();
     let over_controls = pointer_pos.is_some_and(|p| controls_rect.contains(p));
     let over_minimap = pointer_pos
         .zip(minimap_rect)
@@ -970,7 +990,11 @@ pub fn render_graph_canvas(
     let over_menu = pointer_pos
         .zip(context_menu_rect)
         .is_some_and(|(p, r)| r.contains(p));
-    let over_any_overlay = over_controls || over_minimap || over_toolbar || over_menu;
+    let over_popover = pointer_pos
+        .zip(params.search_popover_rect)
+        .is_some_and(|(p, r)| r.contains(p));
+    let over_any_overlay =
+        over_controls || over_minimap || over_toolbar || over_menu || over_popover;
 
     let canvas_id = egui::Id::unique("pg_canvas_viewport");
     let canvas_resp = ui.interact(vp_rect, canvas_id, Sense::click_and_drag());
@@ -983,27 +1007,31 @@ pub fn render_graph_canvas(
 
     // Close context menu when clicking anywhere outside it.
     let (primary_pressed, primary_released, secondary_released, double_clicked, scroll_y) =
-        ui.ctx().input(|i| {
-            let wheel_y = if i.smooth_scroll_delta.y.abs() > 0.01 {
-                i.smooth_scroll_delta.y
-            } else {
-                i.events
-                    .iter()
-                    .filter_map(|ev| match ev {
-                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
-                        _ => None,
-                    })
-                    .sum()
-            };
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_released(),
-                i.pointer.secondary_released(),
-                i.pointer
-                    .button_double_clicked(egui::PointerButton::Primary),
-                wheel_y,
-            )
-        });
+        if input_enabled {
+            ui.ctx().input(|i| {
+                let wheel_y = if i.smooth_scroll_delta.y.abs() > 0.01 {
+                    i.smooth_scroll_delta.y
+                } else {
+                    i.events
+                        .iter()
+                        .filter_map(|ev| match ev {
+                            egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                            _ => None,
+                        })
+                        .sum()
+                };
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_released(),
+                    i.pointer.secondary_released(),
+                    i.pointer
+                        .button_double_clicked(egui::PointerButton::Primary),
+                    wheel_y,
+                )
+            })
+        } else {
+            (false, false, false, false, 0.0)
+        };
     let menu_was_open_outside = state.context_menu.is_some() && !over_menu;
     if (primary_pressed || secondary_released) && menu_was_open_outside {
         state.context_menu = None;
@@ -1053,9 +1081,11 @@ pub fn render_graph_canvas(
     }
 
     // Wheel zoom (anchored to viewport center when hovering minimap, else pointer).
-    if scroll_y.abs() > 0.01
+    if input_enabled
+        && scroll_y.abs() > 0.01
         && !state.locked
         && !over_menu
+        && !over_popover
         && pointer_pos.is_some_and(|p| vp_rect.contains(p))
     {
         let anchor = if over_minimap {
@@ -1271,9 +1301,13 @@ pub fn render_graph_canvas(
                 state.bg_press_start = Some(pos);
                 if !state.locked {
                     state.cancel_animation();
+                    let was_panning = state.is_panning;
                     state.is_panning = true;
                     state.drag_start_pos = pos;
                     state.drag_start_pan = state.pan;
+                    if !was_panning {
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
         }
@@ -1315,10 +1349,13 @@ pub fn render_graph_canvas(
     }
 
     if state.is_panning {
+        let prev_pan = state.pan;
         if let Some(pos) = ui.ctx().input(|i| i.pointer.latest_pos()) {
             let delta = pos - state.drag_start_pos;
             state.pan = state.drag_start_pan + delta;
-            ui.ctx().request_repaint();
+            if (state.pan - prev_pan).length_sq() > 0.001 {
+                ui.ctx().request_repaint();
+            }
         }
         if primary_released {
             let suppressed =
@@ -1426,10 +1463,7 @@ pub fn render_graph_canvas(
     }
 
     // Keyboard navigation and canvas actions when no text input, modal, or popup owns focus.
-    if !ui.ctx().text_edit_focused()
-        && !ui.ctx().any_popup_open()
-        && !crate::shortcuts::is_modal_open(ui.ctx())
-    {
+    if input_enabled && !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open() {
         let kb_action = handle_canvas_keys(
             ui.ctx(),
             state,
@@ -1484,6 +1518,7 @@ pub fn render_graph_canvas(
             params.selected_node_id,
             vp_size,
             mini_rect,
+            input_enabled,
         );
     }
 
@@ -2436,7 +2471,10 @@ fn draw_edge_label_pill(
         }
     };
     let screen_mid = world_to_screen(vp_rect.min, pan, zoom, mid_world);
-    let pad_x = (110.0_f32).min(vp_rect.width() * 0.45);
+    let galley = layout_truncated_text(painter, label, FontId::monospace(11.0), tokens.ink, 232.0);
+    let pill_w = 8.0 + 7.0 + 6.0 + galley.size().x + 8.0;
+    let pill_h = 24.0;
+    let pad_x = (pill_w * 0.5).min(vp_rect.width() * 0.48);
     let pad_y = (18.0_f32).min(vp_rect.height() * 0.45);
     let cx = screen_mid.x.clamp(
         vp_rect.left() + pad_x,
@@ -2446,9 +2484,6 @@ fn draw_edge_label_pill(
         vp_rect.top() + pad_y,
         (vp_rect.bottom() - pad_y).max(vp_rect.top() + pad_y),
     );
-    let galley = layout_truncated_text(painter, label, FontId::monospace(11.0), tokens.ink, 232.0);
-    let pill_w = 8.0 + 7.0 + 6.0 + galley.size().x + 8.0;
-    let pill_h = 24.0;
     let pill_r = Rect::from_center_size(pos2(cx, cy), vec2(pill_w, pill_h));
     painter.rect(
         pill_r,
@@ -2685,6 +2720,7 @@ fn render_minimap(
     selected_node_id: Option<&str>,
     vp_size: Vec2,
     mini_rect: Rect,
+    input_enabled: bool,
 ) {
     let id = egui::Id::unique("pg_minimap");
     let resp = ui
@@ -2706,25 +2742,35 @@ fn render_minimap(
     let tx = (MINI_W as f64 - w * scale) * 0.5 - min_x * scale;
     let ty = (MINI_H as f64 - h * scale) * 0.5 - min_y * scale;
 
-    if resp.drag_started() || resp.clicked() {
-        state.mini_dragging = true;
-    }
-    if state.mini_dragging
-        && let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos())
-    {
-        state.cancel_animation();
-        let mx = (ptr.x - mini_rect.left()).clamp(0.0, MINI_W) as f64;
-        let my = (ptr.y - mini_rect.top()).clamp(0.0, MINI_H) as f64;
-        let wx = (mx - tx) / scale;
-        let wy = (my - ty) / scale;
-        state.pan = vec2(
-            vp_size.x * 0.5 - wx as f32 * state.zoom,
-            vp_size.y * 0.5 - wy as f32 * state.zoom,
-        );
-        ui.ctx().request_repaint();
-    }
-    if ui.ctx().input(|i| i.pointer.primary_released()) {
-        state.mini_dragging = false;
+    if input_enabled {
+        let was_dragging = state.mini_dragging;
+        if resp.drag_started() || resp.clicked() {
+            state.mini_dragging = true;
+            if !was_dragging {
+                ui.ctx().request_repaint();
+            }
+        }
+        if state.mini_dragging
+            && let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos())
+        {
+            state.cancel_animation();
+            let prev_pan = state.pan;
+            let mx = (ptr.x - mini_rect.left()).clamp(0.0, MINI_W) as f64;
+            let my = (ptr.y - mini_rect.top()).clamp(0.0, MINI_H) as f64;
+            let wx = (mx - tx) / scale;
+            let wy = (my - ty) / scale;
+            state.pan = vec2(
+                vp_size.x * 0.5 - wx as f32 * state.zoom,
+                vp_size.y * 0.5 - wy as f32 * state.zoom,
+            );
+            if (state.pan - prev_pan).length_sq() > 0.001 {
+                ui.ctx().request_repaint();
+            }
+        }
+        if ui.ctx().input(|i| i.pointer.primary_released()) && state.mini_dragging {
+            state.mini_dragging = false;
+            ui.ctx().request_repaint();
+        }
     }
 
     let mp = ui.painter().with_clip_rect(mini_rect);
@@ -3626,6 +3672,8 @@ mod tests {
                         layout_mode: GraphLayoutMode::Standard,
                         search_query: "",
                         records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
                         reduce_motion: true,
                     },
                 );
@@ -3671,6 +3719,8 @@ mod tests {
                         layout_mode: GraphLayoutMode::Standard,
                         search_query: "",
                         records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
                         reduce_motion: true,
                     },
                 );
@@ -3725,6 +3775,8 @@ mod tests {
                                 layout_mode: GraphLayoutMode::Standard,
                                 search_query: "",
                                 records_by_id: &live,
+                                hide_sensitive: false,
+                                search_popover_rect: None,
                                 reduce_motion,
                             },
                         );
@@ -3761,7 +3813,7 @@ mod tests {
         let model = sample_model_with_empty_and_filled_hubs(10);
         let mut expanded = BTreeSet::new();
         expanded.insert(model.modules_hub.id.clone());
-        let matches = compute_search_match_ids(&model, "kernel32", &expanded);
+        let matches = compute_search_match_ids(&model, "kernel32", &expanded, false);
         assert!(matches.contains(&model.modules_hub.id));
         assert!(matches.contains(&model.modules_hub.preview_items[0].id));
 
@@ -3844,6 +3896,8 @@ mod tests {
                         layout_mode: GraphLayoutMode::Standard,
                         search_query: "",
                         records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
                         reduce_motion: true,
                     },
                 );
@@ -3877,6 +3931,8 @@ mod tests {
                             layout_mode: GraphLayoutMode::Standard,
                             search_query: "",
                             records_by_id: &live,
+                            hide_sensitive: false,
+                            search_popover_rect: None,
                             reduce_motion: true,
                         },
                     );
@@ -4023,6 +4079,8 @@ mod tests {
                             layout_mode: GraphLayoutMode::Standard,
                             search_query: "",
                             records_by_id: &live,
+                            hide_sensitive: false,
+                            search_popover_rect: None,
                             reduce_motion: true,
                         },
                     );
@@ -4150,6 +4208,8 @@ mod tests {
                         layout_mode: GraphLayoutMode::Standard,
                         search_query: "",
                         records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
                         reduce_motion: true,
                     },
                 );
@@ -4197,6 +4257,8 @@ mod tests {
                         layout_mode: GraphLayoutMode::Standard,
                         search_query: "",
                         records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
                         reduce_motion: true,
                     },
                 );
@@ -4253,6 +4315,8 @@ mod tests {
                             layout_mode: GraphLayoutMode::Standard,
                             search_query: "",
                             records_by_id: &live,
+                            hide_sensitive: false,
+                            search_popover_rect: None,
                             reduce_motion: true,
                         },
                     );
@@ -4270,5 +4334,421 @@ mod tests {
             send_space(&model.network_hub.id, &mut state),
             GraphCanvasAction::None
         );
+    }
+
+    #[test]
+    fn canvas_gates_raw_input_and_clears_transients_when_disabled_or_modal_open() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            is_panning: true,
+            mini_dragging: true,
+            press_target: Some(PressTarget::Node(model.focus.id.clone())),
+            bg_press_start: Some(pos2(100.0, 100.0)),
+            hovered_node_id: Some(model.focus.id.clone()),
+            hovered_edge_id: Some(model.child_edges[0].id.clone()),
+            pan: vec2(50.0, 40.0),
+            zoom: 1.0,
+            last_focus_id: model.focus.id.clone(),
+            last_view_key: make_view_key(GraphLayoutMode::Standard, &expanded),
+            context_menu: Some(GraphContextMenu {
+                node_id: model.focus.id.clone(),
+                x: 120.0,
+                y: 120.0,
+            }),
+            ..Default::default()
+        };
+
+        // 1. Disabled UI clears transients without mutating pan/zoom/context menu.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pos2(400.0, 300.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 120.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: Key::ArrowRight,
+                        physical_key: Some(Key::ArrowRight),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ui.disable();
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!state.is_panning);
+        assert!(!state.mini_dragging);
+        assert!(state.press_target.is_none());
+        assert!(state.bg_press_start.is_none());
+        assert!(state.hovered_node_id.is_none());
+        assert!(state.hovered_edge_id.is_none());
+        assert_eq!(state.pan, vec2(50.0, 40.0));
+        assert_eq!(state.zoom, 1.0);
+        assert!(state.context_menu.is_some());
+
+        // 2. Modal open also clears transients and blocks wheel/pointer/key mutations.
+        state.is_panning = true;
+        state.mini_dragging = true;
+        state.hovered_node_id = Some(model.focus.id.clone());
+        crate::shortcuts::set_modal_open(&ctx, true);
+        let mut out_modal = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pos2(1150.0, 740.0)),
+                    egui::Event::PointerButton {
+                        pos: pos2(1150.0, 740.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 120.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        out_modal.textures_delta.clear();
+        crate::shortcuts::set_modal_open(&ctx, false);
+        assert!(!state.is_panning);
+        assert!(!state.mini_dragging);
+        assert!(state.hovered_node_id.is_none());
+        assert_eq!(state.pan, vec2(50.0, 40.0));
+        assert_eq!(state.zoom, 1.0);
+    }
+
+    #[test]
+    fn canvas_yields_to_search_popover_rect() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let layout = layout_roadmap(&model, &LayoutOptions::default());
+        let focus = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == model.focus.id)
+            .expect("focus node");
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            ..Default::default()
+        };
+
+        let mut warm = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: None,
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        warm.textures_delta.clear();
+
+        let focus_screen = pos2(
+            state.pan.x + focus.x as f32 * state.zoom,
+            state.pan.y + focus.y as f32 * state.zoom,
+        );
+        let pop_rect = Rect::from_center_size(focus_screen, vec2(200.0, 120.0));
+        let zoom_before = state.zoom;
+        let mut action = GraphCanvasAction::None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(focus_screen),
+                    egui::Event::PointerButton {
+                        pos: focus_screen,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: focus_screen,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 120.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                action = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: None,
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: Some(pop_rect),
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(action, GraphCanvasAction::None);
+        assert_eq!(state.zoom, zoom_before);
+    }
+
+    #[test]
+    fn canvas_idle_hold_during_pan_and_minimap_drag_requests_zero_repaints() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut state = GraphCanvasState {
+            hint_dismissed: true,
+            ..Default::default()
+        };
+
+        let run = |t: f64, events: Vec<egui::Event>, state: &mut GraphCanvasState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_graph_canvas(
+                        ui,
+                        &tokens,
+                        state,
+                        GraphCanvasParams {
+                            model: &model,
+                            selected_node_id: Some(&model.focus.id),
+                            expanded_hubs: &expanded,
+                            filters: LayoutFilters::default(),
+                            layout_mode: GraphLayoutMode::Standard,
+                            search_query: "",
+                            records_by_id: &live,
+                            hide_sensitive: false,
+                            search_popover_rect: None,
+                            reduce_motion: true,
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX)
+        };
+
+        // Warm initial fit.
+        let _ = run(0.0, vec![], &mut state);
+        let _ = run(0.05, vec![], &mut state);
+
+        // Press on empty background -> starts panning.
+        let bg = pos2(30.0, 30.0);
+        let _ = run(
+            0.1,
+            vec![
+                egui::Event::PointerMoved(bg),
+                egui::Event::PointerButton {
+                    pos: bg,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut state,
+        );
+        assert!(state.is_panning);
+        // Settle pass with stationary pointer -> must stop requesting repaints.
+        let _ = run(0.2, vec![], &mut state);
+        let hold_delay = run(0.3, vec![], &mut state);
+        assert_eq!(
+            hold_delay,
+            Duration::MAX,
+            "stationary hold while panning must not leak repaints"
+        );
+        // Release.
+        let _ = run(
+            0.4,
+            vec![egui::Event::PointerButton {
+                pos: bg,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+        );
+        assert!(!state.is_panning);
+
+        // Hover minimap, press, then drag across separate frames -> mini_dragging.
+        let mini_pt = pos2(
+            1200.0 - OVERLAY_INSET - 60.0,
+            800.0 - LEGEND_BAR_HEIGHT - OVERLAY_INSET - 50.0,
+        );
+        let mini_drag = mini_pt + vec2(12.0, 6.0);
+        let _ = run(0.45, vec![egui::Event::PointerMoved(mini_pt)], &mut state);
+        let _ = run(
+            0.5,
+            vec![egui::Event::PointerButton {
+                pos: mini_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+        );
+        let _ = run(0.55, vec![egui::Event::PointerMoved(mini_drag)], &mut state);
+        assert!(state.mini_dragging);
+        // Advance past the hover tooltip timer so egui's tooltip container settles.
+        let _ = run(0.8, vec![], &mut state);
+        let _ = run(1.5, vec![], &mut state);
+        let mini_hold = run(1.6, vec![], &mut state);
+        assert_eq!(
+            mini_hold,
+            Duration::MAX,
+            "stationary hold while mini_dragging must not leak repaints; causes={:?}",
+            ctx.repaint_causes()
+        );
+    }
+
+    #[test]
+    fn edge_label_pill_clamps_using_measured_width() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let mut edge = LayoutEdge {
+            id: model.child_edges[0].id.clone(),
+            source: model.child_edges[0].source.clone(),
+            target: model.child_edges[0].target.clone(),
+            state: RelationState::ReportedByWindows,
+            label: "Reported by Windows — very long descriptive edge pill text".to_string(),
+        };
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let palette = CanvasPalette::from_tokens(&tokens);
+        let vp_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0));
+
+        for mid_x in [-500.0_f32, 900.0_f32] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp_rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_edge_label_pill(
+                        ui.painter(),
+                        &tokens,
+                        &palette,
+                        vp_rect,
+                        Vec2::ZERO,
+                        1.0,
+                        pos2(mid_x, 100.0),
+                        &edge,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let rect_shape = out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    Shape::Rect(r) => Some(r.rect),
+                    _ => None,
+                })
+                .expect("pill rect shape");
+            assert!(
+                rect_shape.left() >= vp_rect.left() - 0.5
+                    && rect_shape.right() <= vp_rect.right() + 0.5,
+                "mid_x={mid_x}: pill rect {rect_shape:?} clipped outside {vp_rect:?}"
+            );
+            edge.state = RelationState::Inferred;
+        }
     }
 }

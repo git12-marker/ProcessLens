@@ -208,6 +208,7 @@ pub fn annotate_nav_tab(response: &egui::Response, label: &str, active: bool, en
 
 /// Annotates a pressed/unpressed toggle button (filter chip, hide-sensitive toggle).
 pub fn annotate_toggle_button(response: &egui::Response, label: &str, pressed: bool) {
+    let interactive = response.enabled() && response.sense.senses_click();
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(accesskit::Role::Button);
         node.set_label(label);
@@ -216,16 +217,27 @@ pub fn annotate_toggle_button(response: &egui::Response, label: &str, pressed: b
         } else {
             accesskit::Toggled::False
         });
-        node.add_action(accesskit::Action::Click);
+        if interactive {
+            node.add_action(accesskit::Action::Click);
+        } else {
+            node.set_disabled();
+            node.remove_action(accesskit::Action::Click);
+        }
     });
 }
 
 /// Annotates an icon-only or custom-drawn action button with an explicit accessible name.
 pub fn annotate_named_button(response: &egui::Response, label: &str) {
+    let interactive = response.enabled() && response.sense.senses_click();
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(accesskit::Role::Button);
         node.set_label(label);
-        node.add_action(accesskit::Action::Click);
+        if interactive {
+            node.add_action(accesskit::Action::Click);
+        } else {
+            node.set_disabled();
+            node.remove_action(accesskit::Action::Click);
+        }
     });
 }
 
@@ -354,5 +366,49 @@ mod tests {
                 "expected row summary '{label}' to contain '{expected}'"
             );
         }
+    }
+
+    #[test]
+    fn annotate_named_and_toggle_button_disable_hover_only_controls() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let enabled_btn = ui.allocate_response(egui::vec2(40.0, 20.0), egui::Sense::click());
+            annotate_named_button(&enabled_btn, "Enabled action");
+
+            let disabled_btn = ui.allocate_response(egui::vec2(40.0, 20.0), egui::Sense::hover());
+            annotate_named_button(&disabled_btn, "Disabled action");
+
+            let disabled_toggle =
+                ui.allocate_response(egui::vec2(40.0, 20.0), egui::Sense::hover());
+            annotate_toggle_button(&disabled_toggle, "Disabled toggle", true);
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| panic!("missing node '{label}'"))
+        };
+
+        let en = find("Enabled action");
+        assert!(!en.is_disabled());
+        assert!(en.supports_action(accesskit::Action::Click));
+
+        let dis = find("Disabled action");
+        assert!(dis.is_disabled());
+        assert!(!dis.supports_action(accesskit::Action::Click));
+
+        let dis_tog = find("Disabled toggle");
+        assert!(dis_tog.is_disabled());
+        assert!(!dis_tog.supports_action(accesskit::Action::Click));
     }
 }

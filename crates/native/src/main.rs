@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! ProcessLens native desktop application (`egui` + `eframe` + `wgpu` DX12/WARP).
 
 pub mod a11y;

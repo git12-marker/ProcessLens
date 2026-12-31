@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use egui::{
-    Align, Color32, ComboBox, CornerRadius, FontId, Key, Layout, Margin, Rect, Response, Sense,
-    Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, pos2,
+    Align, Color32, ComboBox, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Rect, Response,
+    Sense, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, pos2,
 };
 use egui_extras::{Column, TableBuilder, TableRow};
 use processlens_core::{
@@ -198,6 +198,15 @@ pub fn process_row_tooltip(record: &ProcessRecord, hide_sensitive: bool) -> Stri
     }
 }
 
+fn toggle_tree_row(state: &mut ExplorerState, id: &str, name: &str) -> ExplorerAction {
+    let expanded = toggle_group(&mut state.collapsed_groups, id);
+    state.active_row_id = Some(id.to_string());
+    ExplorerAction::Announce(format!(
+        "{} {name}.",
+        if expanded { "Expanded" } else { "Collapsed" }
+    ))
+}
+
 /// Applies keyboard navigation (`ArrowUp`/`ArrowDown` skipping group rows, `Enter`/`Space` toggling groups).
 pub fn handle_explorer_key_nav(
     state: &mut ExplorerState,
@@ -281,8 +290,7 @@ pub fn handle_explorer_key_nav(
                     if key == Key::Enter && ctrl_held {
                         ExplorerAction::OpenRoadmap(record.clone())
                     } else if tree_mode && *has_children {
-                        toggle_group(&mut state.collapsed_groups, id);
-                        ExplorerAction::ProjectionChanged
+                        toggle_tree_row(state, id, &record.name)
                     } else {
                         state.selected_key = Some(record.key);
                         state.active_row_id = Some(id.clone());
@@ -1308,6 +1316,7 @@ fn render_body_row(
             let tooltip_text = process_row_tooltip(record, hide_sensitive);
 
             let mut chevron_clicked = false;
+            let mut chevron_has_focus = false;
             let mut row_clicked = false;
             let mut row_double_clicked = false;
 
@@ -1373,6 +1382,7 @@ fn render_body_row(
                                     format!("Expand {}", record.name)
                                 },
                             );
+                            chevron_has_focus = chev_resp.has_focus();
                             if chev_resp.clicked() {
                                 chevron_clicked = true;
                             }
@@ -1514,10 +1524,26 @@ fn render_body_row(
             // keeps the full readable process summary without overwriting it with Role::Cell.
             annotate_table_row(&row_resp, row_index, total_rows, selected, &summary);
 
-            if chevron_clicked {
-                toggle_group(&mut state.collapsed_groups, id);
-                state.active_row_id = Some(id.clone());
-                action = ExplorerAction::ProjectionChanged;
+            let row_has_focus = row_resp.has_focus()
+                || pid_resp.has_focus()
+                || ppid_resp.has_focus()
+                || cpu_resp.has_focus()
+                || mem_resp.has_focus()
+                || start_resp.has_focus();
+            let row_tree_toggle_key = effective_tree_mode
+                && *has_children
+                && row_has_focus
+                && !chevron_has_focus
+                && !row_resp.ctx.text_edit_focused()
+                && !crate::shortcuts::is_modal_open(&row_resp.ctx)
+                && !row_resp.ctx.any_popup_open()
+                && row_resp.ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Enter)
+                        || i.consume_key(Modifiers::NONE, Key::Space)
+                });
+
+            if chevron_clicked || row_tree_toggle_key {
+                action = toggle_tree_row(state, id, &record.name);
             } else if row_double_clicked {
                 state.selected_key = Some(record.key);
                 state.active_row_id = Some(id.clone());
@@ -2637,5 +2663,170 @@ mod tests {
             }],
         );
         assert_eq!(state.detail_width, 300.0);
+    }
+
+    #[test]
+    fn explorer_tree_row_toggle_emits_announcement_and_supports_focused_row_keys() {
+        let parent = make_proc(100, 0, "parent.exe", r"C:\App\parent.exe", 1.0);
+        let child = make_proc(101, 100, "child.exe", r"C:\App\child.exe", 0.5);
+        let rows = vec![
+            TableDisplayRow::Process {
+                id: parent.key.id(),
+                depth: 0,
+                has_children: true,
+                expanded: true,
+                record: parent.clone(),
+            },
+            TableDisplayRow::Process {
+                id: child.key.id(),
+                depth: 1,
+                has_children: false,
+                expanded: true,
+                record: child,
+            },
+        ];
+
+        // 1. Key-nav helper emits Collapsed/Expanded announcement.
+        let mut state = ExplorerState {
+            tree_mode: true,
+            active_row_id: Some(parent.key.id()),
+            ..Default::default()
+        };
+        assert_eq!(
+            handle_explorer_key_nav(&mut state, &rows, true, Key::Enter, false),
+            ExplorerAction::Announce("Collapsed parent.exe.".to_string())
+        );
+        assert_eq!(
+            handle_explorer_key_nav(&mut state, &rows, true, Key::Space, false),
+            ExplorerAction::Announce("Expanded parent.exe.".to_string())
+        );
+
+        // 2. Focused Process row toggles once on Enter; focused chevron toggles once (no double toggle).
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let sel = SelectionState::default();
+        let counts = ExplorerCounts {
+            total_count: 2,
+            restricted_count: 0,
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1200.0, 600.0));
+        let render = |state: &mut ExplorerState, events: Vec<egui::Event>| {
+            let mut action = ExplorerAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = render_explorer(
+                        ui,
+                        &tokens,
+                        DensitySetting::Comfortable,
+                        state,
+                        &rows,
+                        counts,
+                        None,
+                        &sel,
+                        Some(1_000),
+                        false,
+                        None,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            (action, out)
+        };
+
+        let (_, warm) = render(&mut state, vec![]);
+        let update = warm.platform_output.accesskit_update.expect("accesskit");
+        let row_node_id = update
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == egui::accesskit::Role::Row
+                    && n.label().is_some_and(|l| l.starts_with("parent.exe"))
+            })
+            .map(|(id, _)| *id)
+            .expect("parent row node");
+        let chev_node_id = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Collapse parent.exe"))
+            .map(|(id, _)| *id)
+            .expect("chevron node");
+
+        // Tab to parent row and press Enter -> toggles once (collapses).
+        let tab_event = || {
+            vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let key_event = |key: Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let mut reached_row = false;
+        for _ in 0..40 {
+            let (_, out) = render(&mut state, tab_event());
+            if out
+                .platform_output
+                .accesskit_update
+                .is_some_and(|u| u.focus == row_node_id)
+            {
+                reached_row = true;
+                break;
+            }
+        }
+        assert!(reached_row, "Tab must reach parent Process row");
+        let (enter_act, _) = render(&mut state, key_event(Key::Enter));
+        assert_eq!(
+            enter_act,
+            ExplorerAction::Announce("Collapsed parent.exe.".to_string())
+        );
+        assert!(state.collapsed_groups.contains(&parent.key.id()));
+
+        // Press Space on focused parent row -> toggles once (expands).
+        let (space_act, _) = render(&mut state, key_event(Key::Space));
+        assert_eq!(
+            space_act,
+            ExplorerAction::Announce("Expanded parent.exe.".to_string())
+        );
+        assert!(!state.collapsed_groups.contains(&parent.key.id()));
+
+        // Tab to chevron button and press Enter -> toggles ONCE (must not double-toggle).
+        let mut reached_chev = false;
+        for _ in 0..10 {
+            let (_, out) = render(&mut state, tab_event());
+            if out
+                .platform_output
+                .accesskit_update
+                .is_some_and(|u| u.focus == chev_node_id)
+            {
+                reached_chev = true;
+                break;
+            }
+        }
+        assert!(reached_chev, "Tab must reach parent chevron button");
+        let (chev_enter_act, _) = render(&mut state, key_event(Key::Enter));
+        assert_eq!(
+            chev_enter_act,
+            ExplorerAction::Announce("Collapsed parent.exe.".to_string())
+        );
+        assert!(
+            state.collapsed_groups.contains(&parent.key.id()),
+            "focused chevron Enter must toggle once, not double-toggle"
+        );
     }
 }

@@ -214,6 +214,8 @@ impl ProcessLensApp {
         self.process_graph.canvas.close_context_menu();
         self.why_target = None;
         self.why_focus_init = false;
+        self.why_return_focus_id = None;
+        self.process_graph.last_why_trigger_id = None;
         self.glossary_open = false;
         self.glossary_state.focus_initialized = false;
         self.shortcuts_open = false;
@@ -227,6 +229,8 @@ impl ProcessLensApp {
         self.process_graph.canvas.close_context_menu();
         self.why_target = None;
         self.why_focus_init = false;
+        self.why_return_focus_id = None;
+        self.process_graph.last_why_trigger_id = None;
         if let Some(tx) = self.settings_tx.take() {
             self.settings = tx.cancel();
             self.sync_theme_immediately(ctx);
@@ -243,6 +247,8 @@ impl ProcessLensApp {
         self.process_graph.canvas.close_context_menu();
         self.why_target = None;
         self.why_focus_init = false;
+        self.why_return_focus_id = None;
+        self.process_graph.last_why_trigger_id = None;
         if let Some(tx) = self.settings_tx.take() {
             self.settings = tx.cancel();
             self.sync_theme_immediately(ctx);
@@ -265,8 +271,22 @@ impl ProcessLensApp {
 
     /// Validates, atomically persists, and applies `SettingsModal` changes live.
     pub fn save_settings(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let Some(draft) = self.settings_tx.as_ref().map(|tx| tx.draft.clone()) else {
-            return Ok(());
+        let draft = {
+            let Some(tx) = self.settings_tx.as_mut() else {
+                return Ok(());
+            };
+            match crate::views::overlays::validate_ancestor_depth_text(&tx.depth_text) {
+                Ok(parsed) => {
+                    tx.draft.ancestor_depth = parsed;
+                    tx.depth_text = parsed.to_string();
+                }
+                Err(msg) => {
+                    tx.error = Some(msg.clone());
+                    ctx.request_repaint();
+                    return Err(msg);
+                }
+            }
+            tx.draft.clone()
         };
         if let Err(err) = draft.validate() {
             let msg = err.to_string();
@@ -426,10 +446,9 @@ impl ProcessLensApp {
     fn close_why_modal(&mut self, ctx: &egui::Context) {
         self.why_target = None;
         self.why_focus_init = false;
-        let restore_id = self
-            .why_return_focus_id
-            .take()
-            .or_else(|| self.process_graph.last_why_trigger_id.take());
+        let saved_return = self.why_return_focus_id.take();
+        let pg_trigger = self.process_graph.last_why_trigger_id.take();
+        let restore_id = saved_return.or(pg_trigger);
         if self.any_overlay_open() {
             // Re-seed focus inside whichever underlying modal/drawer remains visible.
             if let Some(tx) = &mut self.settings_tx {
@@ -1039,17 +1058,8 @@ impl ProcessLensApp {
             self.sampled_at_ms = Some(update.sampled_at_ms);
             self.monitoring_started_at_ms = update.monitoring_started_at_ms;
             self.last_error = update.last_error;
-            if self.process_graph.model.is_some() {
-                self.process_graph.record_snapshot_tick(
-                    update.seq,
-                    update.sampled_at_ms,
-                    update.diff.clone(),
-                );
-                if self.active_view == ActiveView::Roadmap {
-                    self.reconcile_process_graph(ctx);
-                }
-            }
             let diff_result = apply_diff_to_map(&mut self.records_by_id, &update.diff);
+            let mut selection_announced_exit_key: Option<ProcessKey> = None;
             if !update.diff.removed.is_empty() {
                 let removed_ids: Vec<String> =
                     update.diff.removed.iter().map(|r| r.id.clone()).collect();
@@ -1057,7 +1067,18 @@ impl ProcessLensApp {
                     .selection
                     .handle_process_removed(&removed_ids, update.sampled_at_ms)
                 {
+                    selection_announced_exit_key = self.selection.selected_key;
                     self.announcer.announce(msg);
+                }
+            }
+            if self.process_graph.model.is_some() {
+                self.process_graph.record_snapshot_tick(
+                    update.seq,
+                    update.sampled_at_ms,
+                    update.diff.clone(),
+                );
+                if self.active_view == ActiveView::Roadmap {
+                    self.reconcile_process_graph(ctx, selection_announced_exit_key);
                 }
             }
             self.selection.sync_pinned_snapshot(&self.records_by_id);
@@ -1121,7 +1142,7 @@ impl ProcessLensApp {
                         .process_graph
                         .handle_roadmap_response(r#gen, key, result)
                     {
-                        self.reconcile_process_graph(ctx);
+                        self.reconcile_process_graph(ctx, None);
                         self.process_graph.sync_mode(self.paused);
                         ctx.request_repaint();
                     }
@@ -1130,7 +1151,11 @@ impl ProcessLensApp {
         }
     }
 
-    fn reconcile_process_graph(&mut self, ctx: &egui::Context) {
+    fn reconcile_process_graph(
+        &mut self,
+        ctx: &egui::Context,
+        skip_exit_announce_key: Option<ProcessKey>,
+    ) {
         let mut focus_exits = self
             .process_graph
             .reconcile_missed_ticks(self.settings.show_exited_children, |ts| {
@@ -1144,16 +1169,20 @@ impl ProcessLensApp {
             |ts| format_time_local(Some(ts)),
         ));
         if let Some(ts) = focus_exits.into_iter().next() {
-            let label = self
-                .process_graph
-                .model
-                .as_ref()
-                .map(|m| m.focus.label.clone())
-                .unwrap_or_else(|| "Process".to_string());
-            self.announcer.announce(format!(
-                "{label} exited at {}.",
-                format_time_local(Some(ts))
-            ));
+            let already_announced = skip_exit_announce_key.is_some()
+                && skip_exit_announce_key == self.process_graph.focus_key;
+            if !already_announced {
+                let label = self
+                    .process_graph
+                    .model
+                    .as_ref()
+                    .map(|m| m.focus.label.clone())
+                    .unwrap_or_else(|| "Process".to_string());
+                self.announcer.announce(format!(
+                    "{label} exited at {}.",
+                    format_time_local(Some(ts))
+                ));
+            }
             ctx.request_repaint();
         }
     }
@@ -1310,7 +1339,7 @@ impl ProcessLensApp {
                     && (selected.is_none()
                         || selected.as_ref().map(|(k, _)| *k) == self.process_graph.focus_key);
                 if keep_existing {
-                    self.reconcile_process_graph(ctx);
+                    self.reconcile_process_graph(ctx, None);
                     self.process_graph.sync_mode(self.paused);
                 } else if let Some((key, label)) = selected {
                     self.open_roadmap_for(key, label, false, ctx);
@@ -1403,7 +1432,7 @@ impl ProcessLensApp {
                 }
                 self.active_view = ActiveView::Roadmap;
                 if self.process_graph.model.is_some() && self.process_graph.focus_key == Some(key) {
-                    self.reconcile_process_graph(ctx);
+                    self.reconcile_process_graph(ctx, None);
                     self.process_graph.sync_mode(self.paused);
                 } else {
                     self.open_roadmap_for(key, name, false, ctx);
@@ -1422,6 +1451,7 @@ impl ProcessLensApp {
             }
             ExplorerAction::OpenWhy(target) => {
                 self.process_graph.canvas.close_context_menu();
+                self.process_graph.last_why_trigger_id = None;
                 self.why_return_focus_id = ctx.memory(|m| m.focused());
                 self.why_target = Some(target);
                 self.why_focus_init = false;
@@ -1523,8 +1553,12 @@ impl ProcessLensApp {
         ctx.request_repaint();
     }
 
-    fn persist_settings(&self) {
-        let _ = save_to_path(&self.settings_path, &self.settings);
+    fn persist_settings(&mut self) {
+        if let Err(err) = save_to_path(&self.settings_path, &self.settings) {
+            eprintln!("ProcessLens: failed to save settings: {err}");
+            self.announcer
+                .announce(format!("Could not save settings: {err}"));
+        }
     }
 }
 
@@ -2988,6 +3022,167 @@ mod tests {
         );
         assert!(app.why_target.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_overlays_and_close_why_clear_stale_why_return_focus_ids() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_fixwave_why_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            AppSettings::default(),
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+        let id_a = egui::Id::unique("why_trigger_a");
+        let id_b = egui::Id::unique("why_trigger_b");
+
+        app.why_return_focus_id = Some(id_a);
+        app.process_graph.last_why_trigger_id = Some(id_b);
+        app.open_settings(&ctx);
+        assert!(app.why_return_focus_id.is_none());
+        assert!(app.process_graph.last_why_trigger_id.is_none());
+
+        app.why_return_focus_id = Some(id_a);
+        app.process_graph.last_why_trigger_id = Some(id_b);
+        app.open_glossary(&ctx);
+        assert!(app.why_return_focus_id.is_none());
+        assert!(app.process_graph.last_why_trigger_id.is_none());
+
+        app.why_return_focus_id = Some(id_a);
+        app.process_graph.last_why_trigger_id = Some(id_b);
+        app.open_shortcuts(&ctx);
+        assert!(app.why_return_focus_id.is_none());
+        assert!(app.process_graph.last_why_trigger_id.is_none());
+
+        // close_why_modal must unconditionally clear last_why_trigger_id even when why_return_focus_id is Some.
+        app.why_return_focus_id = Some(id_a);
+        app.process_graph.last_why_trigger_id = Some(id_b);
+        app.close_why_modal(&ctx);
+        assert!(app.why_return_focus_id.is_none());
+        assert!(app.process_graph.last_why_trigger_id.is_none());
+
+        // ExplorerAction::OpenWhy clears stale Process Graph trigger ID.
+        app.process_graph.last_why_trigger_id = Some(id_b);
+        let target = WhyTarget {
+            title: "Test".to_string(),
+            subtitle: None,
+            exited_at_ms: None,
+            state: processlens_core::RelationState::ReportedByWindows,
+            inference: None,
+            evidence: processlens_core::Evidence {
+                source: "test".to_string(),
+                observed_at_ms: 1_700_000_000_000,
+                note: "test".to_string(),
+                limit: "test".to_string(),
+                technical_detail: None,
+            },
+        };
+        app.handle_explorer_action(&ctx, ExplorerAction::OpenWhy(target));
+        assert!(app.process_graph.last_why_trigger_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_announcement_deduplicated_when_focus_equals_selected_in_graph_view() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_fixwave_dedup_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            AppSettings::default(),
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let rec = app
+            .selection
+            .current_record(&app.records_by_id)
+            .expect("selected record")
+            .clone();
+        app.active_view = ActiveView::Roadmap;
+        app.open_roadmap_for(rec.key, rec.name.clone(), false, &ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        for step in 0..40 {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            o.textures_delta.clear();
+            if app.has_roadmap_model() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.has_roadmap_model());
+        assert_eq!(app.selection.selected_key, app.process_graph.focus_key);
+
+        let nonce_before = app.announcer.nonce();
+        let exit_ts = 1_700_000_050_000;
+        let removed_id = rec.key.id();
+        app.records_by_id.remove(&removed_id);
+        let msg = app
+            .selection
+            .handle_process_removed(&[removed_id], exit_ts)
+            .expect("selection exit message");
+        app.announcer.announce(msg);
+        app.reconcile_process_graph(&ctx, app.selection.selected_key);
+        assert_eq!(
+            app.announcer.nonce(),
+            nonce_before + 1,
+            "focus == selected exit must announce exactly once"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_settings_announces_error_on_save_failure() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!(
+            "processlens_fixwave_persist_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        // Point settings_path directly at an existing directory so atomic write/rename fails.
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            AppSettings::default(),
+            dir.clone(),
+            CliArgs::default(),
+            ctx,
+            Arc::new(|| {}),
+        );
+        app.persist_settings();
+        assert!(
+            app.announcer
+                .last_message()
+                .starts_with("Could not save settings:"),
+            "expected error announcement, got {:?}",
+            app.announcer.last_message()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

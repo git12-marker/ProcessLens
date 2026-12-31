@@ -1277,71 +1277,74 @@ fn render_list_tab(
 
     scroll_area.show_rows(ui, INSPECTOR_ROW_HEIGHT, rows.len(), |ui, row_range| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for row in &rows[row_range] {
-            let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), INSPECTOR_ROW_HEIGHT),
-                Sense::hover(),
-            );
-            if ui.is_rect_visible(rect) {
-                let focus_btn_w = if row.recenter.is_some() { 58.0 } else { 0.0 };
-                let text_rect = Rect::from_min_max(
-                    pos2(rect.left() + 12.0, rect.top() + 5.0),
-                    pos2(
-                        (rect.right() - 12.0 - focus_btn_w).max(rect.left() + 40.0),
-                        rect.bottom() - 5.0,
-                    ),
+        for (offset, row) in rows[row_range.clone()].iter().enumerate() {
+            let row_idx = row_range.start + offset;
+            ui.push_id(row_idx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), INSPECTOR_ROW_HEIGHT),
+                    Sense::hover(),
                 );
-                let primary_galley = truncate_galley(
-                    ui,
-                    &row.primary,
-                    semibold_font(tokens.text_xs),
-                    tokens.ink,
-                    text_rect.width(),
-                );
-                let secondary_galley = truncate_galley(
-                    ui,
-                    &row.secondary,
-                    FontId::monospace(10.5),
-                    tokens.ink_3,
-                    text_rect.width(),
-                );
-                ui.painter().galley(
-                    pos2(text_rect.left(), text_rect.top() + 1.0),
-                    primary_galley,
-                    tokens.ink,
-                );
-                ui.painter().galley(
-                    pos2(text_rect.left(), text_rect.top() + 18.0),
-                    secondary_galley,
-                    tokens.ink_3,
-                );
-                ui.painter().hline(
-                    rect.x_range(),
-                    rect.bottom() - 0.5,
-                    Stroke::new(1.0, tokens.rule),
-                );
-            }
-
-            if let Some((child_key, label)) = &row.recenter {
-                let btn_rect = Rect::from_center_size(
-                    pos2(rect.right() - 36.0, rect.center().y),
-                    Vec2::new(48.0, 24.0),
-                );
-                let resp = ui.put(btn_rect, |ui: &mut egui::Ui| {
-                    draw_small_button(ui, tokens, None, "Focus", true, false)
-                });
-                annotate_named_button(&resp, &format!("Focus {label}"));
-                if resp.clicked() {
-                    action = InspectorAction::Recenter(*child_key, label.clone());
+                if ui.is_rect_visible(rect) {
+                    let focus_btn_w = if row.recenter.is_some() { 58.0 } else { 0.0 };
+                    let text_rect = Rect::from_min_max(
+                        pos2(rect.left() + 12.0, rect.top() + 5.0),
+                        pos2(
+                            (rect.right() - 12.0 - focus_btn_w).max(rect.left() + 40.0),
+                            rect.bottom() - 5.0,
+                        ),
+                    );
+                    let primary_galley = truncate_galley(
+                        ui,
+                        &row.primary,
+                        semibold_font(tokens.text_xs),
+                        tokens.ink,
+                        text_rect.width(),
+                    );
+                    let secondary_galley = truncate_galley(
+                        ui,
+                        &row.secondary,
+                        FontId::monospace(10.5),
+                        tokens.ink_3,
+                        text_rect.width(),
+                    );
+                    ui.painter().galley(
+                        pos2(text_rect.left(), text_rect.top() + 1.0),
+                        primary_galley,
+                        tokens.ink,
+                    );
+                    ui.painter().galley(
+                        pos2(text_rect.left(), text_rect.top() + 18.0),
+                        secondary_galley,
+                        tokens.ink_3,
+                    );
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom() - 0.5,
+                        Stroke::new(1.0, tokens.rule),
+                    );
                 }
-            }
 
-            let tip_resp = ui.interact(
-                rect,
-                egui::Id::unique(("graph_inspector_row_tip", &row.primary, &row.secondary)),
-                Sense::hover(),
-            );
-            let _ = tip_resp.on_hover_text(format!("{}\n{}", row.primary, row.secondary));
+                if let Some((child_key, label)) = &row.recenter {
+                    let btn_rect = Rect::from_center_size(
+                        pos2(rect.right() - 36.0, rect.center().y),
+                        Vec2::new(48.0, 24.0),
+                    );
+                    let resp = ui.put(btn_rect, |ui: &mut egui::Ui| {
+                        draw_small_button(ui, tokens, None, "Focus", true, false)
+                    });
+                    annotate_named_button(&resp, &format!("Focus {label}"));
+                    if resp.clicked() {
+                        action = InspectorAction::Recenter(*child_key, label.clone());
+                    }
+                }
+
+                let tip_resp = ui.interact(
+                    rect,
+                    egui::Id::unique(("graph_inspector_row_tip", row_idx, &row.primary)),
+                    Sense::hover(),
+                );
+                let _ = tip_resp.on_hover_text(format!("{}\n{}", row.primary, row.secondary));
+            });
         }
     });
 
@@ -1367,7 +1370,8 @@ fn build_list_rows(
             .iter()
             .filter(|m| {
                 let company = m.company_name.as_deref().unwrap_or("");
-                matches(&m.name, &format!("{} {company}", m.path))
+                let masked = mask_sensitive(&m.path, SensitiveKind::Path, hide_sensitive);
+                matches(&m.name, &format!("{masked} {company}"))
             })
             .map(|m| {
                 let primary = match &m.company_name {
@@ -1451,7 +1455,11 @@ fn build_list_rows(
             .filter(|c| matches(&c.label, &c.subtitle))
             .map(|c| {
                 let secondary = if let Some(ex) = c.exited_at_ms {
-                    format!("{} · Exited at {}", c.subtitle, format_time_local(Some(ex)))
+                    if c.subtitle.starts_with("Exited at ") {
+                        c.subtitle.clone()
+                    } else {
+                        format!("{} · Exited at {}", c.subtitle, format_time_local(Some(ex)))
+                    }
                 } else {
                     c.subtitle.clone()
                 };
@@ -1785,4 +1793,159 @@ fn truncate_galley(
     }
     out.push_str(ellipsis);
     ui.painter().layout_no_wrap(out, font, color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::tokens_for;
+    use processlens_core::{
+        AccessStatus, EndpointList, Evidence, Field, ModuleEntry, ModuleList, ProcessKey,
+        ProcessRecord, QuickDetail, RelationState, RoadmapInputs, RoadmapMode, RoadmapNode,
+        RoadmapOptions, ServiceList, UnavailableReason, build_roadmap,
+    };
+
+    fn sample_model_for_inspector() -> RoadmapModel {
+        let focus_key = ProcessKey {
+            pid: 400,
+            creation_time_ms: Some(1_700_000_000_000),
+        };
+        let focus = ProcessRecord {
+            key: focus_key,
+            ppid: 100,
+            name: "host.exe".to_string(),
+            image_path: Field::Available(r"C:\Program Files\App\host.exe".to_string()),
+            private_working_set_bytes: Field::Available(10_000_000),
+            working_set_bytes: Field::Available(12_000_000),
+            cpu_percent: Field::Available(0.5),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 4,
+        };
+        let ev = Evidence {
+            source: "test".to_string(),
+            observed_at_ms: 1_700_000_000_000,
+            note: "test".to_string(),
+            limit: "test".to_string(),
+            technical_detail: None,
+        };
+        let mut model = build_roadmap(RoadmapInputs {
+            records: vec![focus.clone()],
+            focus_key,
+            options: RoadmapOptions::default(),
+            mode: RoadmapMode::Live,
+            observed_at_ms: 1_700_000_000_000,
+            monitoring_started_at_ms: 1_699_999_990_000,
+            detail: QuickDetail {
+                key: focus_key,
+                observed_at_ms: 1_700_000_000_000,
+                image_path: focus.image_path.clone(),
+                command_line: Field::Unavailable(UnavailableReason::NotSupportedOnThisSystem),
+                user: Field::Unavailable(UnavailableReason::NotSupportedOnThisSystem),
+                session_id: Field::Available(1),
+                elevation: Field::Available(processlens_core::ElevationLevel::Standard),
+                parent_link: None,
+                signature: None,
+                file_metadata: Field::Unavailable(UnavailableReason::NotSupportedOnThisSystem),
+                working_set_bytes: focus.working_set_bytes.clone(),
+                private_working_set_bytes: focus.private_working_set_bytes.clone(),
+                commit_bytes: Field::Available(15_000_000),
+            },
+            modules: Field::Available(ModuleList {
+                items: vec![
+                    ModuleEntry {
+                        name: "dup.dll".to_string(),
+                        path: r"C:\Users\SecretBob\dup.dll".to_string(),
+                        base_address: 0x2000_0000,
+                        size_bytes: 2048,
+                        company_name: Some("Acme".to_string()),
+                    },
+                    ModuleEntry {
+                        name: "dup.dll".to_string(),
+                        path: r"C:\Users\SecretBob\dup.dll".to_string(),
+                        base_address: 0x2000_0000,
+                        size_bytes: 2048,
+                        company_name: Some("Acme".to_string()),
+                    },
+                ],
+                checked_at_ms: 1_700_000_000_000,
+                source: "test".to_string(),
+            }),
+            endpoints: Field::Available(EndpointList {
+                items: vec![],
+                checked_at_ms: 1_700_000_000_000,
+                source: "test".to_string(),
+            }),
+            services: Field::Available(ServiceList {
+                items: vec![],
+                checked_at_ms: 1_700_000_000_000,
+                source: "test".to_string(),
+            }),
+        })
+        .expect("build roadmap");
+        model.children.push(RoadmapNode {
+            id: "proc:401:1700000001000".to_string(),
+            kind: NodeKind::Process,
+            role: processlens_core::NodeRole::Child,
+            key: Some(ProcessKey {
+                pid: 401,
+                creation_time_ms: Some(1_700_000_001_000),
+            }),
+            pid: Some(401),
+            label: "helper.exe".to_string(),
+            subtitle: "Exited at 10:00:05".to_string(),
+            access: Some(AccessStatus::Accessible),
+            identity_verified: true,
+            is_alive: false,
+            exited_at_ms: Some(1_700_000_005_000),
+            state: RelationState::ReportedByWindows,
+            inference: None,
+            evidence: ev,
+        });
+        model
+    }
+
+    #[test]
+    fn inspector_exited_child_does_not_duplicate_exited_at_prefix() {
+        let model = sample_model_for_inspector();
+        let rows = build_list_rows(&model, InspectorTab::Children, "", false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].secondary, "Exited at 10:00:05");
+        assert!(!rows[0].secondary.contains(" · Exited at "));
+    }
+
+    #[test]
+    fn inspector_modules_filter_respects_hide_sensitive() {
+        let model = sample_model_for_inspector();
+        assert!(build_list_rows(&model, InspectorTab::Modules, "SecretBob", true).is_empty());
+        assert_eq!(
+            build_list_rows(&model, InspectorTab::Modules, "SecretBob", false).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn inspector_list_tab_duplicate_rows_do_not_collide_ids() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let model = sample_model_for_inspector();
+        let mut state = InspectorState {
+            active_tab: InspectorTab::Modules,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(400.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_list_tab(ui, &tokens, &model, &mut state, false);
+            },
+        );
+        out.textures_delta.clear();
+        let id0 = egui::Id::unique(("graph_inspector_row_tip", 0usize, "dup.dll"));
+        let id1 = egui::Id::unique(("graph_inspector_row_tip", 1usize, "dup.dll"));
+        assert_ne!(id0, id1);
+    }
 }
