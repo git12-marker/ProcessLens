@@ -7,12 +7,9 @@
 
 A local-first Windows process explorer with an interactive view of how processes connect.
 
-[![Version](https://img.shields.io/badge/version-0.1.2-2563eb?style=flat-square)](https://github.com/git12-marker/ProcessLens)
-[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square)](#build-locally)
-[![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-16836b?style=flat-square)](#license)
-[![Stack](https://img.shields.io/badge/Rust%20%2B%20Tauri%202%20%2B%20Svelte%205-253247?style=flat-square)](#architecture)
+**v0.1.3-beta** · Windows 10 / 11 (x64) · MIT / Apache-2.0 · Rust + `egui` + `wgpu`
 
-[Explore features](#features) · [Build locally](#build-locally) · [Architecture](#architecture) · [Documentation](#documentation)
+[Explore features](#features) · [Why native Rust](#why-we-rewrote-it-in-native-rust) · [Build locally](#build-locally) · [Architecture](#architecture) · [Documentation](#documentation)
 
 </div>
 
@@ -29,7 +26,7 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 ### Process Explorer
 
 - Browse a live, sortable table with name, PID, PPID, CPU, memory, and start time.
-- Search by name, PID, or executable path. Switch between a flat list and a tree view.
+- Search by name, PID, or executable path. Switch between a flat list and a tree view, or filter with quick filters.
 - Pause updates, refresh on demand, or choose a monitoring interval.
 - Open the details panel for a selected process. If it exits, its last observed details remain visible until you change the selection.
 - Hide sensitive values when sharing your screen.
@@ -42,7 +39,7 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 - Right-click a card for quick actions: make it the focus, expand or collapse resource groups, center it in view, or open **Why?**.
 - Select a card to show a small toolbar with **Focus**, **Expand** or **Collapse**, and **Why** actions.
 - Hover an edge to see its label and state. Click an edge to open **Why?**.
-- Expand resource groups to preview loaded modules, network endpoints, and hosted services. Inspect the full lists in the side panel.
+- Expand resource groups to preview loaded modules, network endpoints, and hosted services. Inspect the full lists in the virtualized side inspector.
 - Use **Outline** view for a keyboard- and screen-reader-friendly list of the same graph.
 - The whole app shares a dark and a light theme with blue focus accents, rounded cards, pill controls, mono labels, and a quiet dot grid in the graph.
 
@@ -53,7 +50,7 @@ Each relationship includes a status and a **Why?** panel with its source and lim
 
 ### Built for everyday use
 
-ProcessLens includes light, dark, and system themes, a built-in glossary, and configurable display preferences. It inspects processes read-only on your local machine (storing only local UI preferences in `settings.json`), with no accounts, telemetry, or background updater.
+ProcessLens includes light, dark, and system themes, transactional settings (`Save` / `Cancel` with live visual preview), a built-in glossary, and AccessKit accessibility support. It inspects processes read-only on your local machine (storing only local UI preferences in `%APPDATA%\app.processlens.desktop\settings.json`), with no accounts, telemetry, or background updater.
 
 See [SECURITY.md](SECURITY.md) for the project’s privacy and security details.
 
@@ -83,76 +80,51 @@ It isn’t tiny like a bare Win32 GDI utility—GPU-backed rendering through `wg
 
 ### Windows
 
-You’ll need Windows 10 22H2 or Windows 11 on x64, Rust stable with the MSVC toolchain, Visual Studio Build Tools with the C++ workload, Node.js 22 or newer, and Microsoft Edge WebView2 Runtime.
+You’ll need Windows 10 22H2 or Windows 11 on x64, Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools with the C++ workload (no Node.js or WebView2 Runtime required).
 
-From the repository root, install and check the frontend, then check the Rust workspace.
+From the repository root, run the workspace checks and build the release executable:
 
 ```powershell
-Set-Location ui
-npm ci
-npm run check
-npm test
-npm run build
-Set-Location ..
-
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo build -p processlens-native --release
 ```
 
-To build the desktop executable without an installer bundle, run the following after the frontend build.
+The standalone release executable is written to `target\release\processlens-native.exe` and opens directly as a Windows GUI app without a console window.
 
-```powershell
-Set-Location crates/app
-..\..\ui\node_modules\.bin\tauri.cmd build --no-bundle
-Set-Location ../..
-```
+### Cross-platform core checks
 
-The release executable is written to `target\release\processlens.exe`.
-
-### Cross-platform checks
-
-On Linux or macOS, you can check the Rust core and frontend with Rust stable, `rustfmt`, `clippy`, and Node.js 22 or newer.
+On Linux or macOS, you can check and test the platform-independent core crate with Rust stable, `rustfmt`, and `clippy`:
 
 ```sh
 cargo fmt --check
 cargo clippy -p processlens-core --all-targets -- -D warnings
 cargo test -p processlens-core
-
-cd ui
-npm ci
-npm run check
-npm test
-npm run build
 ```
 
 ## Architecture
 
-The Rust workspace separates domain logic, Windows integration, and the desktop shell. The Svelte frontend owns the interactive views and graph layout.
+The Cargo workspace is pure Rust and splits domain logic, Windows inspection, and the native desktop UI into three crates:
 
 ```mermaid
 flowchart LR
-    UI["Svelte + TypeScript<br/>Explorer and Process Graph"]
-    APP["Tauri desktop app<br/>Commands, settings, live updates"]
-    CORE["Rust core<br/>Models and relationships"]
-    WIN["Windows integration<br/>Native system data"]
-    UI <--> APP
-    APP --> CORE
-    APP --> WIN
+    NATIVE["crates/native<br/>egui / eframe / wgpu UI, sampler, settings"]
+    CORE["crates/core<br/>Models, layout, rules, diffs"]
+    WIN["crates/windows<br/>Read-only Win32/NT inspection"]
+    NATIVE --> CORE
+    NATIVE --> WIN
 ```
 
 | Location | Responsibility |
 | --- | --- |
-| [`crates/core`](crates/core/) | Platform-independent models, relationship rules, and snapshot differences |
-| [`crates/windows`](crates/windows/) | Native Windows integration |
-| [`crates/app`](crates/app/) | Tauri lifecycle, commands, sampling, and local settings |
-| [`ui`](ui/) | Svelte views, state stores, TypeScript graph layout, and frontend tests |
-
-The core builds a semantic graph model. The frontend’s [layout module](ui/src/lib/roadmap/layout.ts) turns it into consistent node positions and connections.
+| [`crates/core`](crates/core/) | Platform-independent models (`#![forbid(unsafe_code)]`), Explorer projections, deterministic graph layout, relationship rules, and snapshot diffs |
+| [`crates/windows`](crates/windows/) | Read-only Win32/NT `SystemInspector`, offline `WinVerifyTrust`, strict-provenance PE metadata parsing, and bounded LRU caches |
+| [`crates/native`](crates/native/) | Native `eframe`/`egui` + `wgpu` (DX12) desktop app, custom Process Graph canvas, reactive sampler, cancellable worker, and atomic local `settings.json` persistence |
 
 ### Performance snapshot
 
-See [Why we rewrote it in native Rust](#why-we-rewrote-it-in-native-rust) above and the [native vs. Tauri benchmark report](docs/benchmarks/native-egui-vs-tauri.md) for current `v0.1.3-beta` numbers (the historical Tauri baseline is kept in the [Phase 1.1 performance report](docs/phase1.1/PERFORMANCE_REPORT.md)).
+See [Why we rewrote it in native Rust](#why-we-rewrote-it-in-native-rust) above and the [native vs. Tauri benchmark report](docs/benchmarks/native-egui-vs-tauri.md) for current `v0.1.3-beta` measurements (the historical Tauri baseline is preserved in the [Phase 1.1 performance report](docs/phase1.1/PERFORMANCE_REPORT.md)).
 
 ## Keyboard shortcuts
 
@@ -161,7 +133,7 @@ See [Why we rewrote it in native Rust](#why-we-rewrote-it-in-native-rust) above 
 | `/` or `Ctrl+F` | Focus search |
 | `Ctrl+R` | Pause or resume live updates |
 | `Ctrl+Enter` | Open the graph for the selected process |
-| `Esc` | Clear the graph highlight, close the active panel, or return to Explorer |
+| `Esc` | Clear the graph highlight, close the active panel/modal, or return to Explorer |
 | `W` | Open the selected graph item’s **Why?** panel |
 | `?` | Show keyboard shortcuts |
 | `Arrow keys` or `Tab` | Navigate items |
@@ -173,10 +145,11 @@ See [Why we rewrote it in native Rust](#why-we-rewrote-it-in-native-rust) above 
 
 ## Known limitations
 
+- **Beta release (`v0.1.3-beta`)**: First release of the native Rust engine; please report rendering, input, or GPU adapter issues.
 - Windows limits access to some processes in a standard-user session. Fields may appear as **Not visible**.
 - Parent information is reported by Windows and may be incomplete. The graph labels inferred links and explains the reason.
 - Monitoring uses periodic snapshots from the time the app starts. Very short-lived processes can appear and exit between samples.
-- Signature checks cover embedded signatures in v0.1.3-beta. Catalog signatures are outside this release’s scope.
+- Signature checks cover embedded Authenticode signatures in `v0.1.3-beta`. Catalog signatures are outside this release’s scope.
 - CPU percentages use total logical processor capacity and may differ from Task Manager’s display.
 
 The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
@@ -185,45 +158,33 @@ The [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) has more detail.
 
 | Release | Status | Highlights |
 | --- | --- | --- |
-| **v0.1.3-beta** | Current | Native Rust (`egui` / `wgpu`) engine rewrite |
-| **v0.1.2** | Previous | Process Graph relationship highlighting |
+| **v0.1.3-beta** | Current | Standalone native Rust (`egui` / `wgpu`) engine rewrite and Windows PE metadata hardening |
+| **v0.1.2** | Previous | Process Graph relationship highlighting (final Tauri/Svelte release, archived in `ProcessLens-Legacy`) |
 | **v0.1.1** | Previous | Graph controls and app-wide theme refresh |
 | **v0.2** | Planned | Filters, command palette, expanded process details, export, and sparklines |
 | **v0.3** | Planned | Session timeline and additional opt-in capabilities |
 
 Plans may change as the project develops.
 
-## Subdirectories & System Boundaries
-
-- `crates`: [./crates/README.md](./crates/README.md) - Rust Cargo workspace grouping `crates/app` (Tauri 2 shell, 10 IPC commands, sampler thread, LRU cache, `settings.json`), `crates/core` (`#![forbid(unsafe_code)]` domain models, diffs, relationship rules, `build_roadmap`), and `crates/windows` (read-only Win32/NT `SystemInspector`, offline `WinVerifyTrust`, bounded LRU caches).
-- `ui`: [./ui/README.md](./ui/README.md) - Svelte 5 + TypeScript + Vite frontend (`processlens-ui` v`0.1.2`) containing Explorer, HTML+SVG Process Graph, Outline view, `Why?` panel, settings/shortcuts/glossary overlays, reactive stores, and Tauri IPC wrappers with browser mock fallback.
-
 ## Global Invariants
 
-- **No `unsafe` in domain core** — `[crates/core/src/lib.rs:#![forbid(unsafe_code)]]` keeps OS calls, threads, and I/O out of `processlens-core` (depends only on `serde` and `thiserror`).
-- **Explicit unavailability & composite identity** — `[crates/core/src/availability.rs:Field<T>]` represents missing values as `Field::Unavailable(UnavailableReason)` rather than silent defaults; `[crates/core/src/identity.rs:ProcessKey::id]` and `[ui/src/lib/types.ts:processKeyId]` both format keys as `{pid}:{creationTimeMs ?? 'unknown'}`.
-- **Read-only handle rights & offline signatures** — `[crates/windows/src/handle.rs:open_process_checked]` sets `bInheritHandle = false` and exposes only `PROCESS_QUERY_LIMITED_INFORMATION` and `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`; `[crates/windows/src/lib.rs:WindowsInspector::verify_signature]` never accepts caller-supplied file paths; `[crates/windows/src/signature.rs:WTD_CACHE_ONLY_URL_RETRIEVAL]` enforces offline-only `WinVerifyTrust` with `WTD_UI_NONE` and `WTD_REVOCATION_CHECK_NONE`.
-- **Zero polling on baseline tick** — `[crates/windows/src/lib.rs:WindowsInspector::sample_processes]` performs no enrichment calls (`cmdline`, `token`, `modules`, `network`, `services`, `signature`); `[crates/app/src/state.rs:sampler_loop]` blocks on a condvar while paused or when `interval_ms` is `None`.
-- **Strict desktop security boundary** — `[crates/app/build.rs:main]` and `[crates/app/capabilities/default.json:permissions]` enforce an exact 10-command allowlist scoped to window `"main"` with zero core/plugin permissions; `[crates/app/tauri.conf.json:app.withGlobalTauri]` is `false`, and `security.csp` restricts connections to `ipc:` and `http://ipc.localhost`.
-- **Validated & bounded state** — `[crates/app/src/dto.rs:validate_refresh_interval]` bounds intervals to `500..=60_000` ms and `ancestor_depth` to `3..=10`; `[crates/core/src/roadmap.rs:RoadmapOptions::sanitized]` clamps `ancestor_depth` to `1..=32` and `max_children` to `1..=24`; `[crates/app/src/roadmap_service.rs:ROADMAP_LRU_CAP]` caps cached graphs at `10`; `[crates/windows/src/lib.rs:FILE_CACHE_CAPACITY]` and `DETAIL_CACHE_CAPACITY` cap caches at `2_000` and `512`.
-
-## Global Side Effects
-
-- **Background sampling & IPC streaming** — `[crates/app/src/main.rs:main]` spawns and joins the single `"processlens-sampler"` thread on app start/exit, streaming `TickDiffDto` payloads over `tauri::ipc::Channel` (`[crates/app/src/state.rs:sampler_loop]`).
-- **Read-only OS inspection** — `[crates/windows/src/lib.rs:WindowsInspector]` invokes read-only Win32/NT APIs (`CreateToolhelp32Snapshot`, `OpenProcess`, `GetProcessTimes`, `QueryFullProcessImageNameW`, `GetProcessMemoryInfo`, `NtQueryInformationProcess` class 60 when `class60` is enabled, `EnumProcessModulesEx`, `GetExtendedTcpTable`/`GetExtendedUdpTable`, `EnumServicesStatusExW`/`QueryServiceConfigW`, `WinVerifyTrust`, `GetFileVersionInfoW`, `OpenProcessToken`/`LookupAccountSidW`).
-- **Local settings persistence** — `[crates/app/src/settings.rs:save_to_path]` and `reset_at_path` atomically write or delete `<app_config_dir>/settings.json` (fallback `<temp_dir>/processlens/settings.json`).
-- **Browser/DOM state** — `[ui/src/lib/stores/settings.svelte.ts:applyDomAttributes]` updates `document.documentElement.dataset.{theme,density,reducedMotion}`; `[ui/src/components/ExplorerDetails.svelte:copyValue]` and `ProcessGraphInspector.svelte:copyValue` write raw values to `navigator.clipboard`; `[ui/src/lib/ipc.ts:subscribeTicks]` falls back to `window.setInterval` with in-memory `mockData.ts` outside Tauri.
+- **No `unsafe` in domain core** — `crates/core/src/lib.rs` (`#![forbid(unsafe_code)]`) keeps OS calls, threads, and I/O out of `processlens-core`.
+- **Explicit unavailability & composite identity** — `Field<T>` represents missing values as `Field::Unavailable(UnavailableReason)` rather than silent defaults; `ProcessKey::id` formats composite keys as `{pid}:{creationTimeMs ?? 'unknown'}` to prevent PID-reuse confusion.
+- **Read-only handle rights & offline signatures** — `crates/windows` opens processes read-only (`bInheritHandle = false`, limited query rights), verifies signatures offline-only (`WTD_CACHE_ONLY_URL_RETRIEVAL`, `WTD_UI_NONE`, `WTD_REVOCATION_CHECK_NONE`), and validates PE version-resource bounds before reading.
+- **Zero polling on baseline tick & zero idle repaints** — `WindowsInspector::sample_processes` performs no heavy enrichment calls during periodic ticks, and when paused the sampler blocks with `0.000%` steady-state CPU and `0` repaints/s.
+- **Atomic local settings** — `crates/native/src/persistence.rs` writes `%APPDATA%\app.processlens.desktop\settings.json` atomically (`ReplaceFileW` / `MoveFileExW`) and stays schema-compatible with `v0.1.2`.
 
 ## System Verification
 
-- Run (Rust workspace): `cargo test --workspace`
-- Run (Rust formatting & lints): `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`
-- Run (UI checks, tests & build, in `ui/`): `npm run check && npm test && npm run build`
+- Run all Rust tests: `cargo test --workspace`
+- Run formatting & lints: `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+- Build native release binary: `cargo build -p processlens-native --release`
 
 ## Documentation
 
 Start with the material that fits what you’re looking for.
 
+- [Native vs. Tauri benchmark report](docs/benchmarks/native-egui-vs-tauri.md) and [native parity checklist](docs/benchmarks/native-parity-checklist.md)
 - [Project overview](docs/phase0/PROJECT_OVERVIEW.md) and [product requirements](docs/phase0/PRODUCT_REQUIREMENTS.md)
 - [Architecture decisions](docs/phase0.1/DECISION_CHANGELOG.md) and [revised architecture](docs/phase0.1/REVISED_ARCHITECTURE.md)
 - [Phase 1.1 report](docs/phase1.1/PHASE1.1_FINAL_REPORT.md) and [performance report](docs/phase1.1/PERFORMANCE_REPORT.md)
