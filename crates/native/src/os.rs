@@ -62,6 +62,20 @@ pub fn resolve_settings_path() -> PathBuf {
     }
 }
 
+/// Returns the primary monitor's logical work area `(width, height)` in device-independent px.
+///
+/// Accounts for taskbar reservation and system DPI scaling on Windows.
+pub fn primary_work_area_logical() -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        windows_impl::primary_work_area_logical()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Detects whether the OS prefers dark mode for apps.
 pub fn detect_system_dark_mode() -> bool {
     #[cfg(windows)]
@@ -219,15 +233,17 @@ pub fn copy_with_feedback(
 mod windows_impl {
     use std::path::PathBuf;
 
-    use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, SYSTEMTIME};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, RECT, SYSTEMTIME};
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::Shell::{
         FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW,
     };
     use windows::core::w;
 
@@ -242,6 +258,26 @@ mod windows_impl {
         let path = unsafe { raw.to_string() }.ok().map(PathBuf::from);
         unsafe { CoTaskMemFree(Some(raw.0.cast())) };
         path
+    }
+
+    pub(super) fn primary_work_area_logical() -> Option<(f32, f32)> {
+        let mut rect = RECT::default();
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut rect as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let dpi = unsafe { GetDpiForSystem() };
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let w = (rect.right - rect.left) as f32 / scale;
+        let h = (rect.bottom - rect.top) as f32 / scale;
+        (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
     }
 
     pub(super) fn detect_system_dark_mode() -> bool {

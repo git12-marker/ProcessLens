@@ -23,7 +23,7 @@ Platform-independent Rust domain library (`processlens-core`) with zero OS calls
 ## Invariants
 - `[lib.rs:#![forbid(unsafe_code)]]` Zero `unsafe` code is permitted anywhere in `processlens-core`.
 - `[availability.rs:Field<T>]` Unavailable values are represented explicitly as `Field::Unavailable(UnavailableReason)` rather than `0`, empty strings, or silent defaults.
-- `[availability.rs:UnavailableReason::plain_text]` / `[glossary.rs:GLOSSARY_ENTRIES]` / `[roadmap.rs:build_roadmap]` / `[lib.rs]` In-app version strings align on `"v0.1.3-beta.3"`.
+- `[availability.rs:UnavailableReason::plain_text]` / `[glossary.rs:GLOSSARY_ENTRIES]` / `[roadmap.rs:build_roadmap]` / `[lib.rs]` In-app version strings align on `"v0.1.3"`.
 - `[identity.rs:ProcessKey::id]` Formats verified keys as `"{pid}:{ts}"` and unverified keys (`creation_time_ms == None`) as `"{pid}:unknown"`; `creation_time_ms` and `ProcessRecord::identity_verified` use `#[serde(default)]`.
 - `[identity.rs:diff_rows]` Keys rows by `key.id()`. Emits unverified keys whose `name` or `ppid` changed as `removed` + `added`. Applies `CPU_DELTA_DEADBAND` (`0.05`, NaN-safe) and `MEMORY_DELTA_DEADBAND_BYTES` (`4_096`); `topology_changed` takes precedence over `metrics_updated`. Outputs are deterministically sorted.
 - `[identity.rs:cpu_percent]` Returns `None` when `delta_wall_ms <= 0` or `logical_cpus == 0`; clamps percentage to `[0.0, 100.0]`.

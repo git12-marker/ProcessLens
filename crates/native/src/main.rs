@@ -119,12 +119,36 @@ fn select_adapter(
     }
 }
 
+/// Computes `(inner_size, min_inner_size)` clamped to the logical primary work area.
+pub fn effective_window_sizes(work_area_logical: Option<(f32, f32)>) -> ([f32; 2], [f32; 2]) {
+    let Some((w, h)) = work_area_logical else {
+        return ([DEFAULT_WIDTH, DEFAULT_HEIGHT], [MIN_WIDTH, MIN_HEIGHT]);
+    };
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return ([DEFAULT_WIDTH, DEFAULT_HEIGHT], [MIN_WIDTH, MIN_HEIGHT]);
+    }
+    let min_w = MIN_WIDTH.min((w - 16.0).max(760.0));
+    let min_h = MIN_HEIGHT.min((h - 32.0).max(480.0));
+    let init_w = DEFAULT_WIDTH.min((w - 16.0).max(min_w));
+    let init_h = DEFAULT_HEIGHT.min((h - 48.0).max(min_h));
+    ([init_w, init_h], [min_w, min_h])
+}
+
 /// Builds `eframe::NativeOptions` for the ProcessLens window (`1360x880`, min `1024x640`).
 ///
 /// When `use_warp` is `false`, only compatible hardware adapters are accepted so
 /// failures surface explicitly to [`run_with_adapter_fallback`]. When `use_warp`
 /// is `true`, only a software/CPU adapter (WARP on DX12) is accepted.
 pub fn build_native_options(use_warp: bool) -> eframe::NativeOptions {
+    build_native_options_for_work_area(use_warp, None)
+}
+
+/// Builds `eframe::NativeOptions` with window sizes clamped to `work_area_logical` when known.
+pub fn build_native_options_for_work_area(
+    use_warp: bool,
+    work_area_logical: Option<(f32, f32)>,
+) -> eframe::NativeOptions {
+    let (inner_size, min_inner_size) = effective_window_sizes(work_area_logical);
     let policy = adapter_request_config(use_warp);
     let mut create_new = WgpuSetupCreateNew::without_display_handle();
     create_new.instance_descriptor.backends = policy.backends;
@@ -157,8 +181,8 @@ pub fn build_native_options(use_warp: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_TITLE)
-            .with_inner_size([DEFAULT_WIDTH, DEFAULT_HEIGHT])
-            .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT])
+            .with_inner_size(inner_size)
+            .with_min_inner_size(min_inner_size)
             .with_icon(Arc::new(load_embedded_icon())),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
@@ -171,10 +195,11 @@ pub fn build_native_options(use_warp: bool) -> eframe::NativeOptions {
 pub struct CliArgs {
     pub mock_mode: bool,
     pub diagnostics: bool,
+    pub force_warp: bool,
     pub bench_exit_after: Option<Duration>,
 }
 
-/// Parses ProcessLens CLI flags (`--mock`, `--demo`, `--diagnostics`,
+/// Parses ProcessLens CLI flags (`--mock`, `--demo`, `--diagnostics`, `--warp`,
 /// `--bench-exit-after <secs>` / `--bench-exit-after=<secs>`).
 pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> CliArgs {
     let mut parsed = CliArgs::default();
@@ -183,6 +208,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = String>) -> CliArgs {
         match arg.as_str() {
             "--mock" | "--demo" => parsed.mock_mode = true,
             "--diagnostics" => parsed.diagnostics = true,
+            "--warp" => parsed.force_warp = true,
             "--bench-exit-after" => {
                 if let Some(val) = iter.next() {
                     parsed.bench_exit_after = parse_bench_secs(&val);
@@ -223,9 +249,38 @@ fn main() -> eframe::Result {
     let settings_path = os::resolve_settings_path();
     let settings = persistence::load_from_path(&settings_path);
 
+    let work_area = os::primary_work_area_logical();
+    if cli.force_warp {
+        let options = build_native_options_for_work_area(true, work_area);
+        let settings_clone = settings.clone();
+        let settings_path_clone = settings_path.clone();
+        let cli_clone = cli.clone();
+        return eframe::run_native(
+            APP_TITLE,
+            options,
+            Box::new(move |cc| {
+                let adapter_label = cc.wgpu_render_state.as_ref().map(|rs| {
+                    let info = rs.adapter.get_info();
+                    format!("{} ({:?}/{:?})", info.name, info.backend, info.device_type)
+                });
+                Ok(Box::new(ProcessLensApp::new(
+                    create_inspector(cli_clone.mock_mode),
+                    true,
+                    adapter_label,
+                    process_started_at,
+                    settings_clone,
+                    settings_path_clone,
+                    cli_clone,
+                    cc.egui_ctx.clone(),
+                )))
+            }),
+        );
+    }
+
     let (result, _attempts) = run_with_adapter_fallback(
         |policy| {
-            let options = build_native_options(policy.force_fallback_adapter);
+            let options =
+                build_native_options_for_work_area(policy.force_fallback_adapter, work_area);
             let settings_clone = settings.clone();
             let settings_path_clone = settings_path.clone();
             let cli_clone = cli.clone();
@@ -424,5 +479,29 @@ mod tests {
 
         let missing = parse_cli_args(["--bench-exit-after".to_string()]);
         assert_eq!(missing.bench_exit_after, None);
+
+        let warp = parse_cli_args(["--warp".to_string(), "--diagnostics".to_string()]);
+        assert!(warp.force_warp);
+        assert!(warp.diagnostics);
+    }
+
+    #[test]
+    fn effective_window_sizes_clamp_for_high_dpi_work_areas() {
+        // 1920x1080 @ 100% (~1920x1040 work area) -> defaults unchanged.
+        assert_eq!(
+            effective_window_sizes(Some((1920.0, 1040.0))),
+            ([1360.0, 880.0], [1024.0, 640.0])
+        );
+        // 1920x1080 @ 150% (~1280x693 logical work area) -> fits inside work area.
+        let (init_150, min_150) = effective_window_sizes(Some((1280.0, 693.0)));
+        assert!(init_150[0] <= 1280.0 && init_150[1] <= 693.0);
+        assert!(min_150[0] <= 1280.0 && min_150[1] <= 693.0);
+        assert_eq!(min_150, [1024.0, 640.0]);
+        // 1920x1080 @ 200% (~960x520 logical work area) -> both min and initial fit cleanly.
+        let (init_200, min_200) = effective_window_sizes(Some((960.0, 520.0)));
+        assert!(min_200[0] <= 960.0 && min_200[1] <= 520.0);
+        assert!(init_200[0] <= 960.0 && init_200[1] <= 520.0);
+        assert_eq!(min_200, [944.0, 488.0]);
+        assert_eq!(init_200, [944.0, 488.0]);
     }
 }

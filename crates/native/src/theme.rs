@@ -1,5 +1,6 @@
 //! React Flow-inspired design tokens, static Windows font loader, brand logo, and UI primitives.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
@@ -13,27 +14,34 @@ const BRAND_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 const UNICODE_FALLBACK_LOADED_KEY: &str = "processlens_unicode_fallback_loaded";
 const BRAND_TEXTURE_KEY: &str = "processlens_brand_texture";
 
-/// Static sans-serif font candidates on Windows (never `SegUIVar.ttf` so weights stay crisp).
-const SANS_FONT_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\segoeui.ttf",
-    r"C:\Windows\Fonts\seguisb.ttf",
-    r"C:\Windows\Fonts\segoeuib.ttf",
+/// Static sans-serif font filenames under `%SystemRoot%\Fonts` (never `SegUIVar.ttf`).
+const SANS_FONT_FILES: &[&str] = &["segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"];
+
+/// Static monospace font filenames under `%SystemRoot%\Fonts`.
+const MONO_FONT_FILES: &[&str] = &["CascadiaMono.ttf", "consola.ttf"];
+
+/// Lazy Unicode/CJK/symbol fallback font filenames loaded only when non-ASCII glyphs appear.
+const UNICODE_FALLBACK_FILES: &[(&str, &str)] = &[
+    ("msyh", "msyh.ttc"),
+    ("yugoth", "YuGothR.ttc"),
+    ("malgun", "malgun.ttf"),
+    ("seguisym", "seguisym.ttf"),
+    ("seguiemj", "seguiemj.ttf"),
 ];
 
-/// Static monospace font candidates on Windows.
-const MONO_FONT_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\CascadiaMono.ttf",
-    r"C:\Windows\Fonts\consola.ttf",
-];
+fn windows_fonts_dir_from(system_root: Option<&std::ffi::OsStr>) -> PathBuf {
+    system_root
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
 
-/// Lazy Unicode/CJK/symbol fallback fonts loaded only when non-ASCII glyphs appear.
-const UNICODE_FALLBACK_CANDIDATES: &[(&str, &str)] = &[
-    ("msyh", r"C:\Windows\Fonts\msyh.ttc"),
-    ("yugoth", r"C:\Windows\Fonts\YuGothR.ttc"),
-    ("malgun", r"C:\Windows\Fonts\malgun.ttf"),
-    ("seguisym", r"C:\Windows\Fonts\seguisym.ttf"),
-    ("seguiemj", r"C:\Windows\Fonts\seguiemj.ttf"),
-];
+/// Resolves the Windows Fonts directory from `%SystemRoot%`/`%WINDIR%`, defaulting to `C:\Windows\Fonts`.
+pub fn windows_fonts_dir() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"));
+    windows_fonts_dir_from(root.as_deref())
+}
 
 /// Complete token palette and layout metrics mirrored 1:1 from `ui/src/styles/tokens.css`.
 #[derive(Debug, Clone, PartialEq)]
@@ -416,8 +424,17 @@ pub fn apply_theme(ctx: &egui::Context, tokens: &ThemeTokens, density: DensitySe
 /// Returns ordered static Windows font paths `(sans_candidates, mono_candidates)`.
 ///
 /// Never includes `SegUIVar.ttf` so `egui`/`ab_glyph` render crisp static weights.
-pub fn resolve_font_candidates() -> (Vec<&'static str>, Vec<&'static str>) {
-    (SANS_FONT_CANDIDATES.to_vec(), MONO_FONT_CANDIDATES.to_vec())
+pub fn resolve_font_candidates() -> (Vec<String>, Vec<String>) {
+    let dir = windows_fonts_dir();
+    let sans = SANS_FONT_FILES
+        .iter()
+        .map(|f| dir.join(f).to_string_lossy().into_owned())
+        .collect();
+    let mono = MONO_FONT_FILES
+        .iter()
+        .map(|f| dir.join(f).to_string_lossy().into_owned())
+        .collect();
+    (sans, mono)
 }
 
 /// Loads static Windows UI and monospace fonts into `egui` if present on disk.
@@ -428,7 +445,7 @@ pub fn load_windows_fonts(ctx: &egui::Context) {
     let (sans_candidates, mono_candidates) = resolve_font_candidates();
 
     let mut loaded_sans: Vec<String> = Vec::new();
-    for path in sans_candidates {
+    for path in &sans_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let key = if path.ends_with("segoeuib.ttf") {
                 "segoeui_bold".to_string()
@@ -487,7 +504,7 @@ pub fn load_windows_fonts(ctx: &egui::Context) {
         .insert(FontFamily::Name("bold".into()), bold_chain);
 
     let mut loaded_mono: Vec<String> = Vec::new();
-    for path in mono_candidates {
+    for path in &mono_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let key = if path.ends_with("CascadiaMono.ttf") {
                 "cascadia_mono".to_string()
@@ -556,8 +573,10 @@ pub fn ensure_unicode_fallback(ctx: &egui::Context, text: &str) {
     ctx.data_mut(|d| d.insert_temp(id, true));
 
     let families = unicode_fallback_families();
-    for &(name, path) in UNICODE_FALLBACK_CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
+    let fonts_dir = windows_fonts_dir();
+    for &(name, filename) in UNICODE_FALLBACK_FILES {
+        let path = fonts_dir.join(filename);
+        if let Ok(bytes) = std::fs::read(&path) {
             ctx.add_font(FontInsert {
                 name: format!("fallback_{name}"),
                 data: FontData::from_owned(bytes),
@@ -925,6 +944,16 @@ mod tests {
     }
 
     #[test]
+    fn windows_fonts_dir_respects_custom_system_root_and_fallback() {
+        let custom = windows_fonts_dir_from(Some(std::ffi::OsStr::new(r"D:\WinCustom")));
+        assert_eq!(custom, PathBuf::from(r"D:\WinCustom").join("Fonts"));
+        let fallback = windows_fonts_dir_from(None);
+        assert_eq!(fallback, PathBuf::from(r"C:\Windows").join("Fonts"));
+        let empty = windows_fonts_dir_from(Some(std::ffi::OsStr::new("")));
+        assert_eq!(empty, PathBuf::from(r"C:\Windows").join("Fonts"));
+    }
+
+    #[test]
     fn apply_theme_disables_keyboard_zoom_and_sets_visuals() {
         let ctx = egui::Context::default();
         let dark = tokens_for(true);
@@ -1006,9 +1035,10 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
 
-        let has_any_font_on_disk = UNICODE_FALLBACK_CANDIDATES
+        let fonts_dir = windows_fonts_dir();
+        let has_any_font_on_disk = UNICODE_FALLBACK_FILES
             .iter()
-            .any(|&(_, path)| std::path::Path::new(path).exists());
+            .any(|&(_, filename)| fonts_dir.join(filename).exists());
         if has_any_font_on_disk {
             let prop_has_fallback = ctx.fonts(|f| {
                 f.definitions()

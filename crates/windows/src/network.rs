@@ -289,3 +289,31 @@ fn read_udp6(pid: u32) -> Result<Vec<NetworkEndpoint>, UnavailableReason> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_network_byte_order_ports_and_ipv4_addresses() {
+        assert_eq!(port_from_dw(u32::from(80u16.to_be())), 80);
+        assert_eq!(port_from_dw(u32::from(443u16.to_be())), 443);
+        assert_eq!(port_from_dw(0), 0);
+        assert_eq!(port_from_dw(0xFFFF_0000 | u32::from(8080u16.to_be())), 8080);
+
+        let loopback_dw = u32::from_ne_bytes([127, 0, 0, 1]);
+        assert_eq!(ipv4_from_dw(loopback_dw), "127.0.0.1");
+        assert_eq!(ipv4_from_dw(0), "0.0.0.0");
+    }
+
+    #[test]
+    fn maps_all_documented_tcp_states_and_unknown() {
+        assert_eq!(tcp_state_name(1), "CLOSED");
+        assert_eq!(tcp_state_name(2), "LISTEN");
+        assert_eq!(tcp_state_name(5), "ESTABLISHED");
+        assert_eq!(tcp_state_name(8), "CLOSE_WAIT");
+        assert_eq!(tcp_state_name(11), "TIME_WAIT");
+        assert_eq!(tcp_state_name(12), "DELETE_TCB");
+        assert_eq!(tcp_state_name(99), "UNKNOWN(99)");
+    }
+}

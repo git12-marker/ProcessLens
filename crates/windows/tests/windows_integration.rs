@@ -255,3 +255,38 @@ fn stale_process_key_with_mismatched_creation_time_is_rejected() {
         EnrichmentCallCounts::default()
     );
 }
+
+#[test]
+fn concurrent_sampling_and_quick_detail_complete_without_deadlock() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let inspector = Arc::new(WindowsInspector::new());
+    let records = inspector
+        .sample_processes()
+        .expect("baseline sample_processes should succeed");
+    let self_pid = std::process::id();
+    let self_key = records
+        .iter()
+        .find(|r| r.pid() == self_pid)
+        .expect("self record")
+        .key;
+
+    let sampler_insp = Arc::clone(&inspector);
+    let handle = thread::spawn(move || {
+        for _ in 0..8 {
+            let snap = sampler_insp
+                .sample_processes()
+                .expect("concurrent sample_processes");
+            assert!(!snap.is_empty());
+        }
+    });
+
+    for _ in 0..16 {
+        let detail = inspector.quick_detail(&self_key);
+        assert_eq!(detail.key, self_key);
+        assert!(matches!(detail.working_set_bytes, Field::Available(n) if n > 0));
+    }
+
+    handle.join().expect("sampler thread must not panic");
+}

@@ -19,6 +19,7 @@ pub fn render_status_bar(
     sampled_at_ms: Option<TimestampMs>,
     is_elevated: bool,
     hide_sensitive: bool,
+    settings_save_error: Option<&str>,
 ) -> bool {
     let mut toggle_sensitive = false;
     let bar_rect = ui.available_rect_before_wrap();
@@ -87,6 +88,17 @@ pub fn render_status_bar(
             annotate_toggle_button(&resp, label, hide_sensitive);
             if resp.clicked() {
                 toggle_sensitive = true;
+            }
+            if let Some(err) = settings_save_error {
+                status_sep(ui, tokens);
+                let _ = pill_badge(
+                    ui,
+                    tokens,
+                    BadgeTone::Danger,
+                    Some(IconName::Alert),
+                    "Settings not saved",
+                )
+                .on_hover_text(err);
             }
         });
     });

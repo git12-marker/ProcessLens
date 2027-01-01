@@ -32,6 +32,9 @@ pub enum CopiedField {
     CommandLine,
 }
 
+/// Hard upper bound on cached per-process signature states retained in memory.
+pub const MAX_SIGNATURE_STATES: usize = 512;
+
 /// Offline Authenticode signature verification state for a single [`ProcessKey`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignatureState {
@@ -210,6 +213,33 @@ impl SelectionState {
             }
         }
         (self.selected_key == Some(key)).then(|| "Signature check completed.".to_string())
+    }
+
+    /// Prunes exited signature states while keeping live keys, active selection, and `keep_extra`.
+    ///
+    /// Also enforces [`MAX_SIGNATURE_STATES`] by dropping non-loading, unpinned entries.
+    pub fn retain_keys(
+        &mut self,
+        live_keys: &std::collections::BTreeSet<ProcessKey>,
+        keep_extra: &[ProcessKey],
+    ) {
+        let selected = self.selected_key;
+        self.signatures.retain(|k, st| {
+            st.loading || Some(*k) == selected || keep_extra.contains(k) || live_keys.contains(k)
+        });
+        if self.signatures.len() > MAX_SIGNATURE_STATES {
+            let excess = self.signatures.len() - MAX_SIGNATURE_STATES;
+            let to_drop: Vec<ProcessKey> = self
+                .signatures
+                .iter()
+                .filter(|(k, st)| !st.loading && Some(**k) != selected && !keep_extra.contains(*k))
+                .take(excess)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in to_drop {
+                self.signatures.remove(&key);
+            }
+        }
     }
 
     /// Returns the signature state for the currently selected key, if any.

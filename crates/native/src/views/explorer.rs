@@ -2340,7 +2340,11 @@ mod tests {
 
     #[test]
     fn toolbar_controls_have_non_overlapping_positive_rects_at_1024_and_1360() {
-        for (width, height) in [(1024.0_f32, 640.0_f32), (1360.0_f32, 880.0_f32)] {
+        for (width, height) in [
+            (960.0_f32, 520.0_f32),
+            (1024.0_f32, 640.0_f32),
+            (1360.0_f32, 880.0_f32),
+        ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let tokens = tokens_for(true);

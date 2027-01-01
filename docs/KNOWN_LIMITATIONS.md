@@ -1,6 +1,6 @@
 # Known Limitations
 
-This document describes the current architectural and platform limits of **ProcessLens v0.1.3-beta.3** (native Rust desktop app using `egui`, `eframe`, and `wgpu`).
+This document describes the current architectural and platform limits of **ProcessLens v0.1.3** (native Rust desktop app using `egui`, `eframe`, and `wgpu`).
 
 ## 1. Read-only, offline scope
 
@@ -13,6 +13,7 @@ This document describes the current architectural and platform limits of **Proce
 - **Access limits (`AccessDenied` / `Not visible`).** In a standard (non-elevated) Windows session, protected processes and processes owned by other users or elevated sessions typically deny `PROCESS_QUERY_LIMITED_INFORMATION`. When unavailable, fields display explicitly as **Not visible** instead of fabricated defaults.
 - **Unverified identity keys (`pid:unknown`).** When a process's creation time cannot be read, identity falls back to `pid:unknown`. PID reuse cannot be reliably detected for inaccessible processes, and links involving them are classified as **Inferred** (`TimestampsUnavailable`) rather than **Reported by Windows**.
 - **Protected processes.** Windows security boundaries block inspection of command lines, modules, or memory for Protected Processes Light (PPL) and core OS processes even when running elevated.
+- **Older Windows 10 builds (`< 19041`).** When `PROCESS_MEMORY_COUNTERS_EX2` is unavailable, Private Working Set reports **Not supported on this system** while Working Set and Commit remain available.
 
 ## 3. Periodic sampling and point-in-time metrics
 
@@ -26,8 +27,8 @@ This document describes the current architectural and platform limits of **Proce
 - **Reported PPID is not cryptographic proof of creation.** Windows records a parent PID that a process creator can spoof or that can point to a reused PID after the original parent exits. ProcessLens shows **Reported by Windows** when timestamps corroborate the link and **Inferred** otherwise.
 - **`1000 ms` timestamp tolerance.** Processes created within `1000 ms` of their reported parent are classified as **Inferred** (`TimestampsTooClose`) even when the relationship is real, because coarse or near-simultaneous timestamps cannot rule out reuse.
 - **PID reuse detection.** If a reported parent's creation time is more than `1000 ms` newer than the child's, the link is rejected as `PidReused`.
-- **Offline embedded-only signature checks.** Authenticode verification checks only embedded signatures against locally cached certificates. Catalog signatures and online revocation/timestamp checks are not performed in `v0.1.3-beta.3`.
-- **Uncollected runtime activity.** File handles, live file/registry activity, and process command lines (unless enabled via the opt-in Windows crate feature) are not collected in `v0.1.3-beta.3`.
+- **Offline embedded-only signature checks.** Authenticode verification checks only embedded signatures against locally cached certificates. Catalog signatures and online revocation/timestamp checks are not performed in `v0.1.3`.
+- **Uncollected runtime activity.** File handles, live file/registry activity, and process command lines (unless enabled via the opt-in Windows crate feature) are not collected in `v0.1.3`.
 
 ## 5. Process Graph readability caps
 

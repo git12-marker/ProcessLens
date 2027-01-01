@@ -75,6 +75,7 @@ pub struct ProcessLensApp {
     last_viewport_width: f32,
     sampled_at_ms: Option<TimestampMs>,
     last_error: Option<String>,
+    settings_save_error: Option<String>,
     needs_projection: bool,
     diagnostics_enabled: bool,
     first_frame_reported: bool,
@@ -176,6 +177,7 @@ impl ProcessLensApp {
             last_viewport_width: 1360.0,
             sampled_at_ms: None,
             last_error: None,
+            settings_save_error: None,
             needs_projection: false,
             diagnostics_enabled: cli.diagnostics,
             first_frame_reported: false,
@@ -185,6 +187,9 @@ impl ProcessLensApp {
             started_at: process_started_at,
         };
         app.consume_pending_snapshot(&egui_ctx);
+        if let Some(limit) = app.bench_exit_after {
+            egui_ctx.request_repaint_after(limit);
+        }
         app
     }
 
@@ -305,6 +310,7 @@ impl ProcessLensApp {
                     .map(|tx| tx.baseline)
                     .unwrap_or_else(|| self.settings.clone());
                 self.apply_saved_settings(ctx, &baseline, saved);
+                self.settings_save_error = None;
                 self.announcer.announce("Settings saved.");
                 ctx.request_repaint();
                 Ok(())
@@ -919,6 +925,7 @@ impl ProcessLensApp {
                     self.sampled_at_ms,
                     self.backend.capabilities().is_elevated,
                     self.settings.hide_sensitive_values,
+                    self.settings_save_error.as_deref(),
                 );
                 self.announcer.render_live_region(ui);
                 toggled
@@ -1043,6 +1050,10 @@ impl ProcessLensApp {
             }
         }
 
+        self.tick_bench_exit(&ctx);
+    }
+
+    pub(crate) fn tick_bench_exit(&mut self, ctx: &egui::Context) {
         if let Some(limit) = self.bench_exit_after {
             let elapsed = self.started_at.elapsed();
             if elapsed >= limit {
@@ -1051,6 +1062,9 @@ impl ProcessLensApp {
                     self.exit_diagnostics_printed = true;
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // `ViewportCommand::Close` queues `ViewportEvent::Close` for the next
+                // pass; request a repaint so minimized/paused windows wake to exit.
+                ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(limit - elapsed);
             }
@@ -1068,6 +1082,23 @@ impl ProcessLensApp {
             if !update.diff.removed.is_empty() {
                 let removed_ids: Vec<String> =
                     update.diff.removed.iter().map(|r| r.id.clone()).collect();
+                for id in &removed_ids {
+                    if id != processlens_core::ORPHAN_GROUP_ID {
+                        self.explorer.collapsed_groups.remove(id);
+                    }
+                }
+                let live_keys: std::collections::BTreeSet<ProcessKey> =
+                    self.records_by_id.values().map(|r| r.key).collect();
+                let mut keep_extra: Vec<ProcessKey> = self
+                    .process_graph
+                    .breadcrumb
+                    .iter()
+                    .map(|b| b.key)
+                    .collect();
+                if let Some(fk) = self.process_graph.focus_key {
+                    keep_extra.push(fk);
+                }
+                self.selection.retain_keys(&live_keys, &keep_extra);
                 if let Some(msg) = self
                     .selection
                     .handle_process_removed(&removed_ids, update.sampled_at_ms)
@@ -1559,10 +1590,16 @@ impl ProcessLensApp {
     }
 
     fn persist_settings(&mut self) {
-        if let Err(err) = save_to_path(&self.settings_path, &self.settings) {
-            eprintln!("ProcessLens: failed to save settings: {err}");
-            self.announcer
-                .announce(format!("Could not save settings: {err}"));
+        match save_to_path(&self.settings_path, &self.settings) {
+            Ok(_) => {
+                self.settings_save_error = None;
+            }
+            Err(err) => {
+                eprintln!("ProcessLens: failed to save settings: {err}");
+                self.settings_save_error = Some(err.clone());
+                self.announcer
+                    .announce(format!("Could not save settings: {err}"));
+            }
         }
     }
 }
@@ -1578,6 +1615,10 @@ impl Drop for ProcessLensApp {
 }
 
 impl eframe::App for ProcessLensApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick_bench_exit(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
     }
@@ -3199,6 +3240,7 @@ mod tests {
             Arc::new(|| {}),
         );
         app.persist_settings();
+        assert!(app.settings_save_error.is_some());
         assert!(
             app.announcer
                 .last_message()
@@ -3206,6 +3248,83 @@ mod tests {
             "expected error announcement, got {:?}",
             app.announcer.last_message()
         );
+        // Recovery to a writable path clears the visible save error.
+        app.settings_path = dir.join("settings.json");
+        app.persist_settings();
+        assert!(app.settings_save_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_churn_keeps_signatures_collapsed_groups_and_history_bounded() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_phase1_soak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            AppSettings::default(),
+            dir.join("settings.json"),
+            CliArgs {
+                mock_mode: true,
+                ..CliArgs::default()
+            },
+            ctx,
+            Arc::new(|| {}),
+        );
+
+        app.explorer
+            .collapsed_groups
+            .insert(processlens_core::ORPHAN_GROUP_ID.to_string());
+        let pinned_key = ProcessKey {
+            pid: 9999,
+            creation_time_ms: Some(1_000),
+        };
+        app.selection.selected_key = Some(pinned_key);
+        app.selection.signatures.insert(
+            pinned_key,
+            crate::views::explorer_details::SignatureState::default(),
+        );
+
+        // Simulate 2,000 ephemeral processes churned through signature cache, collapsed groups, and graph history.
+        let mut live_keys = std::collections::BTreeSet::new();
+        for i in 0_u32..2_000 {
+            let k = ProcessKey {
+                pid: 20_000 + i,
+                creation_time_ms: Some(2_000 + i64::from(i)),
+            };
+            app.selection
+                .signatures
+                .insert(k, crate::views::explorer_details::SignatureState::default());
+            app.explorer.collapsed_groups.insert(k.id());
+            app.process_graph.open(k, format!("proc_{i}.exe"), true);
+            app.explorer.collapsed_groups.remove(&k.id());
+            if i % 100 == 0 {
+                app.selection.retain_keys(&live_keys, &[]);
+            }
+        }
+        live_keys.clear();
+        app.selection.retain_keys(&live_keys, &[]);
+
+        assert!(
+            app.selection.signatures.len() <= crate::views::explorer_details::MAX_SIGNATURE_STATES
+        );
+        assert!(app.selection.signatures.contains_key(&pinned_key));
+        assert!(
+            app.explorer
+                .collapsed_groups
+                .contains(processlens_core::ORPHAN_GROUP_ID)
+        );
+        assert_eq!(app.explorer.collapsed_groups.len(), 1);
+        assert!(app.process_graph.breadcrumb.len() <= crate::views::process_graph::MAX_HISTORY_LEN);
+        assert_eq!(
+            app.process_graph.breadcrumb.len(),
+            app.process_graph.back_stack.len() + 1
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3331,6 +3450,252 @@ mod tests {
             crate::persistence::load_from_path(&path).graph,
             processlens_core::GraphPreferences::default()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_dpi_scaled_viewports_render_explorer_graph_and_modals_without_overflow() {
+        let cases = [
+            ("125%", 1536.0_f32, 888.0_f32, 1.25_f32),
+            ("150%", 1280.0_f32, 688.0_f32, 1.5_f32),
+            ("200%", 960.0_f32, 520.0_f32, 2.0_f32),
+        ];
+
+        for (label, width, height, scale) in cases {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.set_pixels_per_point(scale);
+            let dir = std::env::temp_dir().join(format!(
+                "processlens_high_dpi_{}_{}",
+                std::process::id(),
+                label.trim_end_matches('%')
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let mut app = ProcessLensApp::new_with_wake(
+                Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+                false,
+                None,
+                Instant::now(),
+                AppSettings::default(),
+                dir.join("settings.json"),
+                CliArgs {
+                    mock_mode: true,
+                    ..CliArgs::default()
+                },
+                ctx.clone(),
+                Arc::new(|| {}),
+            );
+
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
+            let mut t = 0.0_f64;
+            let mut run_frame = |app: &mut ProcessLensApp, phase: &str| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ui| app.render_ui(ui),
+                );
+                out.textures_delta.clear();
+                t += 0.05;
+
+                for s in &out.shapes {
+                    if let egui::Shape::Text(text) = &s.shape
+                        && !text.galley.job.text.is_empty()
+                    {
+                        let raw = text.visual_bounding_rect();
+                        assert!(
+                            raw.left().is_finite()
+                                && raw.top().is_finite()
+                                && raw.right().is_finite()
+                                && raw.bottom().is_finite(),
+                            "[{label} {phase}] non-finite text rect for '{}': {raw:?}",
+                            text.galley.job.text
+                        );
+                        let visible = raw.intersect(s.clip_rect);
+                        if visible.is_positive() {
+                            assert!(
+                                visible.left() >= -1.0
+                                    && visible.top() >= -1.0
+                                    && visible.right() <= width + 1.0
+                                    && visible.bottom() <= height + 1.0,
+                                "[{label} {phase}] visible text '{}' rect {visible:?} escaped {width}x{height}",
+                                text.galley.job.text
+                            );
+                        }
+                    }
+                }
+                out
+            };
+
+            // 1. Explorer view
+            let _ = run_frame(&mut app, "explorer-warm");
+            let explorer_out = run_frame(&mut app, "explorer");
+            assert!(
+                explorer_out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(txt) if !txt.galley.job.text.is_empty()
+                )),
+                "[{label}] Explorer produced no rendered text"
+            );
+
+            // 2. Process Graph view with Inspector open
+            app.active_view = ActiveView::Roadmap;
+            app.process_graph.side_panel_open = true;
+            let _ = run_frame(&mut app, "graph-warm");
+            let graph_out = run_frame(&mut app, "graph");
+            assert!(
+                graph_out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(txt) if !txt.galley.job.text.is_empty()
+                )),
+                "[{label}] Process Graph produced no rendered text"
+            );
+
+            // 3. Settings modal (Save button must be visible and unclipped within viewport)
+            app.open_settings(&ctx);
+            let _ = run_frame(&mut app, "settings-warm");
+            let settings_out = run_frame(&mut app, "settings");
+            let save_rect = settings_out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.job.text == "Save" => {
+                        Some(txt.visual_bounding_rect().intersect(s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("[{label}] Settings Save button missing"));
+            assert!(
+                save_rect.is_positive()
+                    && save_rect.left() >= -1.0
+                    && save_rect.top() >= -1.0
+                    && save_rect.right() <= width + 1.0
+                    && save_rect.bottom() <= height + 1.0,
+                "[{label}] Settings Save rect {save_rect:?} escaped {width}x{height}"
+            );
+            app.cancel_settings(&ctx);
+
+            // 4. Shortcuts modal (Done button must be visible and unclipped within viewport)
+            app.open_shortcuts(&ctx);
+            let _ = run_frame(&mut app, "shortcuts-warm");
+            let shortcuts_out = run_frame(&mut app, "shortcuts");
+            let done_rect = shortcuts_out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.job.text == "Done" => {
+                        Some(txt.visual_bounding_rect().intersect(s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("[{label}] Shortcuts Done button missing"));
+            assert!(
+                done_rect.is_positive()
+                    && done_rect.left() >= -1.0
+                    && done_rect.top() >= -1.0
+                    && done_rect.right() <= width + 1.0
+                    && done_rect.bottom() <= height + 1.0,
+                "[{label}] Shortcuts Done rect {done_rect:?} escaped {width}x{height}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn bench_exit_after_triggers_in_logic_only_pass_when_minimized_or_paused() {
+        let ctx = egui::Context::default();
+        let delays = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let delays_cb = Arc::clone(&delays);
+        ctx.set_repaint_observer(move |info| {
+            delays_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(info.delay);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "processlens_bench_exit_logic_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            settings,
+            dir.join("settings.json"),
+            CliArgs {
+                mock_mode: true,
+                diagnostics: true,
+                bench_exit_after: Some(Duration::from_secs(5)),
+                ..CliArgs::default()
+            },
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        // Before deadline: logic-only pass schedules a delayed repaint and does not close.
+        delays.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let before = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            app.tick_bench_exit(ctx);
+        });
+        assert!(
+            before
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_none_or(|cmds| !cmds.contains(&egui::ViewportCommand::Close)),
+            "must not emit Close before bench deadline"
+        );
+        assert!(!app.exit_diagnostics_printed);
+        assert!(
+            delays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|d| *d > Duration::ZERO),
+            "expected a delayed repaint before bench deadline"
+        );
+
+        // After deadline: logic-only pass emits Close, marks exit diagnostics printed,
+        // and requests an immediate repaint so minimized/paused windows wake to consume Close.
+        app.started_at = Instant::now() - Duration::from_secs(6);
+        delays.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let after = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            app.tick_bench_exit(ctx);
+        });
+        assert!(
+            after
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::Close)),
+            "expected Close command in logic-only pass after deadline"
+        );
+        assert!(app.exit_diagnostics_printed);
+        assert!(
+            delays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|d| d.is_zero()),
+            "expected immediate repaint after emitting Close so paused/minimized windows wake"
+        );
+
+        // Repeating logic-only pass stays idempotent.
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            app.tick_bench_exit(ctx);
+        });
+        assert!(app.exit_diagnostics_printed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

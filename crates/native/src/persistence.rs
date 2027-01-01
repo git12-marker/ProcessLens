@@ -7,29 +7,109 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use processlens_core::AppSettings;
+use processlens_core::{
+    AppSettings, DensitySetting, GraphLayoutMode, GraphViewMode, MAX_ANCESTOR_DEPTH,
+    MAX_INSPECTOR_WIDTH_PX, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH, MIN_INSPECTOR_WIDTH_PX,
+    MIN_REFRESH_INTERVAL_MS, ThemeSetting,
+};
+use serde_json::Value;
 
 /// Canonical settings filename shared with ProcessLens v0.1.2.
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Loads settings from `path`, falling back to defaults without modifying disk.
+/// Parses `raw` JSON into [`AppSettings`], recovering each field independently.
 ///
-/// Missing, unreadable, corrupt, or out-of-range files all return
-/// [`AppSettings::default`] while leaving the file untouched on disk.
+/// Corrupt or non-object root JSON falls back to [`AppSettings::default`].
+/// Individual missing, mistyped, unknown-enum, or out-of-range fields fall back
+/// to their defaults without discarding valid sibling fields.
+pub fn recover_settings_from_json(raw: &str) -> AppSettings {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return AppSettings::default();
+    };
+
+    let mut out = AppSettings::default();
+
+    if let Some(v) = obj.get("theme")
+        && let Ok(theme) = serde_json::from_value::<ThemeSetting>(v.clone())
+    {
+        out.theme = theme;
+    }
+    if let Some(v) = obj.get("density")
+        && let Ok(density) = serde_json::from_value::<DensitySetting>(v.clone())
+    {
+        out.density = density;
+    }
+    if let Some(b) = obj.get("reduceMotion").and_then(Value::as_bool) {
+        out.reduce_motion = b;
+    }
+    if let Some(v) = obj.get("refreshIntervalMs") {
+        if v.is_null() {
+            out.refresh_interval_ms = None;
+        } else if let Ok(ms) = serde_json::from_value::<u32>(v.clone())
+            && (MIN_REFRESH_INTERVAL_MS..=MAX_REFRESH_INTERVAL_MS).contains(&ms)
+        {
+            out.refresh_interval_ms = Some(ms);
+        }
+    }
+    if let Some(b) = obj.get("startPaused").and_then(Value::as_bool) {
+        out.start_paused = b;
+    }
+    if let Some(v) = obj.get("ancestorDepth")
+        && let Ok(depth) = serde_json::from_value::<usize>(v.clone())
+        && (MIN_ANCESTOR_DEPTH..=MAX_ANCESTOR_DEPTH).contains(&depth)
+    {
+        out.ancestor_depth = depth;
+    }
+    if let Some(b) = obj.get("showExitedChildren").and_then(Value::as_bool) {
+        out.show_exited_children = b;
+    }
+    if let Some(b) = obj.get("hideSensitiveValues").and_then(Value::as_bool) {
+        out.hide_sensitive_values = b;
+    }
+    if let Some(Value::Object(gobj)) = obj.get("graph") {
+        if let Some(v) = gobj.get("layoutMode")
+            && let Ok(mode) = serde_json::from_value::<GraphLayoutMode>(v.clone())
+        {
+            out.graph.layout_mode = mode;
+        }
+        if let Some(v) = gobj.get("viewMode")
+            && let Ok(view) = serde_json::from_value::<GraphViewMode>(v.clone())
+        {
+            out.graph.view_mode = view;
+        }
+        if let Some(b) = gobj.get("showMinimap").and_then(Value::as_bool) {
+            out.graph.show_minimap = b;
+        }
+        if let Some(b) = gobj.get("inspectorOpen").and_then(Value::as_bool) {
+            out.graph.inspector_open = b;
+        }
+        if let Some(v) = gobj.get("inspectorWidthPx")
+            && let Ok(width) = serde_json::from_value::<u16>(v.clone())
+            && (MIN_INSPECTOR_WIDTH_PX..=MAX_INSPECTOR_WIDTH_PX).contains(&width)
+        {
+            out.graph.inspector_width_px = width;
+        }
+        if let Some(b) = gobj.get("hintDismissed").and_then(Value::as_bool) {
+            out.graph.hint_dismissed = b;
+        }
+    }
+
+    debug_assert!(out.validate().is_ok());
+    out
+}
+
+/// Loads settings from `path` with per-field recovery, without modifying disk.
+///
+/// Missing, unreadable, or corrupt files return [`AppSettings::default`].
+/// Individual invalid fields fall back to defaults while preserving valid
+/// sibling fields, leaving the file untouched on disk.
 pub fn load_from_path(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) else {
-        return AppSettings::default();
-    };
-    if parsed.validate().is_ok() {
-        parsed
-    } else {
-        AppSettings::default()
-    }
+    recover_settings_from_json(&raw)
 }
 
 /// Validates and atomically persists `settings` to `path`.
@@ -262,6 +342,185 @@ mod tests {
             reset_at_path(&path).expect("second reset"),
             AppSettings::default()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_graph_preferences_migration_and_bounds() {
+        let dir = unique_test_dir("graph_migration");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // Full beta.3 JSON with custom graph object round-trips cleanly.
+        let beta3 = r#"{
+  "theme": "light",
+  "density": "comfortable",
+  "reduceMotion": true,
+  "refreshIntervalMs": 2000,
+  "startPaused": false,
+  "ancestorDepth": 6,
+  "showExitedChildren": false,
+  "hideSensitiveValues": true,
+  "graph": {
+    "layoutMode": "crescent",
+    "viewMode": "outline",
+    "showMinimap": false,
+    "inspectorOpen": false,
+    "inspectorWidthPx": 460,
+    "hintDismissed": true
+  }
+}"#;
+        fs::write(&path, beta3).expect("write beta3 json");
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded.theme, ThemeSetting::Light);
+        assert_eq!(
+            loaded.graph.layout_mode,
+            processlens_core::GraphLayoutMode::Crescent
+        );
+        assert_eq!(
+            loaded.graph.view_mode,
+            processlens_core::GraphViewMode::Outline
+        );
+        assert!(!loaded.graph.show_minimap);
+        assert!(!loaded.graph.inspector_open);
+        assert_eq!(loaded.graph.inspector_width_px, 460);
+        assert!(loaded.graph.hint_dismissed);
+
+        // Partial graph object defaults remaining graph fields.
+        fs::write(&path, r#"{"graph":{"layoutMode":"crescent"}}"#).expect("write partial graph");
+        let partial = load_from_path(&path);
+        assert_eq!(
+            partial.graph.layout_mode,
+            processlens_core::GraphLayoutMode::Crescent
+        );
+        assert_eq!(
+            partial.graph.view_mode,
+            processlens_core::GraphViewMode::Canvas
+        );
+        assert!(partial.graph.show_minimap);
+        assert_eq!(
+            partial.graph.inspector_width_px,
+            processlens_core::DEFAULT_INSPECTOR_WIDTH_PX
+        );
+
+        // Out-of-range graph.inspectorWidthPx defaults only that field, preserving valid siblings
+        // and leaving the file untouched on disk.
+        for bad_width in [200_u16, 999_u16] {
+            let bad = format!(
+                r#"{{"theme":"light","graph":{{"layoutMode":"crescent","viewMode":"outline","inspectorOpen":false,"inspectorWidthPx":{bad_width}}}}}"#
+            );
+            fs::write(&path, &bad).expect("write bad graph width");
+            let recovered = load_from_path(&path);
+            assert!(recovered.validate().is_ok());
+            assert_eq!(recovered.theme, ThemeSetting::Light);
+            assert_eq!(recovered.graph.layout_mode, GraphLayoutMode::Crescent);
+            assert_eq!(recovered.graph.view_mode, GraphViewMode::Outline);
+            assert!(!recovered.graph.inspector_open);
+            assert_eq!(
+                recovered.graph.inspector_width_px,
+                processlens_core::DEFAULT_INSPECTOR_WIDTH_PX
+            );
+            assert_eq!(fs::read_to_string(&path).expect("re-read"), bad);
+
+            // Strict validation on save still rejects invalid inspector widths without touching disk.
+            let mut invalid_save = recovered;
+            invalid_save.graph.inspector_width_px = bad_width;
+            assert!(save_to_path(&path, &invalid_save).is_err());
+            assert_eq!(fs::read_to_string(&path).expect("re-read after err"), bad);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_per_field_recovery_preserves_valid_siblings() {
+        let dir = unique_test_dir("per_field_recovery");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // 1. Out-of-range refreshIntervalMs & ancestorDepth preserve valid siblings.
+        for (bad_interval, bad_depth) in [(100_u32, 1_usize), (999_999_u32, 99_usize)] {
+            let raw = format!(
+                r#"{{"theme":"light","density":"comfortable","hideSensitiveValues":true,"refreshIntervalMs":{bad_interval},"ancestorDepth":{bad_depth}}}"#
+            );
+            fs::write(&path, &raw).expect("write out-of-range json");
+            let loaded = load_from_path(&path);
+            assert!(loaded.validate().is_ok());
+            assert_eq!(loaded.theme, ThemeSetting::Light);
+            assert_eq!(loaded.density, DensitySetting::Comfortable);
+            assert!(loaded.hide_sensitive_values);
+            assert_eq!(loaded.refresh_interval_ms, Some(1_000));
+            assert_eq!(loaded.ancestor_depth, 5);
+            assert_eq!(fs::read_to_string(&path).expect("disk untouched"), raw);
+        }
+
+        // 2. Invalid/future enum names and wrong JSON types preserve valid sibling fields.
+        let mixed = r#"{
+            "theme": "futureTheme",
+            "density": "comfortable",
+            "reduceMotion": "yes",
+            "refreshIntervalMs": "fast",
+            "startPaused": true,
+            "ancestorDepth": -3,
+            "showExitedChildren": false,
+            "hideSensitiveValues": true,
+            "graph": {
+                "layoutMode": "futureArc",
+                "viewMode": "outline",
+                "showMinimap": "nope",
+                "inspectorOpen": false,
+                "inspectorWidthPx": 440,
+                "hintDismissed": true
+            }
+        }"#;
+        fs::write(&path, mixed).expect("write mixed invalid json");
+        let recovered = load_from_path(&path);
+        assert!(recovered.validate().is_ok());
+        assert_eq!(recovered.theme, ThemeSetting::Dark);
+        assert_eq!(recovered.density, DensitySetting::Comfortable);
+        assert!(!recovered.reduce_motion);
+        assert_eq!(recovered.refresh_interval_ms, Some(1_000));
+        assert!(recovered.start_paused);
+        assert_eq!(recovered.ancestor_depth, 5);
+        assert!(!recovered.show_exited_children);
+        assert!(recovered.hide_sensitive_values);
+        assert_eq!(recovered.graph.layout_mode, GraphLayoutMode::Standard);
+        assert_eq!(recovered.graph.view_mode, GraphViewMode::Outline);
+        assert!(recovered.graph.show_minimap);
+        assert!(!recovered.graph.inspector_open);
+        assert_eq!(recovered.graph.inspector_width_px, 440);
+        assert!(recovered.graph.hint_dismissed);
+        assert_eq!(fs::read_to_string(&path).expect("disk untouched"), mixed);
+
+        // 3. Explicit null refreshIntervalMs stays None (paused) even when another field is invalid.
+        let paused_with_bad_depth =
+            r#"{"refreshIntervalMs":null,"ancestorDepth":99,"theme":"light"}"#;
+        fs::write(&path, paused_with_bad_depth).expect("write paused json");
+        let paused = load_from_path(&path);
+        assert!(paused.validate().is_ok());
+        assert_eq!(paused.refresh_interval_ms, None);
+        assert_eq!(paused.ancestor_depth, 5);
+        assert_eq!(paused.theme, ThemeSetting::Light);
+
+        // 4. Non-object graph resets only graph while preserving valid top-level fields.
+        let bad_graph = r#"{"theme":"system","density":"comfortable","graph":"broken"}"#;
+        fs::write(&path, bad_graph).expect("write non-object graph");
+        let recovered_bg = load_from_path(&path);
+        assert!(recovered_bg.validate().is_ok());
+        assert_eq!(recovered_bg.theme, ThemeSetting::System);
+        assert_eq!(recovered_bg.density, DensitySetting::Comfortable);
+        assert_eq!(
+            recovered_bg.graph,
+            processlens_core::GraphPreferences::default()
+        );
+
+        // 5. Non-object root JSON and corrupt JSON fall back cleanly without touching disk.
+        for bad_root in ["[]", r#""str""#, "123", "{not json"] {
+            fs::write(&path, bad_root).expect("write bad root");
+            let loaded = load_from_path(&path);
+            assert!(loaded.validate().is_ok());
+            assert_eq!(loaded, AppSettings::default());
+            assert_eq!(fs::read_to_string(&path).expect("disk untouched"), bad_root);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

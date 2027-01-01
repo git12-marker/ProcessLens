@@ -7,7 +7,7 @@
 
 Browse live activity, follow process relationships, and inspect the context behind each connection.
 
-[![Version](https://img.shields.io/badge/version-0.1.3--beta.3-397cf6?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.1.3-397cf6?style=flat-square)](CHANGELOG.md)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078d4?style=flat-square)](#build-locally)
 [![Rust](https://img.shields.io/badge/Rust-egui%20%2B%20wgpu-253247?style=flat-square)](#how-it-works)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-16836b?style=flat-square)](#license)
@@ -43,10 +43,15 @@ Browse live activity, follow process relationships, and inspect the context behi
 - Use the built-in glossary and keyboard shortcuts.
 - Keep preferences on your machine. ProcessLens runs without accounts, telemetry, or a background updater.
 
+<p align="center">
+  <img src="docs/native-explorer-dark.png" alt="ProcessLens v0.1.3 native Explorer in the dark theme (demo data)" width="49%" />
+  <img src="docs/native-explorer-light.png" alt="ProcessLens v0.1.3 native Explorer in the light theme (demo data)" width="49%" />
+</p>
+
 <details>
 <summary>Earlier interface previews</summary>
 
-These screenshots show the legacy Tauri interface in dark and light themes. The current beta uses the native Rust interface.
+These screenshots show the legacy Tauri Process Graph interface in dark and light themes. The current release uses the native Rust interface shown above.
 
 <p align="center">
   <img src="docs/graph-reactflow-app-dark.png" alt="Legacy Process Graph preview in the dark theme" width="49%" />
@@ -57,7 +62,7 @@ These screenshots show the legacy Tauri interface in dark and light themes. The 
 
 ## Performance
 
-The native `v0.1.3-beta` interface uses `egui`, `eframe`, and `wgpu` with DirectX 12. The app runs as a single executable without a WebView2 runtime.
+The native `v0.1.3` interface uses `egui`, `eframe`, and `wgpu` with DirectX 12. The app runs as a single executable without a WebView2 runtime.
 
 The following measurements come from a Windows 11 x64 system with an Intel N150, four logical cores, and approximately 265 live processes in Explorer.
 

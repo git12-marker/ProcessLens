@@ -41,6 +41,8 @@ pub const DEFAULT_MAX_CHILDREN: usize = 8;
 const SPLITTER_WIDTH: f32 = 5.0;
 const MAX_MISSED_TICKS: usize = 64;
 const MAX_SEARCH_MATCHES: usize = 40;
+/// Maximum number of entries retained in Process Graph `breadcrumb` / `back_stack`.
+pub const MAX_HISTORY_LEN: usize = 64;
 
 /// Entry stored in the Process Graph back stack and breadcrumb trail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +211,12 @@ impl ProcessGraphState {
             } else {
                 self.back_stack.push(BreadcrumbEntry { key: pk, label: pl });
                 self.breadcrumb.push(BreadcrumbEntry { key, label });
+                if self.breadcrumb.len() > MAX_HISTORY_LEN {
+                    let excess = self.breadcrumb.len() - MAX_HISTORY_LEN;
+                    self.breadcrumb.drain(..excess);
+                    self.back_stack =
+                        self.breadcrumb[..self.breadcrumb.len().saturating_sub(1)].to_vec();
+                }
             }
         } else if !push_history || self.breadcrumb.is_empty() {
             self.back_stack.clear();

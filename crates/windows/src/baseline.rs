@@ -11,12 +11,13 @@ use processlens_core::{
 };
 use std::collections::BTreeSet;
 use std::time::Instant;
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{ERROR_BAD_LENGTH, ERROR_INVALID_PARAMETER, FILETIME};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Threading::{
     GetProcessTimes, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
@@ -257,6 +258,21 @@ impl BaselineSampler {
     }
 }
 
+fn should_fallback_to_memory_counters_ex(win32_err: u32) -> bool {
+    win32_err == ERROR_INVALID_PARAMETER.0 || win32_err == ERROR_BAD_LENGTH.0
+}
+
+fn fallback_memory_fields(
+    working_set_bytes: u64,
+    commit_bytes: u64,
+) -> (Field<u64>, Field<u64>, Field<u64>) {
+    (
+        Field::Available(working_set_bytes),
+        Field::Unavailable(UnavailableReason::NotSupportedOnThisSystem),
+        Field::Available(commit_bytes),
+    )
+}
+
 fn read_memory_counters(handle: &OwnedHandle) -> (Field<u64>, Field<u64>, Field<u64>) {
     let counters_size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
     let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
@@ -276,6 +292,31 @@ fn read_memory_counters(handle: &OwnedHandle) -> (Field<u64>, Field<u64>, Field<
             Field::Available(counters.PrivateWorkingSetSize as u64),
             Field::Available(counters.PrivateUsage as u64),
         ),
+        Err(err) if should_fallback_to_memory_counters_ex(win32_code(&err)) => {
+            let ex_size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let mut ex = PROCESS_MEMORY_COUNTERS_EX {
+                cb: ex_size,
+                ..Default::default()
+            };
+            let ex_res = unsafe {
+                GetProcessMemoryInfo(
+                    handle.raw(),
+                    &mut ex as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+                    ex_size,
+                )
+            };
+            match ex_res {
+                Ok(()) => fallback_memory_fields(ex.WorkingSetSize as u64, ex.PrivateUsage as u64),
+                Err(ex_err) => {
+                    let reason = map_win32_error(win32_code(&ex_err));
+                    (
+                        Field::Unavailable(reason),
+                        Field::Unavailable(reason),
+                        Field::Unavailable(reason),
+                    )
+                }
+            }
+        }
         Err(err) => {
             let reason = map_win32_error(win32_code(&err));
             (
@@ -349,5 +390,33 @@ pub fn verify_process_identity(key: &ProcessKey) -> Result<(), UnavailableReason
         Ok(())
     } else {
         Err(UnavailableReason::ProcessExited)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn ex2_fallback_triggers_only_on_invalid_parameter_or_bad_length() {
+        assert!(should_fallback_to_memory_counters_ex(
+            ERROR_INVALID_PARAMETER.0
+        ));
+        assert!(should_fallback_to_memory_counters_ex(ERROR_BAD_LENGTH.0));
+        assert!(!should_fallback_to_memory_counters_ex(
+            ERROR_ACCESS_DENIED.0
+        ));
+    }
+
+    #[test]
+    fn fallback_memory_fields_preserve_ws_and_commit_without_faking_private_ws() {
+        let (ws, pws, commit) = fallback_memory_fields(4096, 8192);
+        assert_eq!(ws, Field::Available(4096));
+        assert_eq!(
+            pws,
+            Field::Unavailable(UnavailableReason::NotSupportedOnThisSystem)
+        );
+        assert_eq!(commit, Field::Available(8192));
     }
 }

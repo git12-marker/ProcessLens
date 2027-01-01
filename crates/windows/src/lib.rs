@@ -78,7 +78,6 @@ impl AtomicEnrichmentCounts {
 }
 
 struct InspectorState {
-    sampler: BaselineSampler,
     last_snapshot: Vec<ProcessRecord>,
     last_snapshot_at_ms: i64,
     known_paths: HashMap<ProcessKey, String>,
@@ -93,7 +92,6 @@ struct InspectorState {
 impl InspectorState {
     fn new() -> Self {
         Self {
-            sampler: BaselineSampler::new(),
             last_snapshot: Vec::new(),
             last_snapshot_at_ms: 0,
             known_paths: HashMap::new(),
@@ -108,7 +106,11 @@ impl InspectorState {
 }
 
 /// Native read-only Windows implementation of [`SystemInspector`].
+///
+/// Locking discipline: `sampler` and `state` are never held simultaneously, so
+/// baseline sampling does not block concurrent worker enrichment calls.
 pub struct WindowsInspector {
+    sampler: Mutex<BaselineSampler>,
     state: Mutex<InspectorState>,
     counts: AtomicEnrichmentCounts,
     is_elevated: bool,
@@ -123,6 +125,7 @@ impl Default for WindowsInspector {
 impl WindowsInspector {
     pub fn new() -> Self {
         Self {
+            sampler: Mutex::new(BaselineSampler::new()),
             state: Mutex::new(InspectorState::new()),
             counts: AtomicEnrichmentCounts::default(),
             is_elevated: token::is_current_process_elevated(),
@@ -136,7 +139,11 @@ impl WindowsInspector {
 
     /// Return the logical CPU count reported by the OS.
     pub fn logical_cpus(&self) -> u32 {
-        self.lock_state().sampler.logical_cpus()
+        self.lock_sampler().logical_cpus()
+    }
+
+    fn lock_sampler(&self) -> std::sync::MutexGuard<'_, BaselineSampler> {
+        self.sampler.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, InspectorState> {
@@ -206,11 +213,14 @@ impl SystemInspector for WindowsInspector {
     }
 
     fn sample_processes(&self) -> Result<Vec<ProcessRecord>, String> {
-        let mut guard = self.lock_state();
-        let records = guard.sampler.sample().map_err(|e| e.to_string())?;
+        let records = {
+            let mut sampler = self.lock_sampler();
+            sampler.sample().map_err(|e| e.to_string())?
+        };
         let now_ms = now_unix_ms();
 
         let mut active: BTreeSet<ProcessKey> = BTreeSet::new();
+        let mut guard = self.lock_state();
         for rec in &records {
             active.insert(rec.key);
             if let Field::Available(ref path) = rec.image_path {
@@ -318,6 +328,11 @@ impl SystemInspector for WindowsInspector {
         }
         self.counts.modules.fetch_add(1, Ordering::Relaxed);
         let result = modules::collect_modules(key.pid);
+        if key.is_verified()
+            && let Err(reason) = verify_process_identity(key)
+        {
+            return Field::Unavailable(reason);
+        }
         self.lock_state().modules_cache.insert(*key, result.clone());
         result
     }
@@ -331,6 +346,11 @@ impl SystemInspector for WindowsInspector {
         }
         self.counts.network.fetch_add(1, Ordering::Relaxed);
         let result = network::collect_network_endpoints(key.pid);
+        if key.is_verified()
+            && let Err(reason) = verify_process_identity(key)
+        {
+            return Field::Unavailable(reason);
+        }
         self.lock_state().network_cache.insert(*key, result.clone());
         result
     }
@@ -344,6 +364,11 @@ impl SystemInspector for WindowsInspector {
         }
         self.counts.services.fetch_add(1, Ordering::Relaxed);
         let result = services::collect_services(key.pid);
+        if key.is_verified()
+            && let Err(reason) = verify_process_identity(key)
+        {
+            return Field::Unavailable(reason);
+        }
         self.lock_state()
             .services_cache
             .insert(*key, result.clone());

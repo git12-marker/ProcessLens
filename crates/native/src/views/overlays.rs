@@ -1939,6 +1939,91 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_and_settings_modals_stay_within_high_dpi_960x520_viewport() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = crate::theme::tokens_for(true);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 520.0));
+
+        // Shortcuts modal at 960x520 (1080p @ 200% DPI logical work area).
+        let mut init = false;
+        let mut out_sc = egui::FullOutput::default();
+        for frame in 0..2 {
+            out_sc = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!super::render_shortcuts_modal(ui, &tokens, &mut init));
+                },
+            );
+            out_sc.textures_delta.clear();
+        }
+        assert!(
+            out_sc.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Done"))
+            ),
+            "shortcuts Done button must remain visible at 960x520"
+        );
+        for s in &out_sc.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                let r = t.visual_bounding_rect();
+                assert!(
+                    r.left() >= -1.0
+                        && r.top() >= -1.0
+                        && r.right() <= 961.0
+                        && r.bottom() <= 521.0,
+                    "shortcuts text '{}' rect {r:?} escaped 960x520",
+                    t.galley.job.text
+                );
+            }
+        }
+
+        // Settings modal at 960x520.
+        let mut tx = super::SettingsTransaction::begin(&AppSettings::default());
+        let mut out_set = egui::FullOutput::default();
+        for frame in 0..2 {
+            out_set = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert_eq!(
+                        super::render_settings_modal(ui, &tokens, &mut tx),
+                        super::SettingsModalAction::None
+                    );
+                },
+            );
+            out_set.textures_delta.clear();
+        }
+        assert!(
+            out_set.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Save"))
+            ),
+            "settings Save button must remain visible at 960x520"
+        );
+        for s in &out_set.shapes {
+            if let egui::Shape::Text(t) = &s.shape
+                && !t.galley.job.text.is_empty()
+            {
+                let r = t.visual_bounding_rect();
+                assert!(
+                    r.left() >= -1.0
+                        && r.top() >= -1.0
+                        && r.right() <= 961.0
+                        && r.bottom() <= 521.0,
+                    "settings text '{}' rect {r:?} escaped 960x520",
+                    t.galley.job.text
+                );
+            }
+        }
+    }
+
+    #[test]
     fn settings_tab_trap_skips_disabled_depth_buttons() {
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
         let tokens = crate::theme::tokens_for(true);

@@ -7,6 +7,28 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3] - 2027-01-01
+
+First stable release of the standalone native Rust (`egui` / `eframe` / `wgpu` DirectX 12) desktop application, consolidating all `v0.1.3-beta` through `v0.1.3-beta.3` features with stability and reliability hardening. ProcessLens remains strictly read-only and offline; Snapshot Comparison stays on the `v0.2.0` roadmap.
+
+### Fixed
+
+- **Windows 10 `< 19041` memory counter fallback**: fall back from `PROCESS_MEMORY_COUNTERS_EX2` to `PROCESS_MEMORY_COUNTERS_EX` on `ERROR_INVALID_PARAMETER` / `ERROR_BAD_LENGTH`, keeping Working Set and Commit populated while reporting Private Working Set explicitly as `Not supported on this system` instead of `ProcessExited`.
+- **`WindowsInspector` lock split and PID-reuse guards**: move the baseline sampler lock out of shared inspector state so sampling does not hold state across Win32 enumeration, and re-verify process identity after collecting modules, network endpoints, and services.
+- **Bounded extended-monitoring state**: cap cached signature states at `512` (retaining active selection), prune exited process IDs from Explorer collapsed groups (preserving `ORPHAN_GROUP_ID`), and cap graph breadcrumb/back-stack history at `64` entries.
+- **Per-field settings recovery**: recover invalid, missing, mistyped, unknown-enum, or out-of-range fields in `settings.json` individually to defaults without discarding valid sibling preferences or modifying the file on disk.
+- **High-DPI window sizing and font resolution**: clamp initial and minimum window sizes to the logical primary work area at high display scaling, and resolve system fonts via `%SystemRoot%\Fonts` / `%WINDIR%\Fonts`.
+- **Diagnostic timed exit when minimized or occluded**: evaluate `--bench-exit-after` in `eframe::App::logic` and request a wake repaint after queuing `ViewportCommand::Close` so minimized, hidden, or paused diagnostic runs exit on time.
+
+### Added
+
+- **Settings save-failure indicator**: surface a `"Settings not saved"` status-bar badge with the error details in a hover tooltip whenever persisting `settings.json` fails.
+- **`--warp` diagnostic flag**: force the DX12 software WARP adapter explicitly from the CLI for fallback testing and diagnostics.
+
+### Changed
+
+- **Release metadata & documentation**: updated workspace, in-app version strings, `README.md`, and `docs/KNOWN_LIMITATIONS.md` from `0.1.3-beta.3` to `0.1.3`.
+
 ## [0.1.3-beta.3] - 2026-12-31
 
 ### Added
