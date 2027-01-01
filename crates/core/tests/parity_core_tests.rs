@@ -1,9 +1,10 @@
 use processlens_core::{
-    AccessStatus, AppSettings, DensitySetting, DiffApplyResult, ElevationLevel, EndpointList,
-    Evidence, ExplorerCounts, Field, FileMetadata, GLOSSARY_ENTRIES, GlossaryEntry,
-    GraphLayoutMode, HubKind, HubPreviewItem, HubState, InferenceReason, LaunchFacts, LayoutEdge,
-    LayoutFilters, LayoutNode, LayoutNodeKind, LayoutOptions, LayoutRegion, LayoutResult,
-    MAX_ANCESTOR_DEPTH, MAX_HUB_PREVIEW_ITEMS, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
+    AccessStatus, AppSettings, DEFAULT_INSPECTOR_WIDTH_PX, DensitySetting, DiffApplyResult,
+    ElevationLevel, EndpointList, Evidence, ExplorerCounts, Field, FileMetadata, GLOSSARY_ENTRIES,
+    GlossaryEntry, GraphLayoutMode, GraphPreferences, GraphViewMode, HubKind, HubPreviewItem,
+    HubState, InferenceReason, LaunchFacts, LayoutEdge, LayoutFilters, LayoutNode, LayoutNodeKind,
+    LayoutOptions, LayoutRegion, LayoutResult, MAX_ANCESTOR_DEPTH, MAX_HUB_PREVIEW_ITEMS,
+    MAX_INSPECTOR_WIDTH_PX, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH, MIN_INSPECTOR_WIDTH_PX,
     MIN_REFRESH_INTERVAL_MS, MetricDelta, MockInspector, ModuleEntry, ModuleList, NetProtocol,
     NetworkEndpoint, NodeKind, NodeRole, NodeSearchMatch, ORPHAN_GROUP_ID, ProcessKey,
     ProcessRecord, QuickFilter, ROADMAP_LRU_CAP, RelationState, RemovedRow, ResourceHub,
@@ -126,6 +127,68 @@ fn settings_validation_rejects_out_of_bounds() {
         };
         assert_eq!(valid.validate(), Ok(()));
     }
+
+    let width_low = AppSettings {
+        graph: GraphPreferences {
+            inspector_width_px: MIN_INSPECTOR_WIDTH_PX - 1,
+            ..GraphPreferences::default()
+        },
+        ..AppSettings::default()
+    };
+    assert_eq!(
+        width_low.validate(),
+        Err(SettingsError::InvalidInspectorWidth(
+            MIN_INSPECTOR_WIDTH_PX - 1
+        ))
+    );
+
+    let width_high = AppSettings {
+        graph: GraphPreferences {
+            inspector_width_px: MAX_INSPECTOR_WIDTH_PX + 1,
+            ..GraphPreferences::default()
+        },
+        ..AppSettings::default()
+    };
+    assert_eq!(
+        width_high.validate(),
+        Err(SettingsError::InvalidInspectorWidth(
+            MAX_INSPECTOR_WIDTH_PX + 1
+        ))
+    );
+}
+
+#[test]
+fn settings_graph_preferences_round_trip_and_partial_defaults() {
+    let custom = AppSettings {
+        graph: GraphPreferences {
+            layout_mode: GraphLayoutMode::Crescent,
+            view_mode: GraphViewMode::Outline,
+            show_minimap: false,
+            inspector_open: false,
+            inspector_width_px: 448,
+            hint_dismissed: true,
+        },
+        ..AppSettings::default()
+    };
+    assert_eq!(custom.validate(), Ok(()));
+    let json = serde_json::to_string(&custom).expect("serialize custom graph prefs");
+    let round_trip: AppSettings = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(round_trip, custom);
+
+    // Partial graph object fills unspecified fields with defaults.
+    let partial: AppSettings =
+        serde_json::from_str(r#"{"graph":{"layoutMode":"crescent","hintDismissed":true}}"#)
+            .expect("partial graph prefs");
+    assert_eq!(partial.graph.layout_mode, GraphLayoutMode::Crescent);
+    assert_eq!(partial.graph.view_mode, GraphViewMode::Canvas);
+    assert!(partial.graph.show_minimap);
+    assert!(partial.graph.inspector_open);
+    assert_eq!(partial.graph.inspector_width_px, DEFAULT_INSPECTOR_WIDTH_PX);
+    assert!(partial.graph.hint_dismissed);
+
+    // Default graph preferences are omitted on serialization to stay compatible with v0.1.2.
+    let default_val = serde_json::to_value(AppSettings::default()).expect("default json");
+    assert!(default_val.get("graph").is_none());
 }
 
 #[test]

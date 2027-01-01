@@ -1,4 +1,4 @@
-//! Explorer Details pane mirroring `ui/src/components/ExplorerDetails.svelte`.
+//! Explorer Details side pane showing process metadata, parent link, and signature checks.
 
 use std::collections::{BTreeMap, HashMap};
 

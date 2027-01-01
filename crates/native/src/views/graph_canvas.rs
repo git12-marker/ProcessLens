@@ -12,7 +12,8 @@ use processlens_core::{
     LayoutNodeKind, NodeKind, ProcessKey, ProcessRecord, RelationState, ResourceHub, RoadmapMode,
     RoadmapModel, RoadmapNode, SensitiveKind, TimestampMs, WhyTarget, build_relationship_graph,
     compute_relationship_highlight, format_bytes, format_cpu, get_edge_by_id, get_node_by_id,
-    layout_roadmap, mask_sensitive, resolve_highlight_anchor, search_roadmap_nodes,
+    layout_constants, layout_roadmap, mask_sensitive, resolve_highlight_anchor,
+    search_roadmap_nodes,
 };
 
 use crate::a11y::{annotate_named_button, annotate_toggle_button};
@@ -227,6 +228,7 @@ pub struct GraphCanvasState {
     pub drag_start_pan: Vec2,
     pub last_focus_id: String,
     pub last_view_key: String,
+    pub pending_center_node_id: Option<String>,
 }
 
 impl Default for GraphCanvasState {
@@ -251,6 +253,7 @@ impl Default for GraphCanvasState {
             drag_start_pan: Vec2::ZERO,
             last_focus_id: String::new(),
             last_view_key: String::new(),
+            pending_center_node_id: None,
         }
     }
 }
@@ -367,6 +370,10 @@ impl GraphCanvasState {
 pub enum GraphCanvasAction {
     None,
     SelectNode(String),
+    SelectHubItem {
+        hub_id: String,
+        filter_query: String,
+    },
     ClearSelection,
     ToggleHub(String),
     Recenter(ProcessKey, String),
@@ -385,6 +392,7 @@ pub struct GraphCanvasParams<'a> {
     pub records_by_id: &'a BTreeMap<String, ProcessRecord>,
     pub hide_sensitive: bool,
     pub search_popover_rect: Option<Rect>,
+    pub inspector_owns_arrows: bool,
     pub reduce_motion: bool,
 }
 
@@ -524,7 +532,7 @@ pub fn compute_fit_view(bounds: LayoutBounds, viewport: Vec2) -> (f32, Vec2) {
     (zoom, pan)
 }
 
-/// Computes cubic Bézier endpoints, handles, and midpoint matching `ProcessGraphCanvas.svelte`.
+/// Computes cubic Bézier endpoints, handles, and midpoint for direct node-to-node links.
 fn edge_bezier_points(src: &LayoutNode, dst: &LayoutNode) -> (Pos2, Pos2, Pos2, Pos2, Pos2) {
     let x1 = src.x + src.width * 0.5;
     let y1 = src.y;
@@ -546,6 +554,82 @@ fn edge_bezier_points(src: &LayoutNode, dst: &LayoutNode) -> (Pos2, Pos2, Pos2, 
         pos2(x2 as f32, y2 as f32),
         pos2(mx as f32, my as f32),
     )
+}
+
+/// Builds flattened world-space polyline geometry `(pts, c2, p3, mid)` for an edge.
+///
+/// In `Standard` mode, edges from a hub to a Column-1 `HubItem` route cleanly through
+/// the left gutter and horizontal row corridor so they never pass behind Column-0 cards.
+fn build_edge_geometry(
+    src: &LayoutNode,
+    dst: &LayoutNode,
+    layout_mode: GraphLayoutMode,
+) -> (Vec<Pos2>, Pos2, Pos2, Pos2) {
+    let is_standard_col1_hub_item = layout_mode == GraphLayoutMode::Standard
+        && src.kind == LayoutNodeKind::Hub
+        && dst.kind == LayoutNodeKind::HubItem
+        && dst.x > src.x + layout_constants::ITEM_OFFSET_X + 1.0;
+
+    if is_standard_col1_hub_item {
+        let x1 = (src.x + src.width * 0.5) as f32;
+        let y1 = src.y as f32;
+        let x2 = (dst.x - dst.width * 0.5) as f32;
+        let y2 = dst.y as f32;
+        let col0_left =
+            (src.x + layout_constants::ITEM_OFFSET_X - layout_constants::ITEM_W * 0.5) as f32;
+        let x_left_gutter = (x1 + col0_left) * 0.5;
+        let x_right_gutter = x2 - 7.0;
+        let corridor_y = (dst.y - layout_constants::ITEM_ROW_STEP_Y * 0.5) as f32;
+        let mid_x = (x1 + x_left_gutter) * 0.5;
+        let mut pts = flatten_cubic_bezier(
+            pos2(x1, y1),
+            pos2(mid_x, y1),
+            pos2(mid_x, corridor_y),
+            pos2(x_left_gutter, corridor_y),
+            12,
+        );
+        pts.push(pos2(x_right_gutter, corridor_y));
+        pts.push(pos2(x_right_gutter, y2));
+        pts.push(pos2(x2, y2));
+        let mid = pos2((x_left_gutter + x_right_gutter) * 0.5, corridor_y);
+        return (pts, pos2(x_right_gutter, y2), pos2(x2, y2), mid);
+    }
+
+    let (p0, c1, c2, p3, mid) = edge_bezier_points(src, dst);
+    let pts = flatten_cubic_bezier(p0, c1, c2, p3, BEZIER_STEPS);
+    (pts, c2, p3, mid)
+}
+
+/// Returns the subtitle shown on a resource hub card, noting preview truncation when expanded.
+pub fn hub_card_subtitle(hstate: HubState, count: usize, expanded: bool) -> String {
+    if hstate == HubState::NotVisible {
+        "Not visible".to_string()
+    } else if hstate == HubState::NoneObserved {
+        "None observed".to_string()
+    } else if expanded && count > layout_constants::MAX_HUB_ITEMS {
+        format!("{} of {count} · Inspector", layout_constants::MAX_HUB_ITEMS)
+    } else if expanded {
+        "Expanded".to_string()
+    } else {
+        "Click to expand".to_string()
+    }
+}
+
+/// Returns full `(primary, secondary)` tooltip text for a `HubItem` card, respecting `hide_sensitive`.
+pub fn hub_item_tooltip_text(
+    model: &RoadmapModel,
+    node: &LayoutNode,
+    hide_sensitive: bool,
+) -> Option<(String, String)> {
+    if node.kind != LayoutNodeKind::HubItem {
+        return None;
+    }
+    let secondary = if node.parent_hub_id.as_deref() == Some(model.modules_hub.id.as_str()) {
+        module_preview_secondary(model, &node.id, &node.subtitle, hide_sensitive)
+    } else {
+        node.subtitle.clone()
+    };
+    Some((node.label.clone(), secondary))
 }
 
 /// Looks up a typed [`ResourceHub`] reference matching `hub_id`, if any.
@@ -937,6 +1021,22 @@ pub fn render_graph_canvas(
         }
     }
 
+    // Center on a node revealed from search if it is outside/clipped by the viewport.
+    if let Some(target_id) = state.pending_center_node_id.take()
+        && vp_size.x > 4.0
+        && vp_size.y > 4.0
+        && let Some(node) = node_by_id.get(target_id.as_str()).copied()
+    {
+        let sr = world_rect_to_screen(vp_rect.min, state.pan, state.zoom, node_world_rect(node));
+        if !vp_rect.shrink(20.0).contains_rect(sr) {
+            let target_pan = vec2(
+                vp_size.x * 0.5 - node.x as f32 * state.zoom,
+                vp_size.y * 0.5 - node.y as f32 * state.zoom,
+            );
+            state.set_view_or_animate(state.zoom, target_pan, true, params.reduce_motion, now_s);
+        }
+    }
+
     // Advance active cubic ease-out camera transition (only while animating & motion enabled).
     if let Some(anim) = state.view_anim {
         if params.reduce_motion {
@@ -980,6 +1080,7 @@ pub fn render_graph_canvas(
         state.context_menu = None;
     }
 
+    let search_active = !params.search_query.trim().is_empty();
     let search_match_ids = compute_search_match_ids(
         params.model,
         params.search_query,
@@ -995,8 +1096,7 @@ pub fn render_graph_canvas(
         .filter_map(|edge| {
             let src = node_by_id.get(edge.source.as_str())?;
             let dst = node_by_id.get(edge.target.as_str())?;
-            let (p0, c1, c2, p3, mid) = edge_bezier_points(src, dst);
-            let pts = flatten_cubic_bezier(p0, c1, c2, p3, BEZIER_STEPS);
+            let (pts, c2, p3, mid) = build_edge_geometry(src, dst, params.layout_mode);
             Some((edge, pts, c2, p3, mid))
         })
         .collect();
@@ -1200,13 +1300,24 @@ pub fn render_graph_canvas(
         tokens,
     );
 
-    // Flattened cubic Bézier edges + arrowheads.
+    // Flattened cubic Bézier / routed edges + arrowheads.
     for (edge, pts_world, c2_world, p3_world, _) in &flattened_edges {
-        let is_highlighted = rel_highlight
-            .as_ref()
-            .is_some_and(|h| h.edge_ids.contains(&edge.id));
+        let is_search_edge = search_active
+            && search_match_ids.contains(&edge.source)
+            && search_match_ids.contains(&edge.target);
+        let is_highlighted = if search_active {
+            is_search_edge
+        } else {
+            rel_highlight
+                .as_ref()
+                .is_some_and(|h| h.edge_ids.contains(&edge.id))
+        };
         let is_hovered = state.hovered_edge_id.as_deref() == Some(edge.id.as_str());
-        let is_dimmed = rel_highlight.is_some() && !is_highlighted && !is_hovered;
+        let is_dimmed = if search_active {
+            !is_search_edge && !is_hovered
+        } else {
+            rel_highlight.is_some() && !is_highlighted && !is_hovered
+        };
         let opacity = if is_dimmed { 0.35 } else { 1.0 };
 
         let base_color = if is_hovered || is_highlighted {
@@ -1312,10 +1423,13 @@ pub fn render_graph_canvas(
         let is_selected = params.selected_node_id == Some(node.id.as_str());
         let is_hovered = state.hovered_node_id.as_deref() == Some(node.id.as_str());
         let is_search_match = search_match_ids.contains(&node.id);
-        let is_dimmed = rel_highlight
-            .as_ref()
-            .is_some_and(|h| !h.node_ids.contains(&node.id))
-            && !is_search_match;
+        let is_dimmed = if search_active {
+            !is_search_match
+        } else {
+            rel_highlight
+                .as_ref()
+                .is_some_and(|h| !h.node_ids.contains(&node.id))
+        };
         let live_proc = match node.kind {
             LayoutNodeKind::Focus | LayoutNodeKind::Ancestor | LayoutNodeKind::Child => {
                 params.records_by_id.get(&node.id)
@@ -1498,7 +1612,10 @@ pub fn render_graph_canvas(
                                     .parent_hub_id
                                     .clone()
                                     .unwrap_or_else(|| node.id.clone());
-                                action = GraphCanvasAction::SelectNode(target_id);
+                                action = GraphCanvasAction::SelectHubItem {
+                                    hub_id: target_id,
+                                    filter_query: node.label.clone(),
+                                };
                             }
                             _ => {
                                 action = GraphCanvasAction::SelectNode(node.id.clone());
@@ -1544,6 +1661,7 @@ pub fn render_graph_canvas(
             &layout,
             params.selected_node_id,
             vp_size,
+            params.inspector_owns_arrows,
             params.reduce_motion,
             now_s,
         );
@@ -1571,6 +1689,28 @@ pub fn render_graph_canvas(
         );
     }
 
+    // Hover tooltip for expanded HubItem cards (unscaled, clamped inside viewport, sensitivity-masked).
+    if !over_any_overlay
+        && !state.is_panning
+        && !state.mini_dragging
+        && state.context_menu.is_none()
+        && let Some(hovered_id) = state.hovered_node_id.as_deref()
+        && let Some(node) = node_by_id.get(hovered_id).copied()
+        && let Some((primary, secondary)) =
+            hub_item_tooltip_text(params.model, node, params.hide_sensitive)
+    {
+        let sr = world_rect_to_screen(vp_rect.min, state.pan, state.zoom, node_world_rect(node));
+        draw_hub_item_tooltip(
+            ui.painter(),
+            tokens,
+            &palette,
+            vp_rect,
+            sr,
+            &primary,
+            &secondary,
+        );
+    }
+
     // Floating unscaled selected-card toolbar.
     if let Some(tb) = toolbar_layout {
         let tb_action = render_node_toolbar(ui, tokens, &palette, &tb);
@@ -1589,6 +1729,7 @@ pub fn render_graph_canvas(
             state,
             &layout,
             params.selected_node_id,
+            search_active.then_some(&search_match_ids),
             vp_size,
             mini_rect,
             input_enabled,
@@ -1849,11 +1990,17 @@ fn draw_node_card(
             Stroke::new(2.0, fade(tokens.signal, opacity)),
             StrokeKind::Outside,
         );
-    } else if flags.is_search_match {
+    }
+    if flags.is_search_match {
+        let search_expand = if node.kind == LayoutNodeKind::Focus || flags.is_selected {
+            4.0
+        } else {
+            1.5
+        };
         painter.rect_stroke(
-            rect.expand(1.5),
+            rect.expand(search_expand),
             radius,
-            Stroke::new(3.0, tokens.signal_soft),
+            Stroke::new(2.5, tokens.signal),
             StrokeKind::Outside,
         );
     }
@@ -2436,15 +2583,15 @@ fn draw_node_card(
                         ink_3,
                     );
                 } else {
-                    let sub_text = if hstate == HubState::NoneObserved {
-                        "None observed"
-                    } else if node.is_expanded.unwrap_or(false) {
-                        "Expanded"
-                    } else {
-                        "Click to expand"
-                    };
-                    let sg =
-                        layout_truncated_text(&card_painter, sub_text, sub_font, ink_3, max_text_w);
+                    let sub_text =
+                        hub_card_subtitle(hstate, count, node.is_expanded.unwrap_or(false));
+                    let sg = layout_truncated_text(
+                        &card_painter,
+                        &sub_text,
+                        sub_font,
+                        ink_3,
+                        max_text_w,
+                    );
                     card_painter.galley(pos2(text_left, row2_y - sg.size().y * 0.5), sg, ink_3);
                 }
             }
@@ -2585,6 +2732,67 @@ fn draw_edge_label_pill(
         galley,
         tokens.ink,
     );
+}
+
+fn draw_hub_item_tooltip(
+    painter: &egui::Painter,
+    tokens: &ThemeTokens,
+    palette: &CanvasPalette,
+    vp_rect: Rect,
+    card_rect: Rect,
+    primary: &str,
+    secondary: &str,
+) {
+    let max_text_w = (vp_rect.width() - 40.0).clamp(120.0, 360.0);
+    let pg = layout_truncated_text(
+        painter,
+        primary,
+        semibold_font(tokens.text_xs),
+        tokens.ink,
+        max_text_w,
+    );
+    let sg = (!secondary.is_empty()).then(|| {
+        layout_truncated_text(
+            painter,
+            secondary,
+            FontId::monospace(10.5),
+            tokens.ink_3,
+            max_text_w,
+        )
+    });
+    let content_w = sg
+        .as_ref()
+        .map_or(pg.size().x, |s| pg.size().x.max(s.size().x));
+    let content_h = pg.size().y + sg.as_ref().map_or(0.0, |s| 2.0 + s.size().y);
+    let tip_w = content_w + 16.0;
+    let tip_h = content_h + 12.0;
+
+    let min_x = vp_rect.left() + 8.0;
+    let max_x = (vp_rect.right() - tip_w - 8.0).max(min_x);
+    let tx = (card_rect.center().x - tip_w * 0.5).clamp(min_x, max_x);
+    let below_y = card_rect.bottom() + 6.0;
+    let ty = if below_y + tip_h <= vp_rect.bottom() - 8.0 {
+        below_y
+    } else {
+        (card_rect.top() - tip_h - 6.0).max(vp_rect.top() + 8.0)
+    };
+    let tip_r = Rect::from_min_size(pos2(tx, ty), vec2(tip_w, tip_h));
+    painter.rect(
+        tip_r,
+        CornerRadius::same(6),
+        palette.panel,
+        Stroke::new(1.0, palette.card_border),
+        StrokeKind::Inside,
+    );
+    let pg_h = pg.size().y;
+    painter.galley(pos2(tip_r.left() + 8.0, tip_r.top() + 6.0), pg, tokens.ink);
+    if let Some(sg) = sg {
+        painter.galley(
+            pos2(tip_r.left() + 8.0, tip_r.top() + 6.0 + pg_h + 2.0),
+            sg,
+            tokens.ink_3,
+        );
+    }
 }
 
 struct ToolbarLayout {
@@ -2816,6 +3024,7 @@ fn render_minimap(
     state: &mut GraphCanvasState,
     layout: &processlens_core::LayoutResult,
     selected_node_id: Option<&str>,
+    search_matches: Option<&BTreeSet<String>>,
     vp_size: Vec2,
     mini_rect: Rect,
     input_enabled: bool,
@@ -2880,8 +3089,11 @@ fn render_minimap(
         let rw = (n.width * scale).max(2.0) as f32;
         let rh = (n.height * scale).max(2.0) as f32;
         let nr = Rect::from_min_size(pos2(rx, ry), vec2(rw, rh));
-        let fill = if n.kind == LayoutNodeKind::Focus {
+        let is_search_hit = search_matches.is_some_and(|set| set.contains(&n.id));
+        let fill = if is_search_hit || n.kind == LayoutNodeKind::Focus {
             tokens.signal
+        } else if search_matches.is_some() {
+            fade(palette.mini_node, 0.35)
         } else if matches!(n.kind, LayoutNodeKind::Ancestor | LayoutNodeKind::Child)
             && n.is_alive
             && n.state == RelationState::ReportedByWindows
@@ -2891,7 +3103,7 @@ fn render_minimap(
             fade(palette.mini_node, 0.75)
         };
         mp.rect_filled(nr, CornerRadius::same(3), fill);
-        if selected_node_id == Some(n.id.as_str()) {
+        if selected_node_id == Some(n.id.as_str()) || is_search_hit {
             mp.rect_stroke(
                 nr,
                 CornerRadius::same(3),
@@ -3301,6 +3513,7 @@ fn handle_canvas_keys(
     layout: &processlens_core::LayoutResult,
     selected_node_id: Option<&str>,
     vp_size: Vec2,
+    inspector_owns_arrows: bool,
     reduce_motion: bool,
     now_s: f64,
 ) -> GraphCanvasAction {
@@ -3351,13 +3564,25 @@ fn handle_canvas_keys(
                     ctx.request_repaint();
                 }
             }
-            Key::ArrowRight | Key::ArrowDown if !order.is_empty() => {
+            Key::ArrowRight if !order.is_empty() && !inspector_owns_arrows => {
                 state.hovered_node_id = None;
                 let idx = selected_node_id.and_then(|s| order.iter().position(|id| id == s));
                 let next = idx.map_or(0, |i| (i + 1) % order.len());
                 action = GraphCanvasAction::SelectNode(order[next].clone());
             }
-            Key::ArrowLeft | Key::ArrowUp if !order.is_empty() => {
+            Key::ArrowDown if !order.is_empty() => {
+                state.hovered_node_id = None;
+                let idx = selected_node_id.and_then(|s| order.iter().position(|id| id == s));
+                let next = idx.map_or(0, |i| (i + 1) % order.len());
+                action = GraphCanvasAction::SelectNode(order[next].clone());
+            }
+            Key::ArrowLeft if !order.is_empty() && !inspector_owns_arrows => {
+                state.hovered_node_id = None;
+                let idx = selected_node_id.and_then(|s| order.iter().position(|id| id == s));
+                let next = idx.map_or(0, |i| (i + order.len() - 1) % order.len());
+                action = GraphCanvasAction::SelectNode(order[next].clone());
+            }
+            Key::ArrowUp if !order.is_empty() => {
                 state.hovered_node_id = None;
                 let idx = selected_node_id.and_then(|s| order.iter().position(|id| id == s));
                 let next = idx.map_or(0, |i| (i + order.len() - 1) % order.len());
@@ -3769,6 +3994,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -3816,6 +4042,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -3872,6 +4099,7 @@ mod tests {
                                 records_by_id: &live,
                                 hide_sensitive: false,
                                 search_popover_rect: None,
+                                inspector_owns_arrows: false,
                                 reduce_motion,
                             },
                         );
@@ -3993,6 +4221,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4028,6 +4257,7 @@ mod tests {
                             records_by_id: &live,
                             hide_sensitive: false,
                             search_popover_rect: None,
+                            inspector_owns_arrows: false,
                             reduce_motion: true,
                         },
                     );
@@ -4176,6 +4406,7 @@ mod tests {
                             records_by_id: &live,
                             hide_sensitive: false,
                             search_popover_rect: None,
+                            inspector_owns_arrows: false,
                             reduce_motion: true,
                         },
                     );
@@ -4305,6 +4536,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4354,6 +4586,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4412,6 +4645,7 @@ mod tests {
                             records_by_id: &live,
                             hide_sensitive: false,
                             search_popover_rect: None,
+                            inspector_owns_arrows: false,
                             reduce_motion: true,
                         },
                     );
@@ -4499,6 +4733,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4556,6 +4791,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4609,6 +4845,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: None,
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4665,6 +4902,7 @@ mod tests {
                         records_by_id: &live,
                         hide_sensitive: false,
                         search_popover_rect: Some(pop_rect),
+                        inspector_owns_arrows: false,
                         reduce_motion: true,
                     },
                 );
@@ -4711,6 +4949,7 @@ mod tests {
                             records_by_id: &live,
                             hide_sensitive: false,
                             search_popover_rect: None,
+                            inspector_owns_arrows: false,
                             reduce_motion: true,
                         },
                     );
@@ -5020,6 +5259,7 @@ mod tests {
                                 records_by_id: &live,
                                 hide_sensitive: false,
                                 search_popover_rect: None,
+                                inspector_owns_arrows: false,
                                 reduce_motion: true,
                             },
                         );
@@ -5418,6 +5658,267 @@ mod tests {
             "expected normal fit to restore MIN_ZOOM ({MIN_ZOOM}) floor, got {}",
             st.zoom
         );
+    }
+
+    #[test]
+    fn hub_card_subtitle_reports_preview_truncation_when_expanded() {
+        assert_eq!(
+            hub_card_subtitle(HubState::NotVisible, 0, false),
+            "Not visible"
+        );
+        assert_eq!(
+            hub_card_subtitle(HubState::NoneObserved, 0, false),
+            "None observed"
+        );
+        assert_eq!(
+            hub_card_subtitle(HubState::Observed, 5, false),
+            "Click to expand"
+        );
+        assert_eq!(hub_card_subtitle(HubState::Observed, 12, true), "Expanded");
+        assert_eq!(
+            hub_card_subtitle(HubState::Observed, 142, true),
+            "12 of 142 · Inspector"
+        );
+        // Verify subtitle fits without ellipsis inside a 236 px hub card text slot at zoom=1.0.
+        let ctx = egui::Context::default();
+        let tokens = tokens_for(true);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                // 236 card - 2*12 pad - 30 icon - 10 icon gap - (14 chev + 8 gap) = 150 px.
+                let max_text_w = 150.0;
+                let g = layout_truncated_text(
+                    ui.painter(),
+                    &hub_card_subtitle(HubState::Observed, 142, true),
+                    FontId::monospace(10.5),
+                    tokens.ink_3,
+                    max_text_w,
+                );
+                assert!(
+                    !g.job.text.contains('…') && g.size().x <= max_text_w,
+                    "subtitle '{}' truncated or overflowed max_text_w={max_text_w} (galley width={})",
+                    g.job.text,
+                    g.size().x
+                );
+            },
+        );
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn hub_item_tooltip_masks_module_paths_when_hide_sensitive() {
+        let focus_k = test_key(100, 1_000);
+        let records = vec![test_rec(100, 0, 1_000, "focus.exe")];
+        let model = build_roadmap(RoadmapInputs {
+            records,
+            focus_key: focus_k,
+            options: RoadmapOptions::default(),
+            mode: RoadmapMode::Live,
+            observed_at_ms: 1_700_000_010_000,
+            monitoring_started_at_ms: 1_700_000_000_000,
+            detail: test_detail(focus_k),
+            modules: Field::Available(ModuleList {
+                items: vec![ModuleEntry {
+                    name: "secret.dll".to_string(),
+                    path: r"C:\Users\Alice\AppData\Local\secret.dll".to_string(),
+                    base_address: 0x1000_0000,
+                    size_bytes: 4096,
+                    company_name: None,
+                }],
+                checked_at_ms: 1_700_000_010_000,
+                source: "Test".to_string(),
+            }),
+            endpoints: Field::Available(EndpointList {
+                items: Vec::new(),
+                checked_at_ms: 1_700_000_010_000,
+                source: "Test".to_string(),
+            }),
+            services: Field::Available(processlens_core::ServiceList {
+                items: Vec::new(),
+                checked_at_ms: 1_700_000_010_000,
+                source: "Test".to_string(),
+            }),
+        })
+        .expect("build model");
+
+        let mut expanded_hubs = BTreeSet::new();
+        expanded_hubs.insert(model.modules_hub.id.clone());
+        let layout = layout_roadmap(
+            &model,
+            &LayoutOptions {
+                expanded_hubs,
+                filters: LayoutFilters::default(),
+                layout_mode: GraphLayoutMode::Standard,
+            },
+        );
+        let mod_item = layout
+            .nodes
+            .iter()
+            .find(|n| n.kind == LayoutNodeKind::HubItem)
+            .expect("module preview item");
+
+        let (p_shown, s_shown) = hub_item_tooltip_text(&model, mod_item, false).expect("tooltip");
+        assert_eq!(p_shown, "secret.dll");
+        assert!(s_shown.contains("Alice"));
+
+        let (p_hidden, s_hidden) = hub_item_tooltip_text(&model, mod_item, true).expect("tooltip");
+        assert_eq!(p_hidden, "secret.dll");
+        assert!(!s_hidden.contains("Alice"));
+        assert!(s_hidden.contains("secret.dll"));
+    }
+
+    #[test]
+    fn standard_mode_col1_hub_item_edges_do_not_intersect_col0_cards() {
+        let layout = build_expanded_chain_layout(2);
+        let node_by_id: HashMap<&str, &LayoutNode> =
+            layout.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        // Check every Hub -> Col-1 HubItem edge against every Col-0 HubItem card rect in the same hub.
+        let mut checked_edges = 0usize;
+        for edge in &layout.edges {
+            let src = node_by_id[edge.source.as_str()];
+            let dst = node_by_id[edge.target.as_str()];
+            if src.kind == LayoutNodeKind::Hub
+                && dst.kind == LayoutNodeKind::HubItem
+                && dst.x > src.x + layout_constants::ITEM_OFFSET_X + 1.0
+            {
+                checked_edges += 1;
+                let (pts, _, _, _) = build_edge_geometry(src, dst, GraphLayoutMode::Standard);
+                let col0_rects: Vec<Rect> = layout
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.kind == LayoutNodeKind::HubItem
+                            && n.parent_hub_id == dst.parent_hub_id
+                            && (n.x - (src.x + layout_constants::ITEM_OFFSET_X)).abs() < 1.0
+                    })
+                    .map(node_world_rect)
+                    .collect();
+                assert!(!col0_rects.is_empty());
+
+                for pair in pts.windows(2) {
+                    let seg_min_x = pair[0].x.min(pair[1].x);
+                    let seg_max_x = pair[0].x.max(pair[1].x);
+                    let seg_min_y = pair[0].y.min(pair[1].y);
+                    let seg_max_y = pair[0].y.max(pair[1].y);
+                    let seg_bbox =
+                        Rect::from_min_max(pos2(seg_min_x, seg_min_y), pos2(seg_max_x, seg_max_y));
+                    for rect in &col0_rects {
+                        assert!(
+                            !rect.intersects(seg_bbox),
+                            "edge {} segment {:?}->{:?} intersected Col-0 card {:?}",
+                            edge.id,
+                            pair[0],
+                            pair[1],
+                            rect
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_edges, 18, "expected 3 hubs * 6 Col-1 edges");
+    }
+
+    #[test]
+    fn active_search_dims_non_matching_nodes_and_highlights_matching_focus() {
+        let model = sample_model_with_empty_and_filled_hubs(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let expanded = BTreeSet::new();
+        let live = BTreeMap::new();
+        let mut st = GraphCanvasState::default();
+
+        // Focus is selected AND matches "focus".
+        let mut out_search = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut st,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "focus",
+                        records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
+                        inspector_owns_arrows: false,
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        out_search.textures_delta.clear();
+        let expected_search_stroke = Stroke::new(2.5, tokens.signal);
+        let has_search_ring = out_search.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.stroke == expected_search_stroke
+            )
+        });
+        assert!(
+            has_search_ring,
+            "matched Focus/selected node must render a dedicated search-match ring"
+        );
+        // Non-matching child cards are dimmed to opacity 0.40 even when Focus is selected.
+        let dimmed_card_fill = fade(CanvasPalette::from_tokens(&tokens).card, 0.40);
+        let has_dimmed_card = out_search.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.fill == dimmed_card_fill
+            )
+        });
+        assert!(
+            has_dimmed_card,
+            "non-matching cards must dim during active search even when Focus is selected"
+        );
+
+        // Clearing search removes the search-match ring.
+        let mut out_clear = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_graph_canvas(
+                    ui,
+                    &tokens,
+                    &mut st,
+                    GraphCanvasParams {
+                        model: &model,
+                        selected_node_id: Some(&model.focus.id),
+                        expanded_hubs: &expanded,
+                        filters: LayoutFilters::default(),
+                        layout_mode: GraphLayoutMode::Standard,
+                        search_query: "",
+                        records_by_id: &live,
+                        hide_sensitive: false,
+                        search_popover_rect: None,
+                        inspector_owns_arrows: false,
+                        reduce_motion: true,
+                    },
+                );
+            },
+        );
+        out_clear.textures_delta.clear();
+        assert!(!out_clear.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.stroke == expected_search_stroke
+            )
+        }));
     }
 
     #[test]

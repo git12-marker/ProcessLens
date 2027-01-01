@@ -219,6 +219,7 @@ mod tests {
             ancestor_depth: 7,
             show_exited_children: false,
             hide_sensitive_values: true,
+            ..AppSettings::default()
         };
         assert_eq!(save_to_path(&path, &first).expect("first save"), first);
         assert_eq!(load_from_path(&path), first);

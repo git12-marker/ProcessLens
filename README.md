@@ -7,7 +7,7 @@
 
 Browse live activity, follow process relationships, and inspect the context behind each connection.
 
-[![Version](https://img.shields.io/badge/version-0.1.3--beta.2-397cf6?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.1.3--beta.3-397cf6?style=flat-square)](CHANGELOG.md)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078d4?style=flat-square)](#build-locally)
 [![Rust](https://img.shields.io/badge/Rust-egui%20%2B%20wgpu-253247?style=flat-square)](#how-it-works)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-16836b?style=flat-square)](#license)
@@ -102,13 +102,16 @@ cargo test -p processlens-core
 | Shortcut | Action |
 | --- | --- |
 | `/` or `Ctrl+F` | Focus search |
+| `ArrowUp` / `ArrowDown` + `Enter` | Move through Process Graph search matches and reveal the active match |
 | `Ctrl+R` | Pause or resume updates |
 | `Ctrl+Enter` | Open the selected process in the graph |
 | `Esc` | Clear a highlight, close a panel, or return to Explorer |
 | `W` | Open **Why?** for the selected graph item |
 | `?` | Show keyboard shortcuts |
 | `Arrow keys` or `Tab` | Navigate items |
+| `ArrowLeft` / `ArrowRight` / `Home` / `End` | Switch tabs when an Inspector tab is focused |
 | `Enter` | Select an item or toggle a resource group |
+| `Shift+F10` or `ContextMenu` | Open the card context menu on a focused graph node |
 | `Alt+Left` or `Backspace` | Go back in graph history |
 | `R` | Recenter on the selected process |
 | `+` or `-` | Zoom in or out |
@@ -141,7 +144,7 @@ flowchart LR
 - Periodic sampling can miss processes that start and exit between samples.
 - CPU percentages use total logical processor capacity and may differ from Task Manager.
 
-See the [known limitations log](docs/phase1.1/KNOWN_LIMITATIONS.md) for more detail.
+See the [known limitations log](docs/KNOWN_LIMITATIONS.md) for more detail.
 
 ## Documentation
 

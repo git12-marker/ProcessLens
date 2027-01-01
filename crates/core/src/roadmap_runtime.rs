@@ -13,7 +13,7 @@ use crate::roadmap::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-/// Default LRU capacity for [`RoadmapCache`], matching v0.1.2 `RoadmapService`.
+/// Default LRU capacity for [`RoadmapCache`].
 pub const ROADMAP_LRU_CAP: usize = 10;
 
 const MAX_SEARCH_MATCHES: usize = 40;
@@ -696,6 +696,18 @@ pub fn search_roadmap_nodes(
 
     let mod_collapsed =
         (!expanded_hubs.contains(&model.modules_hub.id)).then(|| model.modules_hub.id.clone());
+    push_match_if(
+        &mut matches,
+        &q,
+        NodeSearchMatch {
+            id: model.modules_hub.id.clone(),
+            label: model.modules_hub.label.clone(),
+            subtitle: format!("{} items", model.modules_hub.count),
+            region: LayoutRegion::Modules,
+            collapsed_hub_id: None,
+            inspect_tab: Some(HubKind::Modules),
+        },
+    );
     for mod_entry in &model.modules_hub.items {
         let display_path = crate::settings::mask_sensitive(
             &mod_entry.path,
@@ -722,6 +734,18 @@ pub fn search_roadmap_nodes(
 
     let net_collapsed =
         (!expanded_hubs.contains(&model.network_hub.id)).then(|| model.network_hub.id.clone());
+    push_match_if(
+        &mut matches,
+        &q,
+        NodeSearchMatch {
+            id: model.network_hub.id.clone(),
+            label: model.network_hub.label.clone(),
+            subtitle: format!("{} items", model.network_hub.count),
+            region: LayoutRegion::Network,
+            collapsed_hub_id: None,
+            inspect_tab: Some(HubKind::Network),
+        },
+    );
     for net in &model.network_hub.items {
         let remote = match (&net.remote_addr, net.remote_port) {
             (Some(addr), Some(port)) => format!(" -> {addr}:{port}"),
@@ -753,6 +777,18 @@ pub fn search_roadmap_nodes(
 
     let svc_collapsed =
         (!expanded_hubs.contains(&model.services_hub.id)).then(|| model.services_hub.id.clone());
+    push_match_if(
+        &mut matches,
+        &q,
+        NodeSearchMatch {
+            id: model.services_hub.id.clone(),
+            label: model.services_hub.label.clone(),
+            subtitle: format!("{} items", model.services_hub.count),
+            region: LayoutRegion::Services,
+            collapsed_hub_id: None,
+            inspect_tab: Some(HubKind::Services),
+        },
+    );
     for svc in &model.services_hub.items {
         let subtitle = format!("{} ({})", svc.display_name, svc.state);
         push_match_if(

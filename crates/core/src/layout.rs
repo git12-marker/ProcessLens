@@ -141,7 +141,8 @@ pub struct LayoutOptions {
     pub layout_mode: GraphLayoutMode,
 }
 
-/// Exact geometry constants matching `ui/src/lib/roadmap/layout.ts`.
+/// Shared Process Graph geometry constants (world coordinates in px).
+/// Focus sits at the origin; ancestors step left along `-X`, children and hubs sit right along `+X`.
 pub mod layout_constants {
     pub const FOCUS_X: f64 = 0.0;
     pub const FOCUS_Y: f64 = 0.0;

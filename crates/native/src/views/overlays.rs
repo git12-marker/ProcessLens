@@ -21,59 +21,102 @@ const INTERVAL_PRESETS_MS: &[(u32, &str)] = &[
     (5_000, "5 seconds"),
 ];
 
+enum KeyToken {
+    Chip(&'static str),
+    Sep(&'static str),
+}
+
 struct ShortcutRow {
     action: &'static str,
-    keys: &'static [&'static str],
+    tokens: &'static [KeyToken],
 }
 
 const SHORTCUT_ROWS: &[ShortcutRow] = &[
     ShortcutRow {
         action: "Focus search in active view",
-        keys: &["/", "Ctrl+F"],
+        tokens: &[
+            KeyToken::Chip("/"),
+            KeyToken::Sep("or"),
+            KeyToken::Chip("Ctrl+F"),
+        ],
     },
     ShortcutRow {
         action: "Pause or resume live updates",
-        keys: &["Ctrl+R"],
+        tokens: &[KeyToken::Chip("Ctrl+R")],
     },
     ShortcutRow {
         action: "Open Process Graph for selected process",
-        keys: &["Ctrl+Enter"],
+        tokens: &[KeyToken::Chip("Ctrl+Enter")],
     },
     ShortcutRow {
         action: "Open “Why is this here?” evidence panel",
-        keys: &["W"],
+        tokens: &[KeyToken::Chip("W")],
     },
     ShortcutRow {
         action: "Go back in Process Graph history",
-        keys: &["Alt+Left", "Backspace"],
+        tokens: &[
+            KeyToken::Chip("Alt+Left"),
+            KeyToken::Sep("or"),
+            KeyToken::Chip("Backspace"),
+        ],
     },
     ShortcutRow {
         action: "Close menu/dialog, blur search, clear highlight, or return to Explorer",
-        keys: &["Esc"],
+        tokens: &[KeyToken::Chip("Esc")],
     },
     ShortcutRow {
         action: "Navigate process rows or graph cards",
-        keys: &["Arrows"],
+        tokens: &[KeyToken::Chip("Arrows")],
+    },
+    ShortcutRow {
+        action: "Move through Process Graph search matches and reveal the active match",
+        tokens: &[
+            KeyToken::Chip("Up"),
+            KeyToken::Sep("/"),
+            KeyToken::Chip("Down"),
+            KeyToken::Sep("+"),
+            KeyToken::Chip("Enter"),
+        ],
+    },
+    ShortcutRow {
+        action: "Switch tabs when an Inspector tab is focused",
+        tokens: &[
+            KeyToken::Chip("Left"),
+            KeyToken::Sep("/"),
+            KeyToken::Chip("Right"),
+            KeyToken::Sep("/"),
+            KeyToken::Chip("Home"),
+            KeyToken::Sep("/"),
+            KeyToken::Chip("End"),
+        ],
     },
     ShortcutRow {
         action: "Focus Process Graph on selected node",
-        keys: &["R"],
+        tokens: &[KeyToken::Chip("R")],
     },
     ShortcutRow {
         action: "Zoom Process Graph in or out",
-        keys: &["+", "-"],
+        tokens: &[
+            KeyToken::Chip("+"),
+            KeyToken::Sep("or"),
+            KeyToken::Chip("-"),
+        ],
     },
     ShortcutRow {
         action: "Fit Process Graph to view",
-        keys: &["0"],
+        tokens: &[KeyToken::Chip("0")],
     },
     ShortcutRow {
         action: "Open card context menu on focused graph node",
-        keys: &["Shift+F10", "ContextMenu"],
+        tokens: &[
+            KeyToken::Chip("Shift+F10"),
+            KeyToken::Sep("or"),
+            KeyToken::Chip("ContextMenu"),
+        ],
     },
     ShortcutRow {
         action: "Open this keyboard shortcuts sheet",
-        keys: &["?"],
+        tokens: &[KeyToken::Chip("?")],
     },
 ];
 
@@ -753,7 +796,7 @@ pub fn render_shortcuts_modal(
     let ctx = ui.ctx().clone();
     let viewport = ctx.content_rect();
     let mut closed = render_backdrop(&ctx, tokens, "shortcuts_modal_backdrop", viewport);
-    let modal_w = 500.0_f32.min((viewport.width() - 32.0).max(260.0));
+    let modal_w = 560.0_f32.min((viewport.width() - 32.0).max(260.0));
     let mut focusable = Vec::new();
     let mut initial_focus = None;
     let tab_dir = take_tab_dir(&ctx, *focus_initialized);
@@ -761,6 +804,7 @@ pub fn render_shortcuts_modal(
     Area::new(Id::unique("shortcuts_modal_area"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_size(Vec2::new(modal_w, (viewport.height() - 64.0).max(240.0)))
         .constrain_to(viewport.shrink(12.0))
         .show(&ctx, |ui| {
             modal_frame(tokens, modal_w).show(ui, |ui| {
@@ -798,7 +842,7 @@ pub fn render_shortcuts_modal(
                                         for row in SHORTCUT_ROWS {
                                             ui.horizontal(|ui| {
                                                 ui.set_width(ui.available_width());
-                                                let keys_w = 192.0;
+                                                let keys_w = 216.0;
                                                 let desc_w = (ui.available_width() - keys_w - 8.0)
                                                     .max(100.0);
                                                 ui.allocate_ui_with_layout(
@@ -821,18 +865,22 @@ pub fn render_shortcuts_modal(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                                        for (idx, k) in
-                                                            row.keys.iter().enumerate().rev()
-                                                        {
-                                                            draw_kbd_chip(ui, tokens, k);
-                                                            if idx > 0 {
-                                                                ui.label(
-                                                                    egui::RichText::new("or")
-                                                                        .font(FontId::proportional(
-                                                                            tokens.text_xs,
-                                                                        ))
-                                                                        .color(tokens.ink_3),
-                                                                );
+                                                        for tok in row.tokens.iter().rev() {
+                                                            match tok {
+                                                                KeyToken::Chip(k) => {
+                                                                    draw_kbd_chip(ui, tokens, k);
+                                                                }
+                                                                KeyToken::Sep(s) => {
+                                                                    ui.label(
+                                                                        egui::RichText::new(*s)
+                                                                            .font(
+                                                                                FontId::proportional(
+                                                                                    tokens.text_xs,
+                                                                                ),
+                                                                            )
+                                                                            .color(tokens.ink_3),
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     },
@@ -1551,6 +1599,7 @@ mod tests {
             ancestor_depth: 5,
             show_exited_children: true,
             hide_sensitive_values: false,
+            ..AppSettings::default()
         };
         save_to_path(&path, &initial).expect("seed settings");
         let disk_before = fs::read_to_string(&path).expect("read seed");
@@ -1675,6 +1724,7 @@ mod tests {
             ancestor_depth: 8,
             show_exited_children: false,
             hide_sensitive_values: true,
+            ..AppSettings::default()
         };
         save_to_path(&path, &initial).expect("seed non-default settings");
         let disk_before = fs::read_to_string(&path).expect("read seed");
@@ -1813,6 +1863,79 @@ mod tests {
             "expected svchost entry in glossary text, got: {gtext}"
         );
         assert!(!gtext.contains("Catalog signature"));
+    }
+
+    #[test]
+    fn shortcuts_modal_renders_cleanly_at_min_window_1024x640() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = crate::theme::tokens_for(true);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 640.0));
+
+        let mut init = false;
+        let mut text_items: Vec<(String, egui::Rect)> = Vec::new();
+        for frame in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!super::render_shortcuts_modal(ui, &tokens, &mut init));
+                },
+            );
+            out.textures_delta.clear();
+            text_items = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.job.text.clone(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+
+        let joined = text_items
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("Up"), "missing Up: {joined}");
+        assert!(joined.contains("Down"), "missing Down: {joined}");
+        assert!(joined.contains("+"), "missing + separator: {joined}");
+        assert!(joined.contains("Enter"), "missing Enter: {joined}");
+        assert!(
+            !joined.contains("Down or Up") && !joined.contains("Enter or Down"),
+            "search row must not use 'or' separators: {joined}"
+        );
+
+        // Verify description and key chips on the Inspector-tab row do not overlap and stay inside 1024x640.
+        let tab_desc = text_items
+            .iter()
+            .find(|(t, _)| t.contains("Switch tabs when an Inspector tab is focused"))
+            .expect("tab switching row description");
+        let left_chip = text_items
+            .iter()
+            .find(|(t, _)| t == "Left")
+            .expect("Left chip");
+        assert!(
+            tab_desc.1.right() <= left_chip.1.left(),
+            "description {:?} overlapped Left chip {:?}",
+            tab_desc.1,
+            left_chip.1
+        );
+        for (txt, rect) in &text_items {
+            assert!(
+                rect.left() >= -1.0
+                    && rect.top() >= -1.0
+                    && rect.right() <= 1025.0
+                    && rect.bottom() <= 641.0,
+                "text '{txt}' rect {rect:?} escaped 1024x640 viewport"
+            );
+        }
     }
 
     #[test]

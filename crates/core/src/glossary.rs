@@ -1,13 +1,13 @@
 //! Pure ProcessLens glossary terms and case-insensitive filter helper.
 
-/// Single glossary entry matching the v0.1.2 ProcessLens glossary.
+/// Single glossary entry displayed in the ProcessLens glossary drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlossaryEntry {
     pub term: &'static str,
     pub definition: &'static str,
 }
 
-/// Complete set of 20 ProcessLens v0.1.2 glossary entries.
+/// Complete set of 20 ProcessLens glossary entries.
 pub const GLOSSARY_ENTRIES: &[GlossaryEntry] = &[
     GlossaryEntry {
         term: "PID (Process Identifier)",
@@ -75,7 +75,7 @@ pub const GLOSSARY_ENTRIES: &[GlossaryEntry] = &[
     },
     GlossaryEntry {
         term: "Catalog signature",
-        definition: "A signature stored in a separate Windows catalog file rather than inside the executable itself. Catalog signatures are not checked in v0.1.3-beta.2.",
+        definition: "A signature stored in a separate Windows catalog file rather than inside the executable itself. Catalog signatures are not checked in v0.1.3-beta.3.",
     },
     GlossaryEntry {
         term: "File metadata (CompanyName)",

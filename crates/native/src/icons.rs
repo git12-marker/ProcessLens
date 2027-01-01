@@ -1,11 +1,11 @@
-//! Vector icon renderer mirroring all icon geometries from `ui/src/components/Icon.svelte`.
+//! Procedural vector icon renderer for the native ProcessLens desktop UI.
 
 use std::f32::consts::PI;
 
 use egui::epaint::PathStroke;
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
-/// All vector icons mirrored from `ui/src/components/Icon.svelte`.
+/// All vector icons rendered by the native desktop UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconName {
     List,
@@ -93,7 +93,7 @@ impl IconName {
         IconName::Grip,
     ];
 
-    /// Canonical kebab-case identifier matching `Icon.svelte`.
+    /// Canonical kebab-case identifier for the icon.
     pub const fn as_str(self) -> &'static str {
         match self {
             IconName::List => "list",
@@ -514,7 +514,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: IconName, color: Color32) 
     }
 }
 
-/// Closed crescent polygon matching `Icon.svelte`'s `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z`.
+/// Closed crescent polygon matching SVG path `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z`.
 ///
 /// Both circular arcs share exact intersection endpoints on the `r = 9.0` outer circle so the
 /// contour closes seamlessly with no gap or kink.

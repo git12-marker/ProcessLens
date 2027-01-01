@@ -7,6 +7,23 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3-beta.3] - 2026-12-31
+
+### Added
+
+- **Persistent graph preferences**: persist `layoutMode`, `viewMode`, `showMinimap`, `inspectorOpen`, `inspectorWidthPx` (`300..=520`), and `hintDismissed` under `settings.graph` while omitting defaults on serialization for backwards compatibility with older `settings.json` files; defer writes during Inspector splitter drag and restore cleanly on Settings reset/cancel.
+- **Search popover keyboard navigation**: navigate Process Graph search matches with `ArrowUp`/`ArrowDown` (auto-scrolling the active row into view) and reveal the active match with `Enter`, keeping focus locked inside the input (including on zero-match queries) while preserving horizontal cursor movement and capping displayed results at 40 with a truncation notice.
+- **Inspector tab keyboard navigation**: switch Inspector tabs with `ArrowLeft`/`ArrowRight` (wrapping), `Home` (**Details**), and `End` (**Services**) using native `egui` focus-lock filtering and AccessKit focus actions without conflicting with canvas navigation.
+- **Expanded-hub readability**: show concise truncation subtitles (`12 of N · Inspector`) on expanded hubs exceeding the 12-item preview cap and unscaled hover tooltips for `HubItem` cards (masking module paths when **Hide sensitive values** is enabled).
+- **Current known limitations log**: added `docs/KNOWN_LIMITATIONS.md` describing the native Rust `v0.1.3-beta.3` app.
+
+### Changed
+
+- **Search highlighting across views**: match hub labels (`modules`, `network endpoints`, `services`) alongside items; dim non-matching cards/edges during active search while keeping a dedicated highlight ring on matching focus/selected nodes, highlighting matches on the minimap, and highlighting Outline rows without hiding structure.
+- **Inspector reveal continuity**: clicking a `HubItem` or revealing a search match (including remote network endpoints with addresses and ports) selects the owning hub/overflow node, focuses the corresponding Inspector tab with its filter pre-filled, and queues off-screen centering; revealing an overflow child never inserts `overflow:*` into `expanded_hubs`, and falling back from an overflow node with zero children resets the tab to **Details**.
+- **Clear `Standard`-mode Hub → Column-1 edge routing**: route `Standard`-mode edges from expanded hubs to Column-1 `HubItem` cards through left/right gutters and horizontal row corridors so connectors do not cross Column-0 cards.
+- **Documentation & metadata**: updated `README.md`, in-app shortcuts sheet, `crates/core/src/README.md`, obsolete legacy comments across `crates/`, and workspace/in-app version strings to `0.1.3-beta.3`.
+
 ## [0.1.3-beta.2] - 2026-12-31
 
 ### Fixed

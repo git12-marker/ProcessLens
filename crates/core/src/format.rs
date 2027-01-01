@@ -1,4 +1,4 @@
-//! Pure display formatting and label helpers matching v0.1.2 UI semantics.
+//! Pure display formatting and label helpers for ProcessLens UI views.
 
 use crate::availability::{InferenceReason, RelationState, UnavailableReason};
 use crate::detail::{ElevationLevel, SignatureStatus};

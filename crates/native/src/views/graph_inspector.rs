@@ -1,4 +1,4 @@
-//! Virtualized 5-tab Process Graph Inspector mirroring `ProcessGraphInspector.svelte`.
+//! Virtualized 5-tab Process Graph Inspector side pane.
 
 use std::collections::HashMap;
 
@@ -7,7 +7,8 @@ use egui::{
     StrokeKind, TextEdit, UiBuilder, Vec2, pos2,
 };
 use processlens_core::{
-    AccessStatus, Evidence, Field, HubKind, HubState, NetProtocol, NodeKind, ProcessKey,
+    AccessStatus, DEFAULT_INSPECTOR_WIDTH_PX, Evidence, Field, HubKind, HubState,
+    MAX_INSPECTOR_WIDTH_PX, MIN_INSPECTOR_WIDTH_PX, NetProtocol, NodeKind, ProcessKey,
     RelationState, ResourceHub, RoadmapModel, RoadmapNode, SensitiveKind, SignatureInfo,
     SignatureStatus, WhyTarget, elevation_label, format_base_address, format_bytes, mask_sensitive,
     signature_status_label, state_label, unavailable_text,
@@ -20,14 +21,14 @@ use crate::theme::{BadgeTone, ThemeTokens, bold_font, semibold_font, state_chip}
 use crate::views::explorer_details::SignatureState;
 
 /// Default width (in px) of the Process Graph Inspector panel.
-pub const DEFAULT_INSPECTOR_WIDTH: f32 = 380.0;
+pub const DEFAULT_INSPECTOR_WIDTH: f32 = DEFAULT_INSPECTOR_WIDTH_PX as f32;
 /// Minimum allowed width (in px) of the Process Graph Inspector panel.
-pub const MIN_INSPECTOR_WIDTH: f32 = 300.0;
+pub const MIN_INSPECTOR_WIDTH: f32 = MIN_INSPECTOR_WIDTH_PX as f32;
 /// Maximum allowed width (in px) of the Process Graph Inspector panel.
-pub const MAX_INSPECTOR_WIDTH: f32 = 520.0;
+pub const MAX_INSPECTOR_WIDTH: f32 = MAX_INSPECTOR_WIDTH_PX as f32;
 /// Keyboard step (in px) when adjusting the Inspector splitter with `ArrowLeft`/`ArrowRight`.
 pub const INSPECTOR_WIDTH_STEP: f32 = 16.0;
-/// Virtualized list row height (in px) matching `.mini-row` in v0.1.2.
+/// Virtualized list row height (in px) for compact Inspector resource rows.
 pub const INSPECTOR_ROW_HEIGHT: f32 = 44.0;
 /// Duration (in seconds) that a copy control shows `"Copied"` feedback.
 pub const INSPECTOR_COPIED_FEEDBACK_SECS: f64 = 1.6;
@@ -105,6 +106,7 @@ pub struct InspectorState {
     pub resizer_drag_start: Option<(f32, f32)>,
     pub copied_field: Option<InspectorCopiedField>,
     pub copied_until: Option<f64>,
+    pub tab_ids: [Option<egui::Id>; 5],
 }
 
 impl Default for InspectorState {
@@ -117,6 +119,7 @@ impl Default for InspectorState {
             resizer_drag_start: None,
             copied_field: None,
             copied_until: None,
+            tab_ids: [None; 5],
         }
     }
 }
@@ -129,6 +132,22 @@ impl InspectorState {
             self.filter_text.clear();
             self.scroll_to_top = true;
         }
+    }
+
+    /// Switches to `tab`, applying an optional pre-filled filter query, and scrolls to top.
+    pub fn focus_tab_with_filter(&mut self, tab: InspectorTab, filter: Option<String>) {
+        self.active_tab = tab;
+        self.filter_text = filter.unwrap_or_default();
+        self.scroll_to_top = true;
+    }
+
+    /// Returns `true` when an Inspector tab or the Inspector splitter currently owns focus.
+    pub fn owns_horizontal_arrows(&self, ctx: &egui::Context) -> bool {
+        let Some(focused) = ctx.memory(|m| m.focused()) else {
+            return false;
+        };
+        focused == egui::Id::unique("graph_inspector_split_resizer")
+            || self.tab_ids.contains(&Some(focused))
     }
 
     /// Records `"Copied"` feedback starting at `now_s`.
@@ -239,10 +258,14 @@ pub fn render_inspector_splitter(
         });
         if left {
             state.width = (state.width + INSPECTOR_WIDTH_STEP).min(MAX_INSPECTOR_WIDTH);
+            ui.ctx()
+                .memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             ui.ctx().request_repaint();
         }
         if right {
             state.width = (state.width - INSPECTOR_WIDTH_STEP).max(MIN_INSPECTOR_WIDTH);
+            ui.ctx()
+                .memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             ui.ctx().request_repaint();
         }
     }
@@ -309,7 +332,7 @@ pub fn render_graph_inspector(
                     action = InspectorAction::Close;
                 }
 
-                if let Some(next_tab) = render_tab_bar(ui, tokens, model, state.active_tab) {
+                if let Some(next_tab) = render_tab_bar(ui, tokens, model, state) {
                     state.set_tab(next_tab);
                     if action == InspectorAction::None {
                         action = InspectorAction::TabChanged(next_tab);
@@ -386,9 +409,10 @@ fn render_tab_bar(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     model: &RoadmapModel,
-    active_tab: InspectorTab,
+    state: &mut InspectorState,
 ) -> Option<InspectorTab> {
     let mut clicked_tab = None;
+    let active_tab = state.active_tab;
     let tabs = [
         (InspectorTab::Details, None),
         (InspectorTab::Children, Some(model.total_children_count)),
@@ -396,6 +420,11 @@ fn render_tab_bar(
         (InspectorTab::Network, Some(model.network_hub.count)),
         (InspectorTab::Services, Some(model.services_hub.count)),
     ];
+    let mut focused_idx: Option<usize> = None;
+    let horizontal_lock = egui::EventFilter {
+        horizontal_arrows: true,
+        ..Default::default()
+    };
 
     let resp = egui::Frame::new()
         .fill(tokens.paper_2)
@@ -415,10 +444,26 @@ fn render_tab_bar(
                         |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                for (tab, count) in tabs {
+                                for (idx, (tab, count)) in tabs.into_iter().enumerate() {
                                     let active = active_tab == tab;
                                     let tab_resp =
                                         draw_inspector_tab(ui, tokens, tab.label(), count, active);
+                                    state.tab_ids[idx] = Some(tab_resp.id);
+                                    if tab_resp.clicked() {
+                                        tab_resp.request_focus();
+                                        ui.ctx().memory_mut(|m| {
+                                            m.set_focus_lock_filter(tab_resp.id, horizontal_lock);
+                                        });
+                                        if !active {
+                                            clicked_tab = Some(tab);
+                                        }
+                                    }
+                                    if tab_resp.has_focus() {
+                                        focused_idx = Some(idx);
+                                        ui.ctx().memory_mut(|m| {
+                                            m.set_focus_lock_filter(tab_resp.id, horizontal_lock);
+                                        });
+                                    }
                                     let acc_label = match count {
                                         Some(c) => format!("{} ({c})", tab.label()),
                                         None => tab.label().to_string(),
@@ -428,10 +473,8 @@ fn render_tab_bar(
                                         node.set_label(acc_label);
                                         node.set_selected(active);
                                         node.add_action(egui::accesskit::Action::Click);
+                                        node.add_action(egui::accesskit::Action::Focus);
                                     });
-                                    if tab_resp.clicked() && !active {
-                                        clicked_tab = Some(tab);
-                                    }
                                 }
                             });
                         },
@@ -439,6 +482,42 @@ fn render_tab_bar(
                 });
         })
         .response;
+
+    if let Some(idx) = focused_idx
+        && !ui.ctx().text_edit_focused()
+        && !ui.ctx().any_popup_open()
+    {
+        let (left, right, home, end) = ui.ctx().input_mut(|i| {
+            let left = i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+            let right = i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
+            let home = i.consume_key(egui::Modifiers::NONE, Key::Home);
+            let end = i.consume_key(egui::Modifiers::NONE, Key::End);
+            (left, right, home, end)
+        });
+        let next_idx = if home {
+            Some(0)
+        } else if end {
+            Some(tabs.len() - 1)
+        } else if right {
+            Some((idx + 1) % tabs.len())
+        } else if left {
+            Some((idx + tabs.len() - 1) % tabs.len())
+        } else {
+            None
+        };
+        if let Some(target_idx) = next_idx {
+            let target_tab = tabs[target_idx].0;
+            clicked_tab = Some(target_tab);
+            if let Some(next_id) = state.tab_ids[target_idx] {
+                ui.ctx().memory_mut(|m| {
+                    m.move_focus(egui::FocusDirection::None);
+                    m.request_focus(next_id);
+                    m.set_focus_lock_filter(next_id, horizontal_lock);
+                });
+            }
+            ui.ctx().request_repaint();
+        }
+    }
 
     ui.painter().hline(
         resp.rect.x_range(),
@@ -1397,13 +1476,29 @@ fn build_list_rows(
             .iter()
             .filter(|n| {
                 let proto = protocol_upper(n.protocol);
-                let local = format!("{proto} {}:{}", n.local_addr, n.local_port);
-                let remote = format!(
-                    "{} {}",
+                let remote_ascii = match (&n.remote_addr, n.remote_port) {
+                    (Some(addr), Some(port)) => format!(" -> {addr}:{port}"),
+                    (Some(addr), None) => format!(" -> {addr}"),
+                    (None, Some(port)) => format!(" -> :{port}"),
+                    (None, None) => String::new(),
+                };
+                let remote_unicode = match (&n.remote_addr, n.remote_port) {
+                    (Some(addr), Some(port)) => format!(" → {addr}:{port}"),
+                    (Some(addr), None) => format!(" → {addr}"),
+                    (None, Some(port)) => format!(" → :{port}"),
+                    (None, None) => String::new(),
+                };
+                let searchable_primary = format!(
+                    "{proto} {}:{}{remote_ascii} {proto}  {}:{}{remote_unicode}",
+                    n.local_addr, n.local_port, n.local_addr, n.local_port
+                );
+                let searchable_secondary = format!(
+                    "{} {} {}",
                     n.remote_addr.as_deref().unwrap_or(""),
+                    n.remote_port.map(|p| p.to_string()).unwrap_or_default(),
                     n.state.as_deref().unwrap_or("")
                 );
-                matches(&local, &remote)
+                matches(&searchable_primary, &searchable_secondary)
             })
             .map(|n| {
                 let proto = protocol_upper(n.protocol);
@@ -1947,5 +2042,195 @@ mod tests {
         let id0 = egui::Id::unique(("graph_inspector_row_tip", 0usize, "dup.dll"));
         let id1 = egui::Id::unique(("graph_inspector_row_tip", 1usize, "dup.dll"));
         assert_ne!(id0, id1);
+    }
+
+    #[test]
+    fn inspector_tablist_keyboard_navigation_and_filter_handoff() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let model = sample_model_for_inspector();
+        let mut state = InspectorState::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 400.0));
+
+        let run_key = |state: &mut InspectorState, key: Option<Key>| {
+            let events = key
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: Some(k),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(next) = render_tab_bar(ui, &tokens, &model, state) {
+                        state.set_tab(next);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Initial pass populates tab IDs; focus the Details tab (index 0).
+        run_key(&mut state, None);
+        let details_id = state.tab_ids[0].expect("details tab id");
+        ctx.memory_mut(|m| m.request_focus(details_id));
+        run_key(&mut state, None);
+        assert!(state.owns_horizontal_arrows(&ctx));
+
+        // ArrowRight: Details -> Children
+        run_key(&mut state, Some(Key::ArrowRight));
+        assert_eq!(state.active_tab, InspectorTab::Children);
+        // ArrowLeft wraps: Children -> Details -> Services
+        run_key(&mut state, Some(Key::ArrowLeft));
+        assert_eq!(state.active_tab, InspectorTab::Details);
+        run_key(&mut state, Some(Key::ArrowLeft));
+        assert_eq!(state.active_tab, InspectorTab::Services);
+        // Home -> Details, End -> Services
+        run_key(&mut state, Some(Key::Home));
+        assert_eq!(state.active_tab, InspectorTab::Details);
+        run_key(&mut state, Some(Key::End));
+        assert_eq!(state.active_tab, InspectorTab::Services);
+
+        // focus_tab_with_filter switches tab, applies filter, and schedules scroll_to_top.
+        state.scroll_to_top = false;
+        state.focus_tab_with_filter(InspectorTab::Modules, Some("dup.dll".to_string()));
+        assert_eq!(state.active_tab, InspectorTab::Modules);
+        assert_eq!(state.filter_text, "dup.dll");
+        assert!(state.scroll_to_top);
+    }
+
+    #[test]
+    fn inspector_tablist_consecutive_arrows_never_double_step_or_escape_focus() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let model = sample_model_for_inspector();
+        let mut state = InspectorState::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(620.0, 400.0));
+        let mut left_neighbor_id = None;
+
+        let run_frame =
+            |state: &mut InspectorState, key: Option<Key>, left_id_out: &mut Option<egui::Id>| {
+                let events = key
+                    .map(|k| {
+                        vec![egui::Event::Key {
+                            key: k,
+                            physical_key: Some(k),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }]
+                    })
+                    .unwrap_or_default();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let neighbor = ui.button("Left neighbor");
+                            *left_id_out = Some(neighbor.id);
+                            ui.allocate_ui(Vec2::new(440.0, 48.0), |ui| {
+                                if let Some(next) = render_tab_bar(ui, &tokens, &model, state) {
+                                    state.set_tab(next);
+                                }
+                            });
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+            };
+
+        // Initial render populates tab IDs; click/focus Details without an idle frame before ArrowRight.
+        run_frame(&mut state, None, &mut left_neighbor_id);
+        let left_id = left_neighbor_id.expect("left neighbor id");
+        let details_id = state.tab_ids[0].expect("details tab id");
+        ctx.memory_mut(|m| m.request_focus(details_id));
+        run_frame(&mut state, None, &mut left_neighbor_id);
+
+        let steps = [
+            (Key::ArrowRight, 1, InspectorTab::Children),
+            (Key::ArrowRight, 2, InspectorTab::Modules),
+            (Key::ArrowLeft, 1, InspectorTab::Children),
+            (Key::ArrowLeft, 0, InspectorTab::Details),
+            (Key::ArrowLeft, 4, InspectorTab::Services),
+            (Key::Home, 0, InspectorTab::Details),
+            (Key::End, 4, InspectorTab::Services),
+        ];
+        for (k, expected_idx, expected_tab) in steps {
+            run_frame(&mut state, Some(k), &mut left_neighbor_id);
+            assert_eq!(state.active_tab, expected_tab, "key={k:?}");
+            let focused = ctx.memory(|m| m.focused());
+            assert_ne!(
+                focused,
+                Some(left_id),
+                "focus escaped to left neighbor on key={k:?}"
+            );
+            assert_eq!(
+                focused, state.tab_ids[expected_idx],
+                "focus mismatch after key={k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspector_network_filter_matches_remote_endpoint_search_label() {
+        let mut model = sample_model_for_inspector();
+        model.network_hub.items = vec![
+            processlens_core::NetworkEndpoint {
+                protocol: NetProtocol::Tcp4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 54321,
+                remote_addr: Some("93.184.216.34".to_string()),
+                remote_port: Some(443),
+                state: Some("ESTABLISHED".to_string()),
+            },
+            processlens_core::NetworkEndpoint {
+                protocol: NetProtocol::Tcp4,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 54322,
+                remote_addr: Some("10.0.0.5".to_string()),
+                remote_port: Some(80),
+                state: Some("ESTABLISHED".to_string()),
+            },
+        ];
+        model.network_hub.count = 2;
+        model.network_hub.state = HubState::Observed;
+
+        let matches = processlens_core::search_roadmap_nodes(
+            &model,
+            "93.184.216.34",
+            &std::collections::BTreeSet::new(),
+            false,
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].label,
+            "TCP4 127.0.0.1:54321 -> 93.184.216.34:443"
+        );
+
+        // Search reveal filter string finds exactly the matching remote endpoint row.
+        let rows = build_list_rows(&model, InspectorTab::Network, &matches[0].label, false);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].primary.contains("127.0.0.1:54321"));
+        assert!(rows[0].primary.contains("93.184.216.34:443"));
+
+        // Canvas HubItem label ("TCP4 127.0.0.1:54322") also still matches.
+        let local_rows =
+            build_list_rows(&model, InspectorTab::Network, "TCP4 127.0.0.1:54322", false);
+        assert_eq!(local_rows.len(), 1);
+        assert!(local_rows[0].primary.contains("10.0.0.5:80"));
     }
 }

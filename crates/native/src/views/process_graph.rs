@@ -8,7 +8,8 @@ use egui::{
     Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, pos2,
 };
 use processlens_core::{
-    GraphLayoutMode, LayoutFilters, LayoutRegion, NodeSearchMatch, ProcessKey, ProcessRecord,
+    GraphLayoutMode, GraphPreferences, GraphViewMode, LayoutFilters, LayoutRegion,
+    MAX_INSPECTOR_WIDTH_PX, MIN_INSPECTOR_WIDTH_PX, NodeSearchMatch, ProcessKey, ProcessRecord,
     RemovedRow, RoadmapMode, RoadmapModel, RoadmapOptions, SnapshotDiff, TimestampMs, WhyTarget,
     apply_tick_to_roadmap, get_node_by_id, search_roadmap_nodes,
 };
@@ -39,14 +40,7 @@ pub const DEFAULT_MAX_CHILDREN: usize = 8;
 
 const SPLITTER_WIDTH: f32 = 5.0;
 const MAX_MISSED_TICKS: usize = 64;
-
-/// Active presentation mode inside the Process Graph left pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GraphViewMode {
-    #[default]
-    Canvas,
-    Outline,
-}
+const MAX_SEARCH_MATCHES: usize = 40;
 
 /// Entry stored in the Process Graph back stack and breadcrumb trail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +88,8 @@ pub struct ProcessGraphState {
     pub search_query: String,
     pub search_popover_open: bool,
     pub search_popover_rect: Option<Rect>,
+    pub search_active_index: usize,
+    pub search_scroll_active_into_view: bool,
     pub focus_search_requested: bool,
     pub search_input_id: Option<egui::Id>,
     pub hint_dismissed: bool,
@@ -126,6 +122,8 @@ impl Default for ProcessGraphState {
             search_query: String::new(),
             search_popover_open: true,
             search_popover_rect: None,
+            search_active_index: 0,
+            search_scroll_active_into_view: false,
             focus_search_requested: false,
             search_input_id: None,
             hint_dismissed: false,
@@ -138,6 +136,41 @@ impl Default for ProcessGraphState {
 }
 
 impl ProcessGraphState {
+    /// Seeds a new [`ProcessGraphState`] from persisted [`GraphPreferences`].
+    pub fn from_preferences(prefs: GraphPreferences) -> Self {
+        let mut st = Self::default();
+        st.apply_preferences(prefs);
+        st
+    }
+
+    /// Applies persisted [`GraphPreferences`] without touching session-transient filters or lock.
+    pub fn apply_preferences(&mut self, prefs: GraphPreferences) {
+        self.layout_mode = prefs.layout_mode;
+        self.view_mode = prefs.view_mode;
+        self.canvas.show_minimap = prefs.show_minimap;
+        self.side_panel_open = prefs.inspector_open;
+        self.inspector.width = f32::from(
+            prefs
+                .inspector_width_px
+                .clamp(MIN_INSPECTOR_WIDTH_PX, MAX_INSPECTOR_WIDTH_PX),
+        );
+        self.hint_dismissed = prefs.hint_dismissed;
+        self.canvas.hint_dismissed = prefs.hint_dismissed;
+    }
+
+    /// Snapshots the currently active persistable [`GraphPreferences`].
+    pub fn current_preferences(&self) -> GraphPreferences {
+        GraphPreferences {
+            layout_mode: self.layout_mode,
+            view_mode: self.view_mode,
+            show_minimap: self.canvas.show_minimap,
+            inspector_open: self.side_panel_open,
+            inspector_width_px: (self.inspector.width.round() as u16)
+                .clamp(MIN_INSPECTOR_WIDTH_PX, MAX_INSPECTOR_WIDTH_PX),
+            hint_dismissed: self.hint_dismissed || self.canvas.hint_dismissed,
+        }
+    }
+
     /// Returns the sanitized [`RoadmapOptions`] for the current viewport width and override.
     pub fn options(&self, settings_depth: usize, viewport_width_px: f32) -> RoadmapOptions {
         RoadmapOptions {
@@ -150,7 +183,7 @@ impl ProcessGraphState {
         }
     }
 
-    /// Transitions focus to `key`, updating `back_stack` and `breadcrumb` identically to v0.1.2.
+    /// Transitions focus to `key`, updating `back_stack` and `breadcrumb`.
     pub fn open(&mut self, key: ProcessKey, label: String, push_history: bool) {
         let prev_key = self.focus_key;
         let prev_label = self
@@ -232,31 +265,64 @@ impl ProcessGraphState {
         self.ancestor_depth_override = Some((current + 3).min(MAX_ANCESTOR_DEPTH));
     }
 
-    /// Expands a collapsed hub (if any), selects the target, opens Inspector to its tab, and clears search.
+    /// Expands a collapsed resource hub (if any), selects the target (or owning overflow node),
+    /// centers off-screen targets on canvas, opens Inspector pre-filtered to hub/overflow items,
+    /// and clears search.
     pub fn reveal_match(&mut self, m: &NodeSearchMatch) {
-        if let Some(hub_id) = &m.collapsed_hub_id {
+        if let Some(hub_id) = &m.collapsed_hub_id
+            && hub_id.starts_with("hub:")
+        {
             self.expanded_hubs.insert(hub_id.clone());
         }
-        self.selected_node_id = Some(m.id.clone());
+
         if let Some(tab) = m.inspect_tab {
-            self.inspector.set_tab(InspectorTab::from_hub_kind(tab));
-        } else if m.region == LayoutRegion::Children && m.collapsed_hub_id.is_some() {
-            self.inspector.set_tab(InspectorTab::Children);
-        } else if let Some(model) = &self.model {
-            if m.id == model.modules_hub.id {
-                self.inspector.set_tab(InspectorTab::Modules);
-            } else if m.id == model.network_hub.id {
-                self.inspector.set_tab(InspectorTab::Network);
-            } else if m.id == model.services_hub.id {
-                self.inspector.set_tab(InspectorTab::Services);
-            } else if m.id == format!("overflow:{}", model.focus.id) {
-                self.inspector.set_tab(InspectorTab::Children);
-            } else {
-                self.inspector.set_tab(InspectorTab::Details);
+            self.selected_node_id = Some(m.id.clone());
+            self.canvas.pending_center_node_id = Some(m.id.clone());
+            let is_hub_header = m.collapsed_hub_id.is_none()
+                && self.model.as_ref().is_some_and(|model| {
+                    m.id == model.modules_hub.id
+                        || m.id == model.network_hub.id
+                        || m.id == model.services_hub.id
+                })
+                && matches!(
+                    m.label.as_str(),
+                    "modules" | "network endpoints" | "services"
+                );
+            let filter = (!is_hub_header).then(|| m.label.clone());
+            self.inspector
+                .focus_tab_with_filter(InspectorTab::from_hub_kind(tab), filter);
+        } else if m.region == LayoutRegion::Children
+            && let Some(overflow_id) = &m.collapsed_hub_id
+        {
+            self.selected_node_id = Some(overflow_id.clone());
+            self.canvas.pending_center_node_id = Some(overflow_id.clone());
+            self.inspector
+                .focus_tab_with_filter(InspectorTab::Children, Some(m.label.clone()));
+        } else {
+            self.selected_node_id = Some(m.id.clone());
+            self.canvas.pending_center_node_id = Some(m.id.clone());
+            if let Some(model) = &self.model {
+                if m.id == model.modules_hub.id {
+                    self.inspector
+                        .focus_tab_with_filter(InspectorTab::Modules, None);
+                } else if m.id == model.network_hub.id {
+                    self.inspector
+                        .focus_tab_with_filter(InspectorTab::Network, None);
+                } else if m.id == model.services_hub.id {
+                    self.inspector
+                        .focus_tab_with_filter(InspectorTab::Services, None);
+                } else if m.id == format!("overflow:{}", model.focus.id) {
+                    self.inspector
+                        .focus_tab_with_filter(InspectorTab::Children, None);
+                } else {
+                    self.inspector.set_tab(InspectorTab::Details);
+                }
             }
         }
         self.side_panel_open = true;
         self.search_query.clear();
+        self.search_active_index = 0;
+        self.search_scroll_active_into_view = false;
     }
 
     /// Returns `true` if a node is selected or hover highlighting is active on the canvas.
@@ -310,11 +376,17 @@ impl ProcessGraphState {
                     .as_ref()
                     .is_some_and(|prev| prev.focus.id == model.focus.id);
                 if same_focus {
-                    let keep_selection = self
-                        .selected_node_id
+                    let prev_selected = self.selected_node_id.clone();
+                    let keep_selection = prev_selected
                         .as_deref()
                         .is_some_and(|id| selectable_node_exists(&model, id));
-                    if self.selected_node_id.is_some() && !keep_selection {
+                    if prev_selected.is_some() && !keep_selection {
+                        let overflow_id = format!("overflow:{}", model.focus.id);
+                        if prev_selected.as_deref() == Some(overflow_id.as_str())
+                            && model.total_children_count == 0
+                        {
+                            self.inspector.set_tab(InspectorTab::Details);
+                        }
                         self.selected_node_id = Some(model.focus.id.clone());
                     }
                 } else {
@@ -646,6 +718,8 @@ pub fn render_process_graph(
                 match state.view_mode {
                     GraphViewMode::Canvas => {
                         state.canvas.hint_dismissed = state.hint_dismissed;
+                        let inspector_owns_arrows =
+                            state.inspector.owns_horizontal_arrows(left_ui.ctx());
                         let canvas_action = render_graph_canvas(
                             &mut left_ui,
                             tokens,
@@ -660,6 +734,7 @@ pub fn render_process_graph(
                                 records_by_id,
                                 hide_sensitive,
                                 search_popover_rect,
+                                inspector_owns_arrows,
                                 reduce_motion,
                             },
                         );
@@ -678,6 +753,8 @@ pub fn render_process_graph(
                             tokens,
                             &model_snapshot,
                             state.filters,
+                            &state.search_query,
+                            hide_sensitive,
                         );
                         if action == ProcessGraphAction::None {
                             action = apply_outline_action(state, outline_action);
@@ -755,6 +832,26 @@ fn apply_canvas_action(
         GraphCanvasAction::None => ProcessGraphAction::None,
         GraphCanvasAction::SelectNode(id) => {
             state.select_node(id);
+            ProcessGraphAction::None
+        }
+        GraphCanvasAction::SelectHubItem {
+            hub_id,
+            filter_query,
+        } => {
+            let tab = if hub_id == model.modules_hub.id {
+                InspectorTab::Modules
+            } else if hub_id == model.network_hub.id {
+                InspectorTab::Network
+            } else if hub_id == model.services_hub.id {
+                InspectorTab::Services
+            } else {
+                InspectorTab::Details
+            };
+            state.selected_node_id = Some(hub_id);
+            state
+                .inspector
+                .focus_tab_with_filter(tab, Some(filter_query));
+            state.side_panel_open = true;
             ProcessGraphAction::None
         }
         GraphCanvasAction::ClearSelection => {
@@ -1244,7 +1341,7 @@ fn render_two_bar_header(
                         );
 
                         // Search box (196 px)
-                        search_box_rect = render_search_box(ui, tokens, state);
+                        search_box_rect = render_search_box(ui, tokens, state, model, hide_sensitive);
                     });
                 });
 
@@ -1406,7 +1503,74 @@ fn render_search_box(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     state: &mut ProcessGraphState,
+    model: &RoadmapModel,
+    hide_sensitive: bool,
 ) -> Rect {
+    // Handle popover ArrowDown/ArrowUp/Enter BEFORE TextEdit runs so singleline Enter
+    // cannot lose focus or reset `search_active_index` prior to revealing the match.
+    let pre_focused = state
+        .search_input_id
+        .is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)));
+    if pre_focused
+        && state.search_popover_open
+        && !state.search_query.trim().is_empty()
+        && !crate::shortcuts::is_modal_open(ui.ctx())
+    {
+        if let Some(input_id) = state.search_input_id {
+            ui.ctx().memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    input_id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        let matches = search_roadmap_nodes(
+            model,
+            &state.search_query,
+            &state.expanded_hubs,
+            hide_sensitive,
+        );
+        let (down, up, enter) = ui.ctx().input_mut(|i| {
+            let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+            let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
+            let enter = !matches.is_empty() && i.consume_key(egui::Modifiers::NONE, Key::Enter);
+            (down, up, enter)
+        });
+        if down || up {
+            ui.ctx()
+                .memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        if !matches.is_empty() {
+            if state.search_active_index >= matches.len() {
+                state.search_active_index = 0;
+            }
+            if down {
+                state.search_active_index = (state.search_active_index + 1) % matches.len();
+                state.search_scroll_active_into_view = true;
+                ui.ctx().request_repaint();
+            } else if up {
+                state.search_active_index =
+                    (state.search_active_index + matches.len() - 1) % matches.len();
+                state.search_scroll_active_into_view = true;
+                ui.ctx().request_repaint();
+            } else if enter {
+                let active = matches[state.search_active_index].clone();
+                state.reveal_match(&active);
+                state.search_popover_open = true;
+                state.search_popover_rect = None;
+                state.search_scroll_active_into_view = false;
+                if let Some(input_id) = state.search_input_id {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(input_id));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
     let width = 196.0;
     let height = 28.0;
     let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -1449,15 +1613,33 @@ fn render_search_box(
     });
     state.search_input_id = Some(edit_resp.id);
 
-    if state.focus_search_requested {
+    let requesting_focus = state.focus_search_requested;
+    if requesting_focus {
         edit_resp.request_focus();
         state.search_popover_open = true;
         state.focus_search_requested = false;
+    }
+    if (edit_resp.has_focus() || edit_resp.gained_focus() || requesting_focus)
+        && state.search_popover_open
+        && !state.search_query.trim().is_empty()
+    {
+        ui.ctx().memory_mut(|m| {
+            m.set_focus_lock_filter(
+                edit_resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
     }
     if edit_resp.gained_focus() || edit_resp.changed() {
         state.search_popover_open = true;
     }
     if edit_resp.changed() {
+        state.search_active_index = 0;
+        state.search_scroll_active_into_view = true;
         ui.ctx().request_repaint();
     }
 
@@ -1486,6 +1668,8 @@ fn render_search_box(
         annotate_named_button(&clear_resp, "Clear search");
         if clear_resp.clicked() {
             state.search_query.clear();
+            state.search_active_index = 0;
+            state.search_scroll_active_into_view = false;
             state.search_popover_open = true;
             state.search_popover_rect = None;
             ui.ctx().request_repaint();
@@ -1509,17 +1693,23 @@ fn render_search_popover(
         &state.expanded_hubs,
         hide_sensitive,
     );
+    if matches.is_empty() || state.search_active_index >= matches.len() {
+        state.search_active_index = 0;
+    }
+
+    let mut chosen: Option<NodeSearchMatch> = None;
+
     let pop_w = 320.0_f32.max(anchor.width());
     let viewport = ui.ctx().content_rect();
     let x = anchor.left().min((viewport.right() - pop_w - 8.0).max(8.0));
     let y = anchor.bottom() + 4.0;
 
+    let truncated = matches.len() >= MAX_SEARCH_MATCHES;
     let list_h = (matches.len() as f32 * 30.0).clamp(32.0, 300.0);
-    let mut chosen: Option<NodeSearchMatch> = None;
     let area_resp = Area::new(egui::Id::unique("pg_search_popover"))
         .order(Order::Foreground)
         .fixed_pos(pos2(x, y))
-        .default_size(Vec2::new(pop_w, list_h + 10.0))
+        .default_size(Vec2::new(pop_w, list_h + if truncated { 32.0 } else { 10.0 }))
         .constrain_to(viewport)
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
@@ -1552,19 +1742,40 @@ fn render_search_popover(
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    for m in &matches {
+                                    for (idx, m) in matches.iter().enumerate() {
+                                        let is_active = idx == state.search_active_index;
                                         let has_reveal = m.collapsed_hub_id.is_some();
                                         let row_h = 28.0;
                                         let (row_rect, row_resp) = ui.allocate_exact_size(
                                             Vec2::new(ui.available_width(), row_h),
                                             Sense::click(),
                                         );
+                                        if is_active && state.search_scroll_active_into_view {
+                                            ui.scroll_to_rect_animation(
+                                                row_rect,
+                                                None,
+                                                egui::style::ScrollAnimation::none(),
+                                            );
+                                            state.search_scroll_active_into_view = false;
+                                        }
                                         if ui.is_rect_visible(row_rect) {
-                                            if row_resp.hovered() {
+                                            if row_resp.hovered() || is_active {
                                                 ui.painter().rect_filled(
                                                     row_rect,
                                                     CornerRadius::same(4),
-                                                    tokens.paper_hover,
+                                                    if is_active {
+                                                        tokens.signal_soft
+                                                    } else {
+                                                        tokens.paper_hover
+                                                    },
+                                                );
+                                            }
+                                            if is_active {
+                                                ui.painter().rect_stroke(
+                                                    row_rect,
+                                                    CornerRadius::same(4),
+                                                    Stroke::new(1.0, tokens.signal_border),
+                                                    StrokeKind::Inside,
                                                 );
                                             }
                                             let badge_w = if has_reveal { 54.0 } else { 0.0 };
@@ -1641,13 +1852,31 @@ fn render_search_popover(
                                                 m.label,
                                                 region_label(m.region)
                                             ));
+                                            node.set_selected(is_active);
                                             node.add_action(egui::accesskit::Action::Click);
                                         });
                                         if row_resp.clicked() {
+                                            state.search_active_index = idx;
                                             chosen = Some(m.clone());
                                         }
                                     }
                                 });
+                            if truncated {
+                                ui.add_space(4.0);
+                                ui.painter().hline(
+                                    ui.available_rect_before_wrap().x_range(),
+                                    ui.cursor().top(),
+                                    Stroke::new(1.0, tokens.rule),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Showing up to {MAX_SEARCH_MATCHES} matches — refine search to narrow."
+                                    ))
+                                    .font(FontId::proportional(10.5))
+                                    .color(tokens.ink_3),
+                                );
+                            }
                         },
                     );
                 });
@@ -2868,6 +3097,7 @@ mod tests {
     fn search_box_escape_does_not_clear_query_in_standalone_render() {
         let ctx = egui::Context::default();
         let tokens = tokens_for(true);
+        let model = sample_roadmap_with_scale(key(200, 2_000), 1, 0, 0);
         let mut graph = ProcessGraphState {
             search_query: "alpha".to_string(),
             focus_search_requested: true,
@@ -2880,7 +3110,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_search_box(ui, &tokens, &mut graph);
+                let _ = render_search_box(ui, &tokens, &mut graph, &model, false);
             },
         );
         out1.textures_delta.clear();
@@ -2898,7 +3128,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = render_search_box(ui, &tokens, &mut graph);
+                let _ = render_search_box(ui, &tokens, &mut graph, &model, false);
             },
         );
         out2.textures_delta.clear();
@@ -3102,5 +3332,265 @@ mod tests {
             graph.selected_node_id.as_deref(),
             Some(jumped_model.focus.id.as_str())
         );
+    }
+
+    #[test]
+    fn reveal_match_and_hub_item_click_hand_off_filtered_inspector() {
+        let focus_k = key(200, 2_000);
+        let model = sample_roadmap_with_scale(focus_k, 20, 0, 12);
+        let overflow_id = format!("overflow:{}", model.focus.id);
+        let modules_hub_id = model.modules_hub.id.clone();
+        let mut graph = ProcessGraphState {
+            model: Some(Arc::clone(&model)),
+            ..Default::default()
+        };
+
+        // 1. Revealing a preview-capped module expands hub, selects hub, filters Inspector, queues centering.
+        let mod_matches = search_roadmap_nodes(&model, "mod_0015.dll", &graph.expanded_hubs, false);
+        assert_eq!(mod_matches.len(), 1);
+        graph.reveal_match(&mod_matches[0]);
+        assert!(graph.expanded_hubs.contains(&modules_hub_id));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(modules_hub_id.as_str())
+        );
+        assert_eq!(graph.inspector.active_tab, InspectorTab::Modules);
+        assert_eq!(graph.inspector.filter_text, "mod_0015.dll");
+        assert_eq!(
+            graph.canvas.pending_center_node_id.as_deref(),
+            Some(modules_hub_id.as_str())
+        );
+
+        // 2. Revealing an overflow child never inserts overflow:* into expanded_hubs and selects overflow node.
+        graph.expanded_hubs.clear();
+        let over_label = model.overflow_children[0].label.clone();
+        let over_matches = search_roadmap_nodes(&model, &over_label, &graph.expanded_hubs, false);
+        let over_match = over_matches
+            .iter()
+            .find(|m| m.collapsed_hub_id.as_deref() == Some(overflow_id.as_str()))
+            .expect("overflow child match");
+        graph.reveal_match(over_match);
+        assert!(!graph.expanded_hubs.contains(&overflow_id));
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(overflow_id.as_str())
+        );
+        assert_eq!(graph.inspector.active_tab, InspectorTab::Children);
+        assert_eq!(graph.inspector.filter_text, over_label);
+        assert_eq!(
+            graph.canvas.pending_center_node_id.as_deref(),
+            Some(overflow_id.as_str())
+        );
+
+        // 3. Clicking a HubItem card selects owning hub and filters the owning Inspector tab.
+        let ctx = egui::Context::default();
+        let _ = apply_canvas_action(
+            &mut graph,
+            &model,
+            GraphCanvasAction::SelectHubItem {
+                hub_id: modules_hub_id.clone(),
+                filter_query: "mod_0001.dll".to_string(),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            graph.selected_node_id.as_deref(),
+            Some(modules_hub_id.as_str())
+        );
+        assert_eq!(graph.inspector.active_tab, InspectorTab::Modules);
+        assert_eq!(graph.inspector.filter_text, "mod_0001.dll");
+    }
+
+    #[test]
+    fn search_popover_keyboard_arrows_and_enter_reveal_active_match() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let focus_k = key(200, 2_000);
+        let model = sample_roadmap_with_scale(focus_k, 10, 0, 0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 880.0));
+        let mut graph = ProcessGraphState {
+            model: Some(Arc::clone(&model)),
+            search_query: "mod_000".to_string(),
+            ..Default::default()
+        };
+        let expected_matches =
+            search_roadmap_nodes(&model, &graph.search_query, &graph.expanded_hubs, false);
+        assert!(expected_matches.len() >= 2);
+        let second_label = expected_matches[1].label.clone();
+
+        let step = |graph: &mut ProcessGraphState, key: Option<Key>| {
+            let events = key
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: Some(k),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let anchor = render_search_box(ui, &tokens, graph, &model, false);
+                    let _ = render_search_popover(ui, &tokens, graph, &model, anchor, false);
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Focus search input and render popover.
+        graph.focus_search_requested = true;
+        step(&mut graph, None);
+        assert_eq!(graph.search_active_index, 0);
+
+        // ArrowDown moves active selection to index 1.
+        step(&mut graph, Some(Key::ArrowDown));
+        assert_eq!(graph.search_active_index, 1);
+
+        // Enter reveals index 1 into Inspector with filter pre-filled.
+        step(&mut graph, Some(Key::Enter));
+        assert_eq!(graph.inspector.active_tab, InspectorTab::Modules);
+        assert_eq!(graph.inspector.filter_text, second_label);
+        assert!(graph.search_query.is_empty());
+        assert_eq!(graph.search_active_index, 0);
+    }
+
+    #[test]
+    fn search_popover_scrolls_active_row_beyond_row_10_and_reveals_it() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let focus_k = key(200, 2_000);
+        let model = sample_roadmap_with_scale(focus_k, 20, 0, 0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 880.0));
+        let mut graph = ProcessGraphState {
+            model: Some(Arc::clone(&model)),
+            search_query: "mod_00".to_string(),
+            ..Default::default()
+        };
+
+        let mut last_rendered_texts = Vec::new();
+        let step = |graph: &mut ProcessGraphState, key: Option<Key>, texts: &mut Vec<String>| {
+            let events = key
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: Some(k),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let anchor = render_search_box(ui, &tokens, graph, &model, false);
+                    let _ = render_search_popover(ui, &tokens, graph, &model, anchor, false);
+                },
+            );
+            *texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+        };
+
+        graph.focus_search_requested = true;
+        step(&mut graph, None, &mut last_rendered_texts);
+        for expected_idx in 1..=14 {
+            step(&mut graph, Some(Key::ArrowDown), &mut last_rendered_texts);
+            assert_eq!(graph.search_active_index, expected_idx);
+            assert_eq!(ctx.memory(|m| m.focused()), graph.search_input_id);
+        }
+        // Settle scroll frame and confirm row 14 ("mod_0014.dll") is visible inside popover.
+        step(&mut graph, None, &mut last_rendered_texts);
+        assert!(
+            last_rendered_texts
+                .iter()
+                .any(|t| t.contains("mod_0014.dll")),
+            "expected mod_0014.dll to scroll into view, rendered: {last_rendered_texts:?}"
+        );
+
+        step(&mut graph, Some(Key::Enter), &mut last_rendered_texts);
+        assert_eq!(graph.inspector.active_tab, InspectorTab::Modules);
+        assert_eq!(graph.inspector.filter_text, "mod_0014.dll");
+    }
+
+    #[test]
+    fn search_box_preserves_focus_on_arrows_when_zero_matches() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+        let focus_k = key(200, 2_000);
+        let model = sample_roadmap_with_scale(focus_k, 5, 0, 0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1360.0, 880.0));
+        let mut graph = ProcessGraphState {
+            model: Some(Arc::clone(&model)),
+            search_query: "no_match_zzz".to_string(),
+            focus_search_requested: true,
+            ..Default::default()
+        };
+        let mut below_btn_id = None;
+
+        let step = |graph: &mut ProcessGraphState,
+                    key: Option<Key>,
+                    btn_out: &mut Option<egui::Id>| {
+            let events = key
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: Some(k),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.vertical(|ui| {
+                        let anchor = render_search_box(ui, &tokens, graph, &model, false);
+                        let _ = render_search_popover(ui, &tokens, graph, &model, anchor, false);
+                        *btn_out = Some(ui.button("Sibling below").id);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        step(&mut graph, None, &mut below_btn_id);
+        let search_id = graph.search_input_id.expect("search input id");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(search_id));
+
+        for k in [Key::ArrowDown, Key::ArrowUp, Key::ArrowDown] {
+            step(&mut graph, Some(k), &mut below_btn_id);
+            assert_ne!(
+                ctx.memory(|m| m.focused()),
+                below_btn_id,
+                "focus escaped to sibling button on {k:?}"
+            );
+            assert_eq!(ctx.memory(|m| m.focused()), Some(search_id));
+        }
     }
 }

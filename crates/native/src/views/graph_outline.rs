@@ -1,4 +1,6 @@
-//! Accessible card-based Process Graph Outline view mirroring `ProcessGraphOutline.svelte`.
+//! Accessible card-based Process Graph Outline view.
+
+use std::collections::BTreeSet;
 
 use egui::{
     Align, CornerRadius, FontId, Layout, Margin, Response, Sense, Stroke, StrokeKind, UiBuilder,
@@ -6,7 +8,7 @@ use egui::{
 };
 use processlens_core::{
     HubState, LayoutFilters, NodeKind, ProcessKey, RelationState, ResourceHub, RoadmapModel,
-    WhyTarget, state_label, unavailable_text,
+    WhyTarget, search_roadmap_nodes, state_label, unavailable_text,
 };
 
 use crate::a11y::annotate_named_button;
@@ -42,8 +44,11 @@ pub fn render_graph_outline(
     tokens: &ThemeTokens,
     model: &RoadmapModel,
     filters: LayoutFilters,
+    search_query: &str,
+    hide_sensitive: bool,
 ) -> OutlineAction {
     let mut action = OutlineAction::None;
+    let search_hits = compute_outline_search_hits(model, search_query, hide_sensitive);
     ui.scope_builder(
         UiBuilder::new()
             .id_salt("graph_outline_region")
@@ -62,7 +67,8 @@ pub fn render_graph_outline(
                                 ui.spacing_mut().item_spacing.y = 12.0;
 
                                 // Focus card
-                                let focus_action = render_focus_card(ui, tokens, model);
+                                let focus_action =
+                                    render_focus_card(ui, tokens, model, &search_hits);
                                 if action == OutlineAction::None
                                     && focus_action != OutlineAction::None
                                 {
@@ -70,7 +76,8 @@ pub fn render_graph_outline(
                                 }
 
                                 // Origin (ancestors) card
-                                let anc_action = render_ancestors_card(ui, tokens, model);
+                                let anc_action =
+                                    render_ancestors_card(ui, tokens, model, &search_hits);
                                 if action == OutlineAction::None
                                     && anc_action != OutlineAction::None
                                 {
@@ -78,8 +85,13 @@ pub fn render_graph_outline(
                                 }
 
                                 // Children card
-                                let child_action =
-                                    render_children_card(ui, tokens, model, filters.children);
+                                let child_action = render_children_card(
+                                    ui,
+                                    tokens,
+                                    model,
+                                    filters.children,
+                                    &search_hits,
+                                );
                                 if action == OutlineAction::None
                                     && child_action != OutlineAction::None
                                 {
@@ -125,8 +137,16 @@ pub fn render_graph_outline(
                                 for (icon, hub_id, label, data, (visible, filter_key, tab)) in hubs
                                 {
                                     let hub_action = render_hub_card(
-                                        ui, tokens, icon, hub_id, label, data, visible, filter_key,
+                                        ui,
+                                        tokens,
+                                        icon,
+                                        hub_id,
+                                        label,
+                                        data,
+                                        visible,
+                                        filter_key,
                                         tab,
+                                        search_hits.contains(hub_id),
                                     );
                                     if action == OutlineAction::None
                                         && hub_action != OutlineAction::None
@@ -143,6 +163,25 @@ pub fn render_graph_outline(
         },
     );
     action
+}
+
+fn compute_outline_search_hits(
+    model: &RoadmapModel,
+    search_query: &str,
+    hide_sensitive: bool,
+) -> BTreeSet<String> {
+    let trimmed = search_query.trim();
+    if trimmed.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut hits = BTreeSet::new();
+    for m in search_roadmap_nodes(model, trimmed, &BTreeSet::new(), hide_sensitive) {
+        hits.insert(m.id);
+        if let Some(parent) = m.collapsed_hub_id {
+            hits.insert(parent);
+        }
+    }
+    hits
 }
 
 struct HubSummaryData {
@@ -169,12 +208,15 @@ fn render_focus_card(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     model: &RoadmapModel,
+    search_hits: &BTreeSet<String>,
 ) -> OutlineAction {
     let mut action = OutlineAction::None;
     let focus = &model.focus;
+    let highlighted = search_hits.contains(&focus.id);
     region_card(
         ui,
         tokens,
+        false,
         |ui| {
             card_title(ui, tokens, IconName::Center, "Focus process", None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -191,7 +233,7 @@ fn render_focus_card(
             });
         },
         |ui| {
-            list_row(ui, tokens, false, |ui| {
+            list_row(ui, tokens, false, highlighted, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
@@ -222,12 +264,14 @@ fn render_ancestors_card(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     model: &RoadmapModel,
+    search_hits: &BTreeSet<String>,
 ) -> OutlineAction {
     let mut header_action = OutlineAction::None;
     let mut body_action = OutlineAction::None;
     region_card(
         ui,
         tokens,
+        false,
         |ui| {
             card_title(
                 ui,
@@ -252,7 +296,8 @@ fn render_ancestors_card(
                 return;
             }
             for (idx, anc) in model.ancestors.iter().enumerate() {
-                list_row(ui, tokens, idx > 0, |ui| {
+                let highlighted = search_hits.contains(&anc.id);
+                list_row(ui, tokens, idx > 0, highlighted, |ui| {
                     let max_main_w = (ui.available_width() - 130.0).max(80.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(max_main_w);
@@ -308,12 +353,15 @@ fn render_children_card(
     tokens: &ThemeTokens,
     model: &RoadmapModel,
     visible: bool,
+    search_hits: &BTreeSet<String>,
 ) -> OutlineAction {
     let mut header_action = OutlineAction::None;
     let mut body_action = OutlineAction::None;
+    let overflow_id = format!("overflow:{}", model.focus.id);
     region_card(
         ui,
         tokens,
+        false,
         |ui| {
             card_title(
                 ui,
@@ -356,7 +404,8 @@ fn render_children_card(
                 return;
             }
             for (idx, child) in model.children.iter().enumerate() {
-                list_row(ui, tokens, idx > 0, |ui| {
+                let highlighted = search_hits.contains(&child.id);
+                list_row(ui, tokens, idx > 0, highlighted, |ui| {
                     let max_main_w = (ui.available_width() - 130.0).max(80.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(max_main_w);
@@ -401,7 +450,8 @@ fn render_children_card(
                 });
             }
             if !model.overflow_children.is_empty() {
-                list_row(ui, tokens, true, |ui| {
+                let overflow_hit = search_hits.contains(&overflow_id);
+                list_row(ui, tokens, true, overflow_hit, |ui| {
                     ui.label(
                         egui::RichText::new(format!(
                             "+{} more children available in the Inspector panel.",
@@ -432,12 +482,14 @@ fn render_hub_card(
     visible: bool,
     filter_key: OutlineFilterKey,
     tab: InspectorTab,
+    highlighted: bool,
 ) -> OutlineAction {
     let mut action = OutlineAction::None;
     let checked_str = format_time_local(Some(hub.checked_at_ms));
     region_card(
         ui,
         tokens,
+        highlighted,
         |ui| {
             card_title(ui, tokens, icon, label, Some(hub.count));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -507,12 +559,13 @@ fn render_limits_card(ui: &mut egui::Ui, tokens: &ThemeTokens, model: &RoadmapMo
     region_card(
         ui,
         tokens,
+        false,
         |ui| {
             card_title(ui, tokens, IconName::Info, "Observation limits", None);
         },
         |ui| {
             for (idx, line) in model.limits.iter().enumerate() {
-                list_row(ui, tokens, idx > 0, |ui| {
+                list_row(ui, tokens, idx > 0, false, |ui| {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(line)
@@ -530,12 +583,26 @@ fn render_limits_card(ui: &mut egui::Ui, tokens: &ThemeTokens, model: &RoadmapMo
 fn region_card(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
+    highlighted: bool,
     header: impl FnOnce(&mut egui::Ui),
     body: impl FnOnce(&mut egui::Ui),
 ) {
+    let stroke_color = if highlighted {
+        tokens.signal
+    } else {
+        tokens.rule
+    };
+    let fill = if highlighted {
+        tokens.signal_soft
+    } else {
+        tokens.paper_2
+    };
     egui::Frame::new()
-        .fill(tokens.paper_2)
-        .stroke(Stroke::new(1.0, tokens.rule))
+        .fill(fill)
+        .stroke(Stroke::new(
+            if highlighted { 1.5 } else { 1.0 },
+            stroke_color,
+        ))
         .corner_radius(CornerRadius::same(tokens.radius_md as u8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -587,10 +654,16 @@ fn list_row(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     top_border: bool,
+    highlighted: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = egui::Frame::new()
-        .inner_margin(Margin::symmetric(14, 10))
+    let frame = egui::Frame::new().inner_margin(Margin::symmetric(14, 10));
+    let frame = if highlighted {
+        frame.fill(tokens.signal_soft)
+    } else {
+        frame
+    };
+    let resp = frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -598,6 +671,13 @@ fn list_row(
             });
         })
         .response;
+    if highlighted {
+        ui.painter().vline(
+            resp.rect.left() + 1.5,
+            resp.rect.y_range(),
+            Stroke::new(3.0, tokens.signal),
+        );
+    }
     if top_border {
         ui.painter().hline(
             resp.rect.x_range(),
@@ -681,4 +761,85 @@ fn draw_outline_btn(ui: &mut egui::Ui, tokens: &ThemeTokens, label: &str) -> Res
         );
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use processlens_core::{
+        AccessStatus, ElevationLevel, EndpointList, Field, ModuleEntry, ModuleList, ProcessRecord,
+        QuickDetail, RoadmapInputs, RoadmapMode, RoadmapOptions, ServiceList, UnavailableReason,
+        build_roadmap,
+    };
+
+    #[test]
+    fn outline_search_highlights_match_and_respects_hide_sensitive() {
+        let focus_k = ProcessKey {
+            pid: 500,
+            creation_time_ms: Some(1_000),
+        };
+        let records = vec![ProcessRecord {
+            key: focus_k,
+            ppid: 0,
+            name: "focus.exe".to_string(),
+            image_path: Field::Available(r"C:\Test\focus.exe".to_string()),
+            private_working_set_bytes: Field::Available(4096),
+            working_set_bytes: Field::Available(8192),
+            cpu_percent: Field::Available(1.0),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 2,
+        }];
+        let model = build_roadmap(RoadmapInputs {
+            records,
+            focus_key: focus_k,
+            options: RoadmapOptions::default(),
+            mode: RoadmapMode::Live,
+            observed_at_ms: 2_000,
+            monitoring_started_at_ms: 1_000,
+            detail: QuickDetail {
+                key: focus_k,
+                observed_at_ms: 2_000,
+                image_path: Field::Available(r"C:\Test\focus.exe".to_string()),
+                command_line: Field::Unavailable(UnavailableReason::AccessDenied),
+                user: Field::Unavailable(UnavailableReason::AccessDenied),
+                session_id: Field::Available(1),
+                elevation: Field::Available(ElevationLevel::Standard),
+                parent_link: None,
+                signature: None,
+                file_metadata: Field::Unavailable(UnavailableReason::AccessDenied),
+                working_set_bytes: Field::Available(8192),
+                private_working_set_bytes: Field::Available(4096),
+                commit_bytes: Field::Available(8192),
+            },
+            modules: Field::Available(ModuleList {
+                items: vec![ModuleEntry {
+                    name: "hidden.dll".to_string(),
+                    path: r"C:\Users\SecretBob\hidden.dll".to_string(),
+                    base_address: 0x1000_0000,
+                    size_bytes: 4096,
+                    company_name: None,
+                }],
+                checked_at_ms: 2_000,
+                source: "Test".to_string(),
+            }),
+            endpoints: Field::Available(EndpointList {
+                items: Vec::new(),
+                checked_at_ms: 2_000,
+                source: "Test".to_string(),
+            }),
+            services: Field::Available(ServiceList {
+                items: Vec::new(),
+                checked_at_ms: 2_000,
+                source: "Test".to_string(),
+            }),
+        })
+        .expect("build model");
+
+        assert!(compute_outline_search_hits(&model, "SecretBob", true).is_empty());
+        assert!(
+            compute_outline_search_hits(&model, "SecretBob", false).contains(&model.modules_hub.id)
+        );
+        assert!(compute_outline_search_hits(&model, "focus", true).contains(&model.focus.id));
+    }
 }

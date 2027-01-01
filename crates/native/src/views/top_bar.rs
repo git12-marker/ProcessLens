@@ -1,4 +1,4 @@
-//! Top navigation bar mirroring `ui/src/components/TopBar.svelte`.
+//! Top navigation bar with view tabs, brand mark, and utility controls.
 
 use egui::{CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, Vec2, pos2};
 

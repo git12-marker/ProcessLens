@@ -1,4 +1,4 @@
-//! Pure, privacy-first domain logic for ProcessLens v0.1.3-beta.2.
+//! Pure, privacy-first domain logic for ProcessLens v0.1.3-beta.3.
 //!
 //! Contains zero unsafe code, zero OS calls, zero threads, and zero I/O.
 
@@ -60,8 +60,10 @@ pub use roadmap_runtime::{
     apply_tick_to_roadmap, get_edge_by_id, get_node_by_id, search_roadmap_nodes,
 };
 pub use settings::{
-    AppSettings, DensitySetting, MAX_ANCESTOR_DEPTH, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
-    MIN_REFRESH_INTERVAL_MS, SensitiveKind, SettingsError, ThemeSetting, mask_sensitive,
+    AppSettings, DEFAULT_INSPECTOR_WIDTH_PX, DensitySetting, GraphPreferences, GraphViewMode,
+    MAX_ANCESTOR_DEPTH, MAX_INSPECTOR_WIDTH_PX, MAX_REFRESH_INTERVAL_MS, MIN_ANCESTOR_DEPTH,
+    MIN_INSPECTOR_WIDTH_PX, MIN_REFRESH_INTERVAL_MS, SensitiveKind, SettingsError, ThemeSetting,
+    mask_sensitive,
 };
 pub use tree::{
     PARENT_EVIDENCE_LIMIT, PARENT_EVIDENCE_SOURCE, build_children_index, build_pid_index,

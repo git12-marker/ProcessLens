@@ -139,6 +139,7 @@ impl ProcessLensApp {
         let paused = settings.start_paused || settings.refresh_interval_ms.is_none();
         let active_interval_ms = settings.refresh_interval_ms;
         let initial_density = settings.density;
+        let initial_graph = ProcessGraphState::from_preferences(settings.graph);
 
         let mut app = Self {
             backend,
@@ -156,7 +157,7 @@ impl ProcessLensApp {
             active_view: ActiveView::Explorer,
             explorer: ExplorerState::default(),
             selection: SelectionState::default(),
-            process_graph: ProcessGraphState::default(),
+            process_graph: initial_graph,
             why_target: None,
             why_focus_init: false,
             why_return_focus_id: None,
@@ -419,6 +420,11 @@ impl ProcessLensApp {
             {
                 self.dispatch_roadmap_request(key, false);
             }
+        }
+
+        // Sync persisted Process Graph workspace preferences when Settings Save/Reset changed them.
+        if saved.graph != prev.graph {
+            self.process_graph.apply_preferences(saved.graph);
         }
     }
 
@@ -963,6 +969,13 @@ impl ProcessLensApp {
                         );
                         if !overlay_open {
                             self.handle_process_graph_action(&ctx, graph_action);
+                            if self.process_graph.inspector.resizer_drag_start.is_none() {
+                                let next_prefs = self.process_graph.current_preferences();
+                                if next_prefs != self.settings.graph {
+                                    self.settings.graph = next_prefs;
+                                    self.persist_settings();
+                                }
+                            }
                         }
                     }
                 }
@@ -2680,7 +2693,7 @@ mod tests {
         click_label(&ctx, &mut app, &mut t, "Outline");
         assert_eq!(
             app.process_graph.view_mode,
-            crate::views::process_graph::GraphViewMode::Outline
+            processlens_core::GraphViewMode::Outline
         );
         // Outline Why? button opens Why modal
         click_prefix(&ctx, &mut app, &mut t, "Why? Code.exe");
@@ -2690,7 +2703,7 @@ mod tests {
         click_label(&ctx, &mut app, &mut t, "Canvas");
         assert_eq!(
             app.process_graph.view_mode,
-            crate::views::process_graph::GraphViewMode::Canvas
+            processlens_core::GraphViewMode::Canvas
         );
 
         click_button_prefix(&ctx, &mut app, &mut t, "Modules (");
@@ -3193,6 +3206,132 @@ mod tests {
             "expected error announcement, got {:?}",
             app.announcer.last_message()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graph_preferences_persist_restore_defer_during_drag_and_reset_reversibly() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let dir = std::env::temp_dir().join(format!(
+            "processlens_beta3_graph_prefs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            AppSettings::default(),
+            path.clone(),
+            CliArgs {
+                mock_mode: true,
+                ..CliArgs::default()
+            },
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 880.0));
+        let mut t = 0.0_f64;
+        let run = |app: &mut ProcessLensApp, t: &mut f64| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(*t),
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            out.textures_delta.clear();
+            *t += 0.05;
+        };
+
+        run(&mut app, &mut t);
+        app.active_view = ActiveView::Roadmap;
+        app.process_graph.layout_mode = processlens_core::GraphLayoutMode::Crescent;
+        app.process_graph.view_mode = processlens_core::GraphViewMode::Outline;
+        app.process_graph.canvas.show_minimap = false;
+        app.process_graph.side_panel_open = false;
+        app.process_graph.inspector.width = 440.0;
+        app.process_graph.hint_dismissed = true;
+        // Simulate active splitter drag: must NOT persist mid-drag.
+        app.process_graph.inspector.resizer_drag_start = Some((900.0, 380.0));
+        run(&mut app, &mut t);
+        assert!(
+            !path.exists(),
+            "graph preferences must not write to disk mid-drag"
+        );
+
+        // Release drag: persists all graph preferences once.
+        app.process_graph.inspector.resizer_drag_start = None;
+        run(&mut app, &mut t);
+        let saved = crate::persistence::load_from_path(&path);
+        assert_eq!(
+            saved.graph.layout_mode,
+            processlens_core::GraphLayoutMode::Crescent
+        );
+        assert_eq!(
+            saved.graph.view_mode,
+            processlens_core::GraphViewMode::Outline
+        );
+        assert!(!saved.graph.show_minimap);
+        assert!(!saved.graph.inspector_open);
+        assert_eq!(saved.graph.inspector_width_px, 440);
+        assert!(saved.graph.hint_dismissed);
+
+        // A freshly constructed app restores all persisted graph preferences.
+        let mut restarted = ProcessLensApp::new_with_wake(
+            Arc::new(DemoMockInspector::with_now_ms(1_700_000_000_000)),
+            false,
+            None,
+            Instant::now(),
+            saved.clone(),
+            path.clone(),
+            CliArgs {
+                mock_mode: true,
+                ..CliArgs::default()
+            },
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+        assert_eq!(
+            restarted.process_graph.layout_mode,
+            processlens_core::GraphLayoutMode::Crescent
+        );
+        assert_eq!(
+            restarted.process_graph.view_mode,
+            processlens_core::GraphViewMode::Outline
+        );
+        assert!(!restarted.process_graph.canvas.show_minimap);
+        assert!(!restarted.process_graph.side_panel_open);
+        assert!((restarted.process_graph.inspector.width - 440.0).abs() < 0.5);
+        assert!(restarted.process_graph.hint_dismissed);
+
+        // Reset defaults -> Cancel preserves graph preferences.
+        restarted.open_settings(&ctx);
+        restarted.reset_settings_defaults_for_test(&ctx);
+        restarted.cancel_settings(&ctx);
+        assert_eq!(restarted.settings.graph, saved.graph);
+        assert_eq!(restarted.process_graph.current_preferences(), saved.graph);
+
+        // Reset defaults -> Save restores default graph preferences both in-memory and on disk.
+        restarted.open_settings(&ctx);
+        restarted.reset_settings_defaults_for_test(&ctx);
+        assert!(restarted.save_settings(&ctx).is_ok());
+        assert_eq!(
+            restarted.process_graph.current_preferences(),
+            processlens_core::GraphPreferences::default()
+        );
+        assert_eq!(
+            crate::persistence::load_from_path(&path).graph,
+            processlens_core::GraphPreferences::default()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

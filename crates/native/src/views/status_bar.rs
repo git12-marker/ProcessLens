@@ -1,4 +1,4 @@
-//! Bottom status bar mirroring `ui/src/components/StatusBar.svelte`.
+//! Bottom status bar showing live sampling state, counts, and quick controls.
 
 use egui::{CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, Vec2, pos2};
 use processlens_core::TimestampMs;

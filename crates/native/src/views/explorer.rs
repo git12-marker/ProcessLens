@@ -1,4 +1,4 @@
-//! Explorer toolbar and virtualized process table mirroring `ExplorerView.svelte` / `ProcessTable.svelte`.
+//! Explorer toolbar and virtualized process table view.
 
 use std::collections::BTreeSet;
 
@@ -784,7 +784,7 @@ fn render_toolbar_right(
 ) -> ExplorerAction {
     let mut action = ExplorerAction::None;
 
-    // Tree mode checkbox (auto-switches CPU sort -> StartTime Asc when enabled, matching processes.svelte.ts)
+    // Tree mode checkbox (auto-switches CPU sort -> StartTime Asc when enabled).
     let tree_resp = ui.checkbox(&mut state.tree_mode, "Tree mode");
     if tree_resp.changed() {
         if state.tree_mode && state.sort_column == SortColumn::Cpu {
