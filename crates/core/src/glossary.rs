@@ -75,7 +75,7 @@ pub const GLOSSARY_ENTRIES: &[GlossaryEntry] = &[
     },
     GlossaryEntry {
         term: "Catalog signature",
-        definition: "A signature stored in a separate Windows catalog file rather than inside the executable itself. Catalog signatures are not checked in v0.1.3.",
+        definition: "A signature stored in a separate Windows catalog file rather than inside the executable itself. Catalog signatures are not checked in v0.2.0-alpha.1.",
     },
     GlossaryEntry {
         term: "File metadata (CompanyName)",

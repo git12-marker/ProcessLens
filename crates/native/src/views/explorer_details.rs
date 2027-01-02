@@ -7,10 +7,10 @@ use egui::{
     StrokeKind, UiBuilder, Vec2, pos2,
 };
 use processlens_core::{
-    AccessStatus, DensitySetting, Field, ParentLinkSummary, ProcessKey, ProcessRecord, QuickDetail,
-    RelationState, SensitiveKind, SignatureInfo, SignatureStatus, TimestampMs, WhyTarget,
-    elevation_label, format_bytes, format_cpu, mask_sensitive, signature_status_label, state_label,
-    unavailable_text,
+    AccessStatus, DensitySetting, Field, ParentLinkSummary, ProcessKey, ProcessMetricSeries,
+    ProcessRecord, QuickDetail, RelationState, SensitiveKind, SignatureInfo, SignatureStatus,
+    TimestampMs, WhyTarget, elevation_label, format_bytes, format_cpu, mask_sensitive,
+    signature_status_label, state_label, unavailable_text,
 };
 
 use crate::a11y::{annotate_named_button, annotate_toggle_button};
@@ -86,6 +86,21 @@ impl SelectionState {
         self.copied_field = None;
         self.copied_until = None;
         true
+    }
+
+    /// Pins an exited process's last-observed record in Explorer Details without
+    /// triggering a live detail fetch.
+    pub fn select_exited(&mut self, record: ProcessRecord, exited_at_ms: TimestampMs) {
+        let key = record.key;
+        self.selected_id = Some(key.id());
+        self.selected_key = Some(key);
+        self.pinned_record = Some(record);
+        self.detail = None;
+        self.detail_loading = false;
+        self.detail_error = None;
+        self.exited_at_ms = Some(exited_at_ms);
+        self.copied_field = None;
+        self.copied_until = None;
     }
 
     /// Matches a parent link strictly by exact [`ProcessKey`] (never falls back to bare `pid`).
@@ -286,12 +301,15 @@ pub enum ExplorerDetailsAction {
 }
 
 /// Renders the right-hand Explorer Details pane for the currently selected (or exited) process.
+#[allow(clippy::too_many_arguments)]
 pub fn render_explorer_details(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     density: DensitySetting,
     record: Option<&ProcessRecord>,
     selection: &SelectionState,
+    series: Option<&ProcessMetricSeries>,
+    monitoring_paused: bool,
     hide_sensitive: bool,
 ) -> ExplorerDetailsAction {
     let mut action = ExplorerDetailsAction::None;
@@ -326,7 +344,16 @@ pub fn render_explorer_details(
                         action = header_action;
                     }
 
-                    render_metrics_section(ui, tokens, pad, record, selection.detail.as_ref());
+                    render_metrics_section(
+                        ui,
+                        tokens,
+                        pad,
+                        record,
+                        selection.detail.as_ref(),
+                        series,
+                        monitoring_paused,
+                        selection.exited_at_ms.is_some(),
+                    );
 
                     if selection.detail_loading && selection.detail.is_none() {
                         render_detail_skeleton(ui, tokens, pad);
@@ -568,12 +595,16 @@ fn render_header(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_metrics_section(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     pad: f32,
     record: &ProcessRecord,
     detail: Option<&QuickDetail>,
+    series: Option<&ProcessMetricSeries>,
+    monitoring_paused: bool,
+    is_exited: bool,
 ) {
     let cpu_text = match record.cpu_percent {
         Field::Available(v) => format_cpu(Some(v)),
@@ -598,6 +629,13 @@ fn render_metrics_section(
             draw_metric_card(ui, tokens, card_w, "Private WS", &private_ws_text);
             draw_metric_card(ui, tokens, card_w, "Commit", &commit_text);
         });
+        crate::views::sparkline::render_detail_sparklines(
+            ui,
+            tokens,
+            series,
+            monitoring_paused,
+            is_exited,
+        );
     });
 }
 
@@ -1495,6 +1533,8 @@ mod tests {
                     DensitySetting::Compact,
                     record,
                     selection,
+                    None,
+                    false,
                     hide_sensitive,
                 );
             },

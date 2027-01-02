@@ -87,7 +87,10 @@ pub fn route_escape(ctx: &ShortcutContext) -> Option<ShortcutAction> {
         Some(ShortcutAction::BlurSearch)
     } else if ctx.active_view == ActiveView::Roadmap && ctx.has_graph_highlight {
         Some(ShortcutAction::ClearGraphHighlight)
-    } else if ctx.active_view == ActiveView::Roadmap {
+    } else if matches!(
+        ctx.active_view,
+        ActiveView::Roadmap | ActiveView::Compare | ActiveView::History
+    ) {
         Some(ShortcutAction::ReturnToExplorer)
     } else {
         None

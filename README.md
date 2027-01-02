@@ -7,7 +7,7 @@
 
 Browse live activity, follow process relationships, and inspect the context behind each connection.
 
-[![Version](https://img.shields.io/badge/version-0.1.3-397cf6?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.0--alpha.1-397cf6?style=flat-square)](CHANGELOG.md)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078d4?style=flat-square)](#build-locally)
 [![Rust](https://img.shields.io/badge/Rust-egui%20%2B%20wgpu-253247?style=flat-square)](#how-it-works)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-16836b?style=flat-square)](#license)
@@ -24,14 +24,22 @@ Browse live activity, follow process relationships, and inspect the context behi
 
 - Browse a live, sortable table of process names, IDs, CPU usage, memory, and start times.
 - Search by name, PID, or executable path. Switch between list and tree views or use quick filters.
+- Inspect subtle **`Σ` Tree Totals** beside parent rows in Tree mode (toggleable via **Σ Tree totals**), keeping individual values visible, marking incomplete totals, keeping **Private WS** and **Working Set** separate, and labeling filtered results as visible-family subtotals.
+- View compact **CPU** and **Private WS / Working Set** sparklines in Explorer Details (`60`-sample session window, actual elapsed time, current/peak readouts, explicit gaps for unavailable samples, and **`Collecting…`** until two samples exist).
 - Pause, refresh, or adjust the monitoring interval.
 - Inspect a selected process and retain its last observed details after it exits.
 - Hide sensitive values when sharing your screen.
+
+### Snapshot Comparison & Process History *(v0.2.0-alpha.1, session-only)*
+
+- **Compare**: capture up to `8` immutable in-memory snapshots (`4,000` total records cap) plus an automatic `Launch` baseline, rename/delete/swap snapshots, and compare against another snapshot or `Live` with signed deltas, simultaneous change flags, and strictly separate **Private WS** and **Working Set** summaries.
+- **History**: track observed appearances, exits, PID reuses, and topology changes (`1,000`-event ring buffer) without flooding launch processes, pause the displayed feed independently of background recording, filter/search with masked paths, open live processes in Graph, and inspect last-observed exited snapshots.
 
 ### Process Graph
 
 - Follow reported ancestry and children, then focus on a related process.
 - Highlight a card’s visible ancestors, descendants, and connecting edges with a hover or click.
+- Read labels cleanly across zoom levels with `Full`, `Compact`, and `Overview` rendering modes and unscaled hover callout tooltips.
 - Expand modules, network endpoints, and services into previews. Open the side inspector for the full lists.
 - Pan, zoom, fit, and lock the canvas. Navigate the overview map with a click or drag.
 - Open **Why?** for the source and limits of a relationship. Use **Outline** for a keyboard- and screen-reader-friendly view.
@@ -44,8 +52,8 @@ Browse live activity, follow process relationships, and inspect the context behi
 - Keep preferences on your machine. ProcessLens runs without accounts, telemetry, or a background updater.
 
 <p align="center">
-  <img src="docs/native-explorer-dark.png" alt="ProcessLens v0.1.3 native Explorer in the dark theme (demo data)" width="49%" />
-  <img src="docs/native-explorer-light.png" alt="ProcessLens v0.1.3 native Explorer in the light theme (demo data)" width="49%" />
+  <img src="docs/native-explorer-dark.png" alt="ProcessLens v0.1.3 native Explorer baseline in the dark theme (demo data)" width="49%" />
+  <img src="docs/native-explorer-light.png" alt="ProcessLens v0.1.3 native Explorer baseline in the light theme (demo data)" width="49%" />
 </p>
 
 <details>
@@ -62,7 +70,7 @@ These screenshots show the legacy Tauri Process Graph interface in dark and ligh
 
 ## Performance
 
-The native `v0.1.3` interface uses `egui`, `eframe`, and `wgpu` with DirectX 12. The app runs as a single executable without a WebView2 runtime.
+The native `v0.2.0-alpha.1` interface uses `egui`, `eframe`, and `wgpu` with DirectX 12. The app runs as a single executable without a WebView2 runtime. All `v0.2.0` analysis stores (snapshots, history events, sparkline series) are strictly session-only and bounded in memory.
 
 The following measurements come from a Windows 11 x64 system with an Intel N150, four logical cores, and approximately 265 live processes in Explorer.
 

@@ -7,6 +7,22 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2027-01-02
+
+First alpha preview of ProcessLens `v0.2.0`, introducing five session-only, in-memory analysis and readability features while preserving strictly read-only, offline operation and zero disk history.
+
+### Added
+
+- **Snapshot Comparison (`Compare` tab)**: capture immutable in-memory process snapshots (plus an automatic `Launch` baseline), rename/delete/swap snapshots, clear unpinned slots, and compare any two moments (or baseline vs. `Live`) using `diff_rows`. Uses signed `i128` memory deltas and signed CPU deltas, preserves simultaneous change flags (`Added`, `Removed`, `PID reused`, `Topology`, `Metrics`), keeps **Private WS** and **Working Set** strictly separate, pairs verified PID reuse without subtracting distinct lifetimes, and enforces `MAX_SNAPSHOTS = 8` and `MAX_TOTAL_SNAPSHOT_RECORDS = 4_000`.
+- **Graph Readability LOD**: adds zoom-aware `Full` (`>= 0.72`), `Compact` (`0.46..0.72`), and `Overview` (`< 0.46`) rendering inside Process Graph cards without altering layout coordinates, hit-testing, edges, or minimap behavior, paired with unscaled (`1.0x`) hover callout tooltips that keep `PWS` vs. `WS` bases explicit and mask sensitive paths.
+- **Process History (`History` tab)**: bounded session-only ring buffer (`MAX_HISTORY_EVENTS = 1_000`) tracking observed appearances, exits (preserving last-observed metrics), topology changes, and same-tick / cross-tick PID reuse with startup baseline suppression. Separates background recording from pausing the displayed feed (`Pause feed` / `Resume feed` with `+N new` indicator), labels timestamps explicitly as polling-tick **observation times**, masks sensitive paths in search, supports opening live processes in Graph, and pins exited processes cleanly in Explorer Details via **Inspect last observed**.
+- **CPU & Memory Sparklines (Explorer Details)**: bounded session-only `MetricSeriesStore` (`60` samples per process, `MAX_LIVE_SERIES = 1_024`, `MAX_EXITED_SERIES = 128`, FIFO eviction with active-selection protection). Records samples even when metrics are unchanged, separates distinct lifetimes, renders unavailable values as explicit gaps, keeps **Private WS** and **Working Set** explicitly labeled and never mixed, shows **`Collecting…`** until two samples exist, displays actual elapsed wall-clock time, current value, and peak, and provides passive hover tooltips with zero background timers or extra repaints.
+- **Explorer Tree Totals**: iterative, cycle-safe `O(N)` post-order spanning-forest rollups cached once per snapshot or filter/toggle change (`reproject_rows`). Shows a subtle `Σ` pill beside parent rows in Tree mode (with individual CPU/Memory values preserved), marks incomplete totals with `*` and concise unavailable-only labels (`Σ N · unavailable` / `Σ N*`), keeps **Private WS** and **Working Set** totals strictly separate in tooltips, labels search-filtered results as **visible-family subtotals**, and adds a **`Σ Tree totals`** toggle inside the Tree-mode strip while leaving flat mode unchanged.
+
+### Changed
+
+- Updated workspace, in-app version strings, `README.md`, `crates/core/src/README.md`, and `docs/KNOWN_LIMITATIONS.md` to `0.2.0-alpha.1`.
+
 ## [0.1.3] - 2027-01-01
 
 First stable release of the standalone native Rust (`egui` / `eframe` / `wgpu` DirectX 12) desktop application, consolidating all `v0.1.3-beta` through `v0.1.3-beta.3` features with stability and reliability hardening. ProcessLens remains strictly read-only and offline; Snapshot Comparison stays on the `v0.2.0` roadmap.

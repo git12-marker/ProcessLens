@@ -1,6 +1,6 @@
 # Known Limitations
 
-This document describes the current architectural and platform limits of **ProcessLens v0.1.3** (native Rust desktop app using `egui`, `eframe`, and `wgpu`).
+This document describes the current architectural and platform limits of **ProcessLens v0.2.0-alpha.1** (native Rust desktop app using `egui`, `eframe`, and `wgpu`).
 
 ## 1. Read-only, offline scope
 
@@ -18,7 +18,11 @@ This document describes the current architectural and platform limits of **Proce
 ## 3. Periodic sampling and point-in-time metrics
 
 - **Short-lived processes can be missed.** Sampling is timer-based without ETW or kernel event hooks. Processes that start and exit between two polling ticks never appear.
-- **No history before launch.** Only snapshots observed since ProcessLens started are retained. Missing parents are therefore common for processes that started before monitoring began.
+- **No history before launch & session-only bounds.** Only snapshots observed since ProcessLens started are retained in memory (cleared on exit, zero disk history):
+  - Snapshot Comparison: max `8` snapshots and `4,000` total snapshot records.
+  - Process History: max `1,000` buffered events (FIFO; oldest evicted with a dropped count).
+  - Sparklines: `60` samples per process, max `1,024` live series, and max `128` exited series (active selection/focus protected).
+- **Observation times vs. kernel event times.** Process History timestamps reflect the polling tick when a change was observed, not exact OS process-creation or termination event times.
 - **CPU percentage scale and warm-up.** CPU is reported as a share of all logical processors (0–100%), not per-core, and may differ from Task Manager's display. Newly observed processes report `AwaitingNextSample` until a second sample arrives.
 - **Point-in-time snapshots.** CPU and memory values reflect the delta/sample at polling ticks; brief spikes between ticks are not captured.
 
@@ -27,8 +31,8 @@ This document describes the current architectural and platform limits of **Proce
 - **Reported PPID is not cryptographic proof of creation.** Windows records a parent PID that a process creator can spoof or that can point to a reused PID after the original parent exits. ProcessLens shows **Reported by Windows** when timestamps corroborate the link and **Inferred** otherwise.
 - **`1000 ms` timestamp tolerance.** Processes created within `1000 ms` of their reported parent are classified as **Inferred** (`TimestampsTooClose`) even when the relationship is real, because coarse or near-simultaneous timestamps cannot rule out reuse.
 - **PID reuse detection.** If a reported parent's creation time is more than `1000 ms` newer than the child's, the link is rejected as `PidReused`.
-- **Offline embedded-only signature checks.** Authenticode verification checks only embedded signatures against locally cached certificates. Catalog signatures and online revocation/timestamp checks are not performed in `v0.1.3`.
-- **Uncollected runtime activity.** File handles, live file/registry activity, and process command lines (unless enabled via the opt-in Windows crate feature) are not collected in `v0.1.3`.
+- **Offline embedded-only signature checks.** Authenticode verification checks only embedded signatures against locally cached certificates. Catalog signatures and online revocation/timestamp checks are not performed in `v0.2.0-alpha.1`.
+- **Uncollected runtime activity.** File handles, live file/registry activity, and process command lines (unless enabled via the opt-in Windows crate feature) are not collected in `v0.2.0-alpha.1`.
 
 ## 5. Process Graph readability caps
 

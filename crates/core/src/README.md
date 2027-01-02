@@ -5,10 +5,12 @@ Platform-independent Rust domain library (`processlens-core`) with zero OS calls
 
 ## Interface
 - `[Cargo.toml:processlens-core]` Depends only on `serde` (`derive`) and `thiserror = "2"` (dev-dependency: `serde_json = "1"`).
-- `[lib.rs:#![forbid(unsafe_code)]]` Exposes 13 modules (`availability`, `detail`, `explorer`, `format`, `glossary`, `highlight`, `identity`, `inspector`, `layout`, `roadmap`, `roadmap_runtime`, `settings`, `tree`) and re-exports their public types, constants, and functions at the crate root.
+- `[lib.rs:#![forbid(unsafe_code)]]` Exposes 15 modules (`availability`, `compare`, `detail`, `explorer`, `format`, `glossary`, `highlight`, `history`, `identity`, `inspector`, `layout`, `roadmap`, `roadmap_runtime`, `settings`, `tree`) and re-exports their public types, constants, and functions at the crate root.
+- `[compare.rs]` `SnapshotStore` (`MAX_SNAPSHOTS = 8`, `MAX_TOTAL_SNAPSHOT_RECORDS = 4_000`, `MAX_SNAPSHOT_LABEL_CHARS = 48`), `ChangeFlags`, `SignedDelta`, `MemoryBasisSummary`, `compare_snapshots`, `filter_and_sort_comparison_rows`.
+- `[history.rs]` `ProcessEventLog` (`MAX_HISTORY_EVENTS = 1_000`), `HistoryEventFlags`, `HistoryFilter`, `filter_history_events`, `MetricSeriesStore` (`SPARKLINE_WINDOW = 60`, `MAX_LIVE_SERIES = 1_024`, `MAX_EXITED_SERIES = 128`), `MemorySeriesBasis`, `format_elapsed_duration`.
 - `[availability.rs]` `TimestampMs` (`i64`), `TIMESTAMP_TOLERANCE_MS` (`1_000`), `Field<T>` (`Available(T)` | `Unavailable(UnavailableReason)`), `UnavailableReason` (11 variants including `OsError(u32)` with `plain_text`, `technical_code`), `Evidence`, `RelationState` (`ReportedByWindows`, `Inferred`, `Unavailable`), `InferenceReason` (6 variants with `short_label`).
 - `[detail.rs]` `ElevationLevel`, `FileMetadata`, `SignatureStatus`, `SignatureInfo`, `ParentLinkSummary`, `QuickDetail`, `ModuleEntry`, `ModuleList`, `NetProtocol`, `NetworkEndpoint`, `EndpointList`, `ServiceEntry`, `ServiceList`.
-- `[explorer.rs]` `DiffApplyResult`, `ExplorerCounts`, `ORPHAN_GROUP_ID`, `QuickFilter`, `SortColumn`, `SortDirection`, `TableDisplayRow`, `apply_diff_to_map`, `default_sort_direction`, `pick_initial_selection`, `project_explorer_rows` (iterative stack traversal for deep chains and cycles).
+- `[explorer.rs]` `DiffApplyResult`, `ExplorerCounts`, `FamilyRollup`, `TreeRollupMap`, `ORPHAN_GROUP_ID`, `QuickFilter`, `SortColumn`, `SortDirection`, `TableDisplayRow`, `apply_diff_to_map`, `compute_tree_rollups`, `default_sort_direction`, `pick_initial_selection`, `project_explorer_rows`, `project_explorer_with_rollups` (iterative stack traversal and `O(N)` post-order spanning-forest rollups for deep chains and cycles).
 - `[format.rs]` Pure display formatting helpers (`format_bytes`, `format_cpu`, `format_base_address`, `state_label`, `inference_label`, `elevation_label`, `signature_status_label`, `unavailable_text`).
 - `[glossary.rs]` `GlossaryEntry`, `GLOSSARY_ENTRIES` (20 entries), and `filter_glossary`.
 - `[highlight.rs]` `RelationshipGraph`, `RelationshipHighlight`, `build_relationship_graph`, `compute_relationship_highlight`, `resolve_highlight_anchor`.
@@ -23,7 +25,7 @@ Platform-independent Rust domain library (`processlens-core`) with zero OS calls
 ## Invariants
 - `[lib.rs:#![forbid(unsafe_code)]]` Zero `unsafe` code is permitted anywhere in `processlens-core`.
 - `[availability.rs:Field<T>]` Unavailable values are represented explicitly as `Field::Unavailable(UnavailableReason)` rather than `0`, empty strings, or silent defaults.
-- `[availability.rs:UnavailableReason::plain_text]` / `[glossary.rs:GLOSSARY_ENTRIES]` / `[roadmap.rs:build_roadmap]` / `[lib.rs]` In-app version strings align on `"v0.1.3"`.
+- `[availability.rs:UnavailableReason::plain_text]` / `[glossary.rs:GLOSSARY_ENTRIES]` / `[roadmap.rs:build_roadmap]` / `[lib.rs]` In-app version strings align on `"v0.2.0-alpha.1"`.
 - `[identity.rs:ProcessKey::id]` Formats verified keys as `"{pid}:{ts}"` and unverified keys (`creation_time_ms == None`) as `"{pid}:unknown"`; `creation_time_ms` and `ProcessRecord::identity_verified` use `#[serde(default)]`.
 - `[identity.rs:diff_rows]` Keys rows by `key.id()`. Emits unverified keys whose `name` or `ppid` changed as `removed` + `added`. Applies `CPU_DELTA_DEADBAND` (`0.05`, NaN-safe) and `MEMORY_DELTA_DEADBAND_BYTES` (`4_096`); `topology_changed` takes precedence over `metrics_updated`. Outputs are deterministically sorted.
 - `[identity.rs:cpu_percent]` Returns `None` when `delta_wall_ms <= 0` or `logical_cpus == 0`; clamps percentage to `[0.0, 100.0]`.

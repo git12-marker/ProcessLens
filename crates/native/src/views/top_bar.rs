@@ -12,6 +12,8 @@ pub enum TopBarAction {
     None,
     NavigateExplorer,
     NavigateRoadmap,
+    NavigateCompare,
+    NavigateHistory,
     ToggleTheme,
     OpenGlossary,
     OpenShortcuts,
@@ -24,6 +26,8 @@ pub enum ActiveView {
     #[default]
     Explorer,
     Roadmap,
+    Compare,
+    History,
 }
 
 /// Renders the 46 px top bar with brand mark, workspace tabs, `No network` pill, and icon controls.
@@ -127,6 +131,42 @@ pub fn render_top_bar(
                 if graph_resp.clicked() && graph_enabled {
                     action = TopBarAction::NavigateRoadmap;
                 }
+
+                let compare_resp = draw_nav_tab(
+                    ui,
+                    tokens,
+                    IconName::Layers,
+                    "Compare",
+                    active_view == ActiveView::Compare,
+                    true,
+                );
+                annotate_nav_tab(
+                    &compare_resp,
+                    "Compare snapshots",
+                    active_view == ActiveView::Compare,
+                    true,
+                );
+                if compare_resp.clicked() {
+                    action = TopBarAction::NavigateCompare;
+                }
+
+                let history_resp = draw_nav_tab(
+                    ui,
+                    tokens,
+                    IconName::Clock,
+                    "History",
+                    active_view == ActiveView::History,
+                    true,
+                );
+                annotate_nav_tab(
+                    &history_resp,
+                    "Process history",
+                    active_view == ActiveView::History,
+                    true,
+                );
+                if history_resp.clicked() {
+                    action = TopBarAction::NavigateHistory;
+                }
             });
         });
 
@@ -196,12 +236,12 @@ fn draw_nav_tab(
     enabled: bool,
 ) -> Response {
     let font = semibold_font(tokens.text_sm);
-    let max_label_w = 220.0;
+    let max_label_w = 135.0;
     let display_label = truncate_to_width(ui, label, &font, max_label_w);
     let galley = ui.painter().layout_no_wrap(display_label, font, tokens.ink);
     let w = (11.0 + 14.0 + 6.0 + galley.size().x + 11.0)
         .ceil()
-        .min(260.0);
+        .min(175.0);
     let h = 28.0;
 
     let sense = if enabled {
@@ -379,5 +419,72 @@ mod tests {
             .expect("enabled Process Graph tab node");
         assert!(!enabled_tab.is_disabled());
         assert!(enabled_tab.supports_action(accesskit::Action::Click));
+    }
+
+    #[test]
+    fn top_bar_four_tabs_fit_without_overlap_at_high_dpi_and_min_widths() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+
+        for width in [960.0_f32, 1024.0_f32, 1360.0_f32] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(width, 46.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_top_bar(
+                        ui,
+                        &tokens,
+                        ActiveView::History,
+                        Some("very-long-process-name.exe"),
+                        Some(12345),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let update = out.platform_output.accesskit_update.expect("accesskit");
+            let tabs: Vec<_> = update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == accesskit::Role::Tab)
+                .filter_map(|(_, n)| n.bounds().map(|b| (n.label().unwrap_or(""), b)))
+                .collect();
+            assert_eq!(
+                tabs.len(),
+                4,
+                "expected Explorer, Graph, Compare, History tabs"
+            );
+            for i in 0..tabs.len() {
+                assert!(
+                    tabs[i].1.x0 >= -1.0 && tabs[i].1.x1 <= f64::from(width) + 1.0,
+                    "tab '{}' at width {width} escaped viewport: {:?}",
+                    tabs[i].0,
+                    tabs[i].1
+                );
+                for j in (i + 1)..tabs.len() {
+                    let overlaps = tabs[i].1.x0 < tabs[j].1.x1 && tabs[j].1.x0 < tabs[i].1.x1;
+                    assert!(
+                        !overlaps,
+                        "tabs '{}' and '{}' overlapped at width {width}",
+                        tabs[i].0, tabs[j].0
+                    );
+                }
+            }
+            if let Some(note_bounds) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == accesskit::Role::Note)
+                .and_then(|(_, n)| n.bounds())
+            {
+                let max_tab_right = tabs.iter().map(|(_, b)| b.x1).fold(0.0_f64, f64::max);
+                assert!(
+                    max_tab_right <= note_bounds.x0 + 1.0,
+                    "tabs right ({max_tab_right}) overlapped No network pill left ({}) at width {width}",
+                    note_bounds.x0
+                );
+            }
+        }
     }
 }

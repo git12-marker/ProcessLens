@@ -8,9 +8,10 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder, TableRow};
 use processlens_core::{
-    AccessStatus, DensitySetting, ExplorerCounts, Field, ProcessKey, ProcessRecord, QuickFilter,
-    SensitiveKind, SortColumn, SortDirection, TableDisplayRow, WhyTarget, default_sort_direction,
-    format_bytes, format_cpu, mask_sensitive,
+    AccessStatus, DensitySetting, ExplorerCounts, FamilyRollup, Field, ProcessKey,
+    ProcessMetricSeries, ProcessRecord, QuickFilter, SensitiveKind, SortColumn, SortDirection,
+    TableDisplayRow, TreeRollupMap, WhyTarget, default_sort_direction, format_bytes, format_cpu,
+    mask_sensitive,
 };
 
 use crate::a11y::{
@@ -94,6 +95,7 @@ pub struct ExplorerState {
     pub search_query: String,
     pub quick_filter: QuickFilter,
     pub tree_mode: bool,
+    pub show_tree_totals: bool,
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
     pub collapsed_groups: BTreeSet<String>,
@@ -112,6 +114,7 @@ impl Default for ExplorerState {
             search_query: String::new(),
             quick_filter: QuickFilter::All,
             tree_mode: false,
+            show_tree_totals: true,
             sort_column: SortColumn::Cpu,
             sort_direction: SortDirection::Desc,
             collapsed_groups: BTreeSet::new(),
@@ -314,6 +317,8 @@ pub fn render_explorer(
     counts: ExplorerCounts,
     selected_record: Option<&ProcessRecord>,
     selection: &SelectionState,
+    selected_series: Option<&ProcessMetricSeries>,
+    tree_rollups: &TreeRollupMap,
     interval_ms: Option<u32>,
     paused: bool,
     error: Option<&str>,
@@ -346,36 +351,58 @@ pub fn render_explorer(
         action = toolbar_action;
     }
 
-    // Tree mode informational strip
+    // Tree mode informational strip (flat mode remains completely unchanged).
     if effective_tree_mode {
-        egui::Frame::new()
+        let strip_resp = egui::Frame::new()
             .fill(tokens.paper_2)
             .inner_margin(Margin::symmetric(tokens.space_3 as i8, 4))
             .show(ui, |ui| {
-                let note_rect = ui.available_rect_before_wrap();
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "Tree mode — parent links verified using creation times in the same snapshot.",
-                        )
-                        .font(FontId::proportional(tokens.text_xs))
-                        .color(tokens.ink_3),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("Sorted inside each group")
-                                .font(FontId::proportional(tokens.text_xs))
-                                .color(tokens.ink_3),
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let totals_resp =
+                            ui.checkbox(&mut state.show_tree_totals, "\u{03a3} Tree totals")
+                                .on_hover_text(
+                                    "Show subtle \u{03a3} family CPU and memory totals beside parent rows (individual values stay visible).",
+                                );
+                        annotate_toggle_button(
+                            &totals_resp,
+                            "Show process family tree totals",
+                            state.show_tree_totals,
                         );
+                        if totals_resp.changed() {
+                            action = ExplorerAction::ProjectionChanged;
+                        }
+                        if ui.available_width() > 260.0 {
+                            ui.label(
+                                egui::RichText::new("Sorted inside each group")
+                                    .font(FontId::proportional(tokens.text_xs))
+                                    .color(tokens.ink_3),
+                            );
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let info = if state.show_tree_totals && tree_rollups.is_filtered_subtotal
+                            {
+                                "Tree mode \u{2014} visible-family subtotals for matching processes."
+                            } else {
+                                "Tree mode \u{2014} parent links verified using creation times in the same snapshot."
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(info)
+                                        .font(FontId::proportional(tokens.text_xs))
+                                        .color(tokens.ink_3),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
                 });
-                let bottom = ui.min_rect().bottom();
-                ui.painter().hline(
-                    note_rect.x_range(),
-                    bottom,
-                    Stroke::new(1.0, tokens.rule),
-                );
             });
+        let r = strip_resp.response.rect;
+        ui.painter()
+            .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, tokens.rule));
     }
 
     // Resizable vertical split: ProcessTable | 5px splitter | ExplorerDetails
@@ -421,6 +448,7 @@ pub fn render_explorer(
                 density,
                 state,
                 rows,
+                tree_rollups,
                 effective_tree_mode,
                 hide_sensitive,
             );
@@ -441,6 +469,8 @@ pub fn render_explorer(
             density,
             selected_record,
             selection,
+            selected_series,
+            paused,
             hide_sensitive,
         );
         if action == ExplorerAction::None && details_action != ExplorerDetailsAction::None {
@@ -785,7 +815,11 @@ fn render_toolbar_right(
     let mut action = ExplorerAction::None;
 
     // Tree mode checkbox (auto-switches CPU sort -> StartTime Asc when enabled).
-    let tree_resp = ui.checkbox(&mut state.tree_mode, "Tree mode");
+    let tree_resp = ui
+        .checkbox(&mut state.tree_mode, "Tree mode")
+        .on_hover_text(
+            "Group processes by verified parent-child links (applies when Quick Filter is All)",
+        );
     if tree_resp.changed() {
         if state.tree_mode && state.sort_column == SortColumn::Cpu {
             state.sort_column = SortColumn::StartTime;
@@ -978,12 +1012,14 @@ fn render_toolbar(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table(
     ui: &mut egui::Ui,
     tokens: &ThemeTokens,
     density: DensitySetting,
     state: &mut ExplorerState,
     rows: &[TableDisplayRow],
+    tree_rollups: &TreeRollupMap,
     effective_tree_mode: bool,
     hide_sensitive: bool,
 ) -> ExplorerAction {
@@ -1083,6 +1119,7 @@ fn render_table(
                             tokens,
                             state,
                             display_row,
+                            tree_rollups,
                             row_index,
                             total_rows,
                             effective_tree_mode,
@@ -1173,6 +1210,7 @@ fn render_body_row(
     tokens: &ThemeTokens,
     state: &mut ExplorerState,
     display_row: &TableDisplayRow,
+    tree_rollups: &TreeRollupMap,
     row_index: usize,
     total_rows: usize,
     effective_tree_mode: bool,
@@ -1314,6 +1352,11 @@ fn render_body_row(
             let start_text = format_start_time_local(record.key.creation_time_ms);
             let access_denied = record.access == AccessStatus::AccessDenied;
             let tooltip_text = process_row_tooltip(record, hide_sensitive);
+            let family_rollup = (effective_tree_mode && state.show_tree_totals && *has_children)
+                .then(|| tree_rollups.get(id))
+                .flatten()
+                .filter(|r| r.has_descendants());
+            let rollup_tooltip = family_rollup.map(format_rollup_tooltip);
 
             let mut chevron_clicked = false;
             let mut chevron_has_focus = false;
@@ -1391,7 +1434,36 @@ fn render_body_row(
                     }
 
                     let lock_reserve = if access_denied { 22.0 } else { 0.0 };
-                    let name_max_w = (rect.right() - x - 10.0 - lock_reserve).max(20.0);
+                    let avail_after_x = (rect.right() - x - 10.0).max(20.0);
+                    let mut badge_reserve = 0.0_f32;
+                    let mut badge_galley_opt: Option<(
+                        std::sync::Arc<egui::Galley>,
+                        Color32,
+                        Color32,
+                        Color32,
+                    )> = None;
+                    if let Some(rollup) = family_rollup {
+                        let min_name_w = 68.0;
+                        let max_badge_w =
+                            (avail_after_x - lock_reserve - min_name_w - 8.0).max(0.0);
+                        let badge_font = FontId::monospace(10.5);
+                        let (fg, bg, border) = if !*expanded {
+                            (tokens.ink_2, tokens.paper_3, tokens.rule_strong)
+                        } else {
+                            (tokens.ink_3, tokens.paper_2, tokens.rule)
+                        };
+                        for candidate in rollup_badge_candidates(rollup) {
+                            let g = painter.layout_no_wrap(candidate, badge_font.clone(), fg);
+                            let pill_w = g.size().x + 10.0;
+                            if pill_w <= max_badge_w {
+                                badge_reserve = pill_w + 8.0;
+                                badge_galley_opt = Some((g, fg, bg, border));
+                                break;
+                            }
+                        }
+                    }
+
+                    let name_max_w = (avail_after_x - lock_reserve - badge_reserve).max(20.0);
                     let fg = if access_denied {
                         tokens.ink_2
                     } else {
@@ -1406,20 +1478,53 @@ fn render_body_row(
                         fg,
                     );
                     if access_denied {
-                        let lock_x = (x + name_galley.size().x + 8.0).min(rect.right() - 16.0);
+                        let lock_x = (x + name_galley.size().x + 8.0)
+                            .min(rect.right() - 16.0 - badge_reserve);
                         let lock_rect = Rect::from_center_size(
                             pos2(lock_x, rect.center().y),
                             Vec2::splat(12.0),
                         );
                         draw_icon(painter, lock_rect, IconName::Lock, tokens.unavailable);
                     }
+                    if let Some((b_galley, b_fg, b_bg, b_border)) = badge_galley_opt {
+                        let pill_w = b_galley.size().x + 10.0;
+                        let pill_rect = Rect::from_min_size(
+                            pos2(rect.right() - 8.0 - pill_w, rect.center().y - 8.5),
+                            Vec2::new(pill_w, 17.0),
+                        );
+                        painter.rect(
+                            pill_rect,
+                            CornerRadius::same(4),
+                            b_bg,
+                            Stroke::new(1.0, b_border),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(
+                                pill_rect.left() + 5.0,
+                                pill_rect.center().y - b_galley.size().y * 0.5,
+                            ),
+                            b_galley,
+                            b_fg,
+                        );
+                    }
                 }
             });
-            let name_resp = name_resp.on_hover_text(if access_denied {
-                format!("{tooltip_text}\nLimited visibility — access denied or protected process")
-            } else {
-                tooltip_text
-            });
+            let name_tip = {
+                let mut t = if access_denied {
+                    format!(
+                        "{tooltip_text}\nLimited visibility — access denied or protected process"
+                    )
+                } else {
+                    tooltip_text
+                };
+                if let Some(rtip) = &rollup_tooltip {
+                    t.push_str("\n\n");
+                    t.push_str(rtip);
+                }
+                t
+            };
+            let name_resp = name_resp.on_hover_text(name_tip);
             row_double_clicked |= name_resp.double_clicked();
             row_clicked |= name_resp.clicked();
 
@@ -1483,15 +1588,25 @@ fn render_body_row(
                     );
                 }
             });
-            let cpu_resp = cpu_resp.on_hover_text("CPU is per total logical capacity");
+            let cpu_tip = match &rollup_tooltip {
+                Some(rtip) => format!("CPU is per total logical capacity\n\n{rtip}"),
+                None => "CPU is per total logical capacity".to_string(),
+            };
+            let cpu_resp = cpu_resp.on_hover_text(cpu_tip);
             row_double_clicked |= cpu_resp.double_clicked();
             row_clicked |= cpu_resp.clicked();
             annotate_table_cell(&cpu_resp, row_index, 3, &cpu_text);
 
             // Col 4: Memory
-            let mem_tip = match record.private_working_set_bytes {
-                Field::Available(_) => "Private working set",
-                Field::Unavailable(_) => "Working set",
+            let mem_tip = {
+                let base = match record.private_working_set_bytes {
+                    Field::Available(_) => "Private working set",
+                    Field::Unavailable(_) => "Working set",
+                };
+                match &rollup_tooltip {
+                    Some(rtip) => format!("{base}\n\n{rtip}"),
+                    None => base.to_string(),
+                }
             };
             let (_, mem_resp) = row.col(|ui| {
                 draw_right_mono_cell(ui, &mem_text, tokens.ink, tokens);
@@ -1510,7 +1625,7 @@ fn render_body_row(
             annotate_table_cell(&start_resp, row_index, 5, &start_text);
 
             let row_resp = row.response();
-            let summary = format_process_row_summary(
+            let mut summary = format_process_row_summary(
                 &record.name,
                 record.key.pid,
                 record.ppid,
@@ -1520,6 +1635,9 @@ fn render_body_row(
                 access_denied,
                 selected,
             );
+            if let Some(rollup) = family_rollup {
+                summary.push_str(&format_rollup_a11y_suffix(rollup));
+            }
             // TableRow::response() carries column 0's node ID, so patching it as Role::Row
             // keeps the full readable process summary without overwriting it with Role::Cell.
             annotate_table_row(&row_resp, row_index, total_rows, selected, &summary);
@@ -1754,6 +1872,138 @@ fn truncate_name(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -> St
     out
 }
 
+fn rollup_badge_candidates(r: &FamilyRollup) -> Vec<String> {
+    let prefix = if r.is_filtered_subtotal { "vis " } else { "" };
+    if r.cpu_available_count == 0
+        && r.private_ws_available_count == 0
+        && r.working_set_available_count == 0
+    {
+        return vec![
+            format!("\u{03a3} {prefix}{} \u{00b7} unavailable", r.member_count),
+            format!("\u{03a3} {prefix}{}*", r.member_count),
+        ];
+    }
+    let cpu_str = if r.cpu_available_count > 0 {
+        let star = if r.cpu_incomplete() { "*" } else { "" };
+        format!("{}{star}", format_cpu(Some(r.cpu_sum as f32)))
+    } else {
+        "\u{2014}*".to_string()
+    };
+    let (mem_basis, mem_str) = if r.private_ws_available_count > 0 {
+        let star = if r.private_ws_incomplete() { "*" } else { "" };
+        (
+            "PWS ",
+            format!("{}{star}", format_bytes(Some(r.private_ws_sum_bytes))),
+        )
+    } else if r.working_set_available_count > 0 {
+        let star = if r.working_set_incomplete() { "*" } else { "" };
+        (
+            "WS ",
+            format!("{}{star}", format_bytes(Some(r.working_set_sum_bytes))),
+        )
+    } else {
+        ("", "\u{2014}*".to_string())
+    };
+    let any_star = if r.any_incomplete() { "*" } else { "" };
+    vec![
+        format!(
+            "\u{03a3} {prefix}{} \u{00b7} {cpu_str} \u{00b7} {mem_basis}{mem_str}",
+            r.member_count
+        ),
+        format!("\u{03a3} {prefix}{cpu_str} \u{00b7} {mem_str}"),
+        format!("\u{03a3} {prefix}{}{any_star}", r.member_count),
+    ]
+}
+
+fn format_rollup_tooltip(r: &FamilyRollup) -> String {
+    let heading = if r.is_filtered_subtotal {
+        format!(
+            "Visible-family subtotal ({} matching: this + {} visible descendants)",
+            r.member_count, r.descendant_count
+        )
+    } else {
+        format!(
+            "Family total ({} processes: this + {} descendants)",
+            r.member_count, r.descendant_count
+        )
+    };
+    let cpu_line = if r.cpu_available_count == 0 {
+        format!("CPU: Unavailable ({} processes)", r.cpu_unavailable_count)
+    } else if r.cpu_incomplete() {
+        format!(
+            "CPU: {} ({} unavailable \u{2014} incomplete)",
+            format_cpu(Some(r.cpu_sum as f32)),
+            r.cpu_unavailable_count
+        )
+    } else {
+        format!("CPU: {}", format_cpu(Some(r.cpu_sum as f32)))
+    };
+    let pws_line = if r.private_ws_available_count == 0 {
+        format!(
+            "Private WS: Unavailable ({} processes)",
+            r.private_ws_unavailable_count
+        )
+    } else if r.private_ws_incomplete() {
+        format!(
+            "Private WS: {} ({} unavailable \u{2014} incomplete)",
+            format_bytes(Some(r.private_ws_sum_bytes)),
+            r.private_ws_unavailable_count
+        )
+    } else {
+        format!("Private WS: {}", format_bytes(Some(r.private_ws_sum_bytes)))
+    };
+    let ws_line = if r.working_set_available_count == 0 {
+        format!(
+            "Working Set: Unavailable ({} processes)",
+            r.working_set_unavailable_count
+        )
+    } else if r.working_set_incomplete() {
+        format!(
+            "Working Set: {} ({} unavailable \u{2014} incomplete)",
+            format_bytes(Some(r.working_set_sum_bytes)),
+            r.working_set_unavailable_count
+        )
+    } else {
+        format!(
+            "Working Set: {}",
+            format_bytes(Some(r.working_set_sum_bytes))
+        )
+    };
+    format!("{heading}\n{cpu_line}\n{pws_line}\n{ws_line}")
+}
+
+fn format_rollup_a11y_suffix(r: &FamilyRollup) -> String {
+    let kind = if r.is_filtered_subtotal {
+        "visible-family subtotal"
+    } else {
+        "family total"
+    };
+    let cpu = if r.cpu_available_count > 0 {
+        format_cpu(Some(r.cpu_sum as f32))
+    } else {
+        "unavailable".to_string()
+    };
+    let mem = if r.private_ws_available_count > 0 {
+        format!("Private WS {}", format_bytes(Some(r.private_ws_sum_bytes)))
+    } else if r.working_set_available_count > 0 {
+        format!(
+            "Working Set {}",
+            format_bytes(Some(r.working_set_sum_bytes))
+        )
+    } else {
+        "memory unavailable".to_string()
+    };
+    let inc = if r.any_incomplete() {
+        ", incomplete"
+    } else {
+        ""
+    };
+    format!(
+        ", {kind} {} processes, CPU {cpu}, {mem}{inc}",
+        r.member_count
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use egui::accesskit;
@@ -1818,6 +2068,8 @@ mod tests {
                     ExplorerCounts::default(),
                     None,
                     &SelectionState::default(),
+                    None,
+                    &TreeRollupMap::default(),
                     Some(10_000),
                     false,
                     None,
@@ -1977,6 +2229,8 @@ mod tests {
                         },
                         None,
                         &SelectionState::default(),
+                        None,
+                        &TreeRollupMap::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2175,6 +2429,8 @@ mod tests {
                         counts,
                         None,
                         &SelectionState::default(),
+                        None,
+                        &TreeRollupMap::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2308,6 +2564,8 @@ mod tests {
                         ExplorerCounts::default(),
                         None,
                         &SelectionState::default(),
+                        None,
+                        &TreeRollupMap::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2373,6 +2631,8 @@ mod tests {
                             counts,
                             None,
                             &SelectionState::default(),
+                            None,
+                            &TreeRollupMap::default(),
                             Some(1_000),
                             false,
                             None,
@@ -2505,6 +2765,8 @@ mod tests {
                         },
                         None,
                         &SelectionState::default(),
+                        None,
+                        &TreeRollupMap::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2587,6 +2849,8 @@ mod tests {
                         ExplorerCounts::default(),
                         None,
                         &SelectionState::default(),
+                        None,
+                        &TreeRollupMap::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2733,6 +2997,8 @@ mod tests {
                         counts,
                         None,
                         &sel,
+                        None,
+                        &TreeRollupMap::default(),
                         Some(1_000),
                         false,
                         None,
@@ -2831,6 +3097,185 @@ mod tests {
         assert!(
             state.collapsed_groups.contains(&parent.key.id()),
             "focused chevron Enter must toggle once, not double-toggle"
+        );
+    }
+
+    #[test]
+    fn explorer_tree_totals_renders_expanded_collapsed_filtered_and_flat_unchanged() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tokens = tokens_for(true);
+
+        let parent = ProcessRecord {
+            key: ProcessKey {
+                pid: 100,
+                creation_time_ms: Some(1_000),
+            },
+            ppid: 0,
+            name: "parent.exe".to_string(),
+            image_path: Field::Available(r"C:\Apps\parent.exe".to_string()),
+            private_working_set_bytes: Field::Available(20 * 1_048_576),
+            working_set_bytes: Field::Available(30 * 1_048_576),
+            cpu_percent: Field::Available(1.5),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 4,
+        };
+        let child_ok = ProcessRecord {
+            key: ProcessKey {
+                pid: 101,
+                creation_time_ms: Some(2_000),
+            },
+            ppid: 100,
+            name: "worker.exe".to_string(),
+            image_path: Field::Available(r"C:\Apps\worker.exe".to_string()),
+            private_working_set_bytes: Field::Available(40 * 1_048_576),
+            working_set_bytes: Field::Available(60 * 1_048_576),
+            cpu_percent: Field::Available(3.0),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 4,
+        };
+        let child_missing = ProcessRecord {
+            key: ProcessKey {
+                pid: 102,
+                creation_time_ms: Some(2_500),
+            },
+            ppid: 100,
+            name: "guard.exe".to_string(),
+            image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+            private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+            working_set_bytes: Field::Available(10 * 1_048_576),
+            cpu_percent: Field::Unavailable(UnavailableReason::AccessDenied),
+            access: AccessStatus::AccessDenied,
+            identity_verified: true,
+            thread_count: 2,
+        };
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(parent.key.id(), parent.clone());
+        map.insert(child_ok.key.id(), child_ok);
+        map.insert(child_missing.key.id(), child_missing);
+
+        let render_mode = |state: &mut ExplorerState, w: f32, h: f32| -> Vec<String> {
+            let (rows, counts, rollups) = processlens_core::project_explorer_with_rollups(
+                &map,
+                &state.search_query,
+                state.quick_filter,
+                state.tree_mode,
+                state.show_tree_totals,
+                state.sort_column,
+                state.sort_direction,
+                &state.collapsed_groups,
+            );
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(w, h))),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_explorer(
+                        ui,
+                        &tokens,
+                        DensitySetting::Compact,
+                        state,
+                        &rows,
+                        counts,
+                        None,
+                        &SelectionState::default(),
+                        None,
+                        &rollups,
+                        Some(1_000),
+                        false,
+                        None,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .expect("accesskit")
+                .nodes
+                .into_iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect()
+        };
+
+        // 1. Flat mode has NO Tree totals toggle and NO family total labels.
+        let mut state = ExplorerState::default();
+        let flat_labels = render_mode(&mut state, 1360.0, 880.0);
+        assert!(
+            !flat_labels.iter().any(
+                |l| l.contains("family total") || l.contains("Show process family tree totals")
+            )
+        );
+
+        // 2. Expanded Tree mode shows individual CPU (1.5%) AND family total (3 processes, incomplete).
+        state.tree_mode = true;
+        state.show_tree_totals = true;
+        for (w, h) in [(1360.0_f32, 880.0_f32), (960.0_f32, 520.0_f32)] {
+            let labels = render_mode(&mut state, w, h);
+            assert!(
+                labels
+                    .iter()
+                    .any(|l| l.contains("Show process family tree totals")),
+                "expected Tree totals toggle at {w}x{h}"
+            );
+            assert!(
+                labels.iter().any(|l| {
+                    l.contains("parent.exe")
+                        && l.contains("1.5%")
+                        && l.contains("family total 3 processes")
+                        && l.contains("incomplete")
+                }),
+                "expected individual + incomplete family total summary at {w}x{h}: {labels:?}"
+            );
+        }
+
+        // 3. Collapsed parent still reports full 3-process subtree summary.
+        state.collapsed_groups.insert(parent.key.id());
+        let collapsed_labels = render_mode(&mut state, 1360.0, 880.0);
+        assert!(collapsed_labels.iter().any(|l| {
+            l.contains("parent.exe")
+                && l.contains("family total 3 processes")
+                && l.contains("CPU 4.5%")
+        }));
+
+        // 4. Filtered search marks visible-family subtotal.
+        state.collapsed_groups.clear();
+        state.search_query = "p".to_string(); // matches "parent.exe" & "C:\Apps\..."
+        let filt_labels = render_mode(&mut state, 1360.0, 880.0);
+        assert!(
+            filt_labels
+                .iter()
+                .any(|l| l.contains("visible-family subtotal")),
+            "expected visible-family subtotal label under search: {filt_labels:?}"
+        );
+
+        // 5. Unavailable-only rollup badges stay concise without `—* · —*`.
+        let unavail = FamilyRollup {
+            member_count: 5,
+            descendant_count: 4,
+            cpu_unavailable_count: 5,
+            private_ws_unavailable_count: 5,
+            working_set_unavailable_count: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            rollup_badge_candidates(&unavail),
+            vec!["\u{03a3} 5 \u{00b7} unavailable", "\u{03a3} 5*"]
+        );
+
+        // 6. Quick filter flattens tree mode and hides Tree-mode strip & family totals.
+        state.search_query.clear();
+        state.quick_filter = QuickFilter::ActiveCpu;
+        let qf_labels = render_mode(&mut state, 1360.0, 880.0);
+        assert!(
+            !qf_labels.iter().any(
+                |l| l.contains("Show process family tree totals") || l.contains("family total")
+            ),
+            "quick filter must flatten and hide Tree totals: {qf_labels:?}"
         );
     }
 }

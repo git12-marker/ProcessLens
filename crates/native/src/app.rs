@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use egui::Margin;
 use processlens_core::{
-    AppSettings, DensitySetting, ExplorerCounts, ProcessKey, ProcessRecord, RemovedRow,
-    RoadmapMode, SnapshotDiff, SystemInspector, TableDisplayRow, ThemeSetting, TimestampMs,
+    AppSettings, CompareTarget, DensitySetting, ExplorerCounts, MetricSeriesStore, ProcessEventLog,
+    ProcessKey, ProcessRecord, RemovedRow, RoadmapMode, SnapshotDiff, SnapshotSource,
+    SnapshotStore, SystemInspector, TableDisplayRow, ThemeSetting, TimestampMs, TreeRollupMap,
     WhyTarget, apply_diff_to_map, apply_tick_to_roadmap, get_node_by_id, pick_initial_selection,
-    project_explorer_rows,
+    project_explorer_with_rollups,
 };
 
 use crate::CliArgs;
@@ -28,9 +29,11 @@ use crate::shortcuts::{
 use crate::theme::{
     apply_theme, ensure_unicode_fallback, load_windows_fonts, resolve_is_dark, tokens_for,
 };
+use crate::views::compare::{CompareAction, CompareState, render_compare};
 use crate::views::explorer::{ExplorerAction, ExplorerState, render_explorer};
 use crate::views::explorer_details::{COPIED_FEEDBACK_SECS, CopiedField, SelectionState};
 use crate::views::graph_inspector::INSPECTOR_COPIED_FEEDBACK_SECS;
+use crate::views::history::{HistoryAction, HistoryState, render_history};
 use crate::views::overlays::{
     GlossaryDrawerState, SettingsModalAction, SettingsTransaction, render_glossary_drawer,
     render_settings_modal, render_shortcuts_modal, render_why_modal,
@@ -57,6 +60,13 @@ pub struct ProcessLensApp {
     explorer: ExplorerState,
     selection: SelectionState,
     process_graph: ProcessGraphState,
+    snapshot_store: SnapshotStore,
+    compare: CompareState,
+    history_log: ProcessEventLog,
+    history: HistoryState,
+    metric_series: MetricSeriesStore,
+    launch_baseline_captured: bool,
+    next_snapshot_num: u64,
     why_target: Option<WhyTarget>,
     why_focus_init: bool,
     why_return_focus_id: Option<egui::Id>,
@@ -69,6 +79,7 @@ pub struct ProcessLensApp {
     announcer: Announcer,
     records_by_id: BTreeMap<String, ProcessRecord>,
     projected_rows: Vec<TableDisplayRow>,
+    tree_rollups: TreeRollupMap,
     counts: ExplorerCounts,
     latest_snapshot_seq: u64,
     monitoring_started_at_ms: TimestampMs,
@@ -159,6 +170,13 @@ impl ProcessLensApp {
             explorer: ExplorerState::default(),
             selection: SelectionState::default(),
             process_graph: initial_graph,
+            snapshot_store: SnapshotStore::new(),
+            compare: CompareState::default(),
+            history_log: ProcessEventLog::new(),
+            history: HistoryState::default(),
+            metric_series: MetricSeriesStore::new(),
+            launch_baseline_captured: false,
+            next_snapshot_num: 1,
             why_target: None,
             why_focus_init: false,
             why_return_focus_id: None,
@@ -171,6 +189,7 @@ impl ProcessLensApp {
             announcer: Announcer::new(),
             records_by_id: BTreeMap::new(),
             projected_rows: Vec::new(),
+            tree_rollups: TreeRollupMap::default(),
             counts: ExplorerCounts::default(),
             latest_snapshot_seq: 0,
             monitoring_started_at_ms: 0,
@@ -474,8 +493,17 @@ impl ProcessLensApp {
             && focused_id == self.explorer.search_input_id)
             || (self.active_view == ActiveView::Roadmap
                 && self.process_graph.search_input_id.is_some()
-                && focused_id == self.process_graph.search_input_id);
-        let text_input_focused = ctx.text_edit_focused() || search_focused;
+                && focused_id == self.process_graph.search_input_id)
+            || (self.active_view == ActiveView::Compare
+                && self.compare.search_input_id.is_some()
+                && focused_id == self.compare.search_input_id)
+            || (self.active_view == ActiveView::History
+                && self.history.search_input_id.is_some()
+                && focused_id == self.history.search_input_id);
+        let rename_focused = self.active_view == ActiveView::Compare
+            && self.compare.rename_input_id.is_some()
+            && focused_id == self.compare.rename_input_id;
+        let text_input_focused = ctx.text_edit_focused() || search_focused || rename_focused;
         ShortcutContext {
             active_view: self.active_view,
             context_menu_open: self.process_graph.canvas.context_menu.is_some(),
@@ -509,6 +537,32 @@ impl ProcessLensApp {
         let sc = self.shortcut_context(ctx, esc_pressed);
 
         // 1. Pre-TextEdit Escape interception (6-level precedence).
+        if esc_pressed
+            && self.active_view == ActiveView::Compare
+            && !self.any_overlay_open()
+            && self.compare.renaming_id.is_some()
+        {
+            ctx.input_mut(|i| {
+                if let Some(idx) = i.events.iter().position(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.ctrl && !modifiers.alt && !modifiers.command
+                    )
+                }) {
+                    i.events.remove(idx);
+                }
+            });
+            if let Some(id) = self.compare.rename_input_id {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            self.compare.cancel_rename();
+            return;
+        }
         if esc_pressed {
             let esc_action = route_escape(&sc);
             let esc_consumed = esc_action.is_some()
@@ -618,6 +672,8 @@ impl ProcessLensApp {
                 ShortcutAction::FocusSearch => match self.active_view {
                     ActiveView::Explorer => self.explorer.focus_search_requested = true,
                     ActiveView::Roadmap => self.process_graph.focus_search_requested = true,
+                    ActiveView::Compare => self.compare.focus_search_requested = true,
+                    ActiveView::History => self.history.focus_search_requested = true,
                 },
                 ShortcutAction::TogglePause => {
                     self.handle_explorer_action(ctx, ExplorerAction::TogglePause);
@@ -879,7 +935,7 @@ impl ProcessLensApp {
                     )
                 }
             }
-            ActiveView::Explorer => (
+            ActiveView::Explorer | ActiveView::Compare | ActiveView::History => (
                 selected_record.map(|r| r.name.as_str()),
                 selected_record.map(|r| r.key.pid),
             ),
@@ -945,6 +1001,8 @@ impl ProcessLensApp {
                 match self.active_view {
                     ActiveView::Explorer => {
                         let selected_record = self.selection.current_record(&self.records_by_id);
+                        let selected_series =
+                            selected_record.and_then(|r| self.metric_series.get(&r.key.id()));
                         let explorer_action = render_explorer(
                             ui,
                             &tokens,
@@ -954,6 +1012,8 @@ impl ProcessLensApp {
                             self.counts,
                             selected_record,
                             &self.selection,
+                            selected_series,
+                            &self.tree_rollups,
                             self.active_interval_ms,
                             self.paused,
                             self.last_error.as_deref(),
@@ -983,6 +1043,38 @@ impl ProcessLensApp {
                                     self.persist_settings();
                                 }
                             }
+                        }
+                    }
+                    ActiveView::Compare => {
+                        let live_at_ms =
+                            self.sampled_at_ms.unwrap_or(self.monitoring_started_at_ms);
+                        let cmp_action = render_compare(
+                            ui,
+                            &tokens,
+                            self.settings.density,
+                            &self.snapshot_store,
+                            &mut self.compare,
+                            &self.records_by_id,
+                            live_at_ms,
+                            self.settings.hide_sensitive_values,
+                        );
+                        if !overlay_open {
+                            self.handle_compare_action(&ctx, cmp_action);
+                        }
+                    }
+                    ActiveView::History => {
+                        let hist_action = render_history(
+                            ui,
+                            &tokens,
+                            self.settings.density,
+                            &self.history_log,
+                            &mut self.history,
+                            &self.records_by_id,
+                            self.paused,
+                            self.settings.hide_sensitive_values,
+                        );
+                        if !overlay_open {
+                            self.handle_history_action(&ctx, hist_action);
                         }
                     }
                 }
@@ -1077,6 +1169,30 @@ impl ProcessLensApp {
             self.sampled_at_ms = Some(update.sampled_at_ms);
             self.monitoring_started_at_ms = update.monitoring_started_at_ms;
             self.last_error = update.last_error;
+            // Ingest history and sparkline samples BEFORE mutating `records_by_id` so
+            // removed/changed rows keep their pre-diff records and unchanged ticks are recorded.
+            if self.last_error.is_none() || !update.rows.is_empty() {
+                self.history_log.ingest_diff(
+                    &update.diff,
+                    &self.records_by_id,
+                    update.sampled_at_ms,
+                );
+                let focus_id = self.process_graph.focus_key.map(|k| k.id());
+                let mut protected_ids: Vec<&str> = Vec::with_capacity(2);
+                if let Some(sel_id) = self.selection.selected_id.as_deref() {
+                    protected_ids.push(sel_id);
+                }
+                if let Some(fid) = focus_id.as_deref()
+                    && !protected_ids.contains(&fid)
+                {
+                    protected_ids.push(fid);
+                }
+                self.metric_series.record_snapshot(
+                    &update.rows,
+                    update.sampled_at_ms,
+                    &protected_ids,
+                );
+            }
             let diff_result = apply_diff_to_map(&mut self.records_by_id, &update.diff);
             let mut selection_announced_exit_key: Option<ProcessKey> = None;
             if !update.diff.removed.is_empty() {
@@ -1132,6 +1248,32 @@ impl ProcessLensApp {
             }
             if self.needs_projection {
                 self.reproject_rows();
+            }
+            if !self.launch_baseline_captured && !self.records_by_id.is_empty() {
+                let records: Vec<ProcessRecord> = self.records_by_id.values().cloned().collect();
+                let count = records.len();
+                if let Ok((id, _)) = self.snapshot_store.capture(
+                    "Launch".to_string(),
+                    update.sampled_at_ms,
+                    SnapshotSource::LaunchBaseline,
+                    records,
+                    self.compare.baseline_id,
+                    match self.compare.target {
+                        Some(CompareTarget::Snapshot(b)) => Some(b),
+                        _ => None,
+                    },
+                ) {
+                    self.launch_baseline_captured = true;
+                    if self.compare.baseline_id.is_none() {
+                        self.compare.baseline_id = Some(id);
+                    }
+                    if self.compare.target.is_none() {
+                        self.compare.target = Some(CompareTarget::Live);
+                    }
+                } else if count > 0 {
+                    // Mark attempted so huge (> MAX_TOTAL_SNAPSHOT_RECORDS) baselines do not retry every tick.
+                    self.launch_baseline_captured = true;
+                }
             }
         }
     }
@@ -1273,16 +1415,18 @@ impl ProcessLensApp {
     }
 
     fn reproject_rows(&mut self) {
-        let (rows, counts) = project_explorer_rows(
+        let (rows, counts, rollups) = project_explorer_with_rollups(
             &self.records_by_id,
             &self.explorer.search_query,
             self.explorer.quick_filter,
             self.explorer.tree_mode,
+            self.explorer.show_tree_totals,
             self.explorer.sort_column,
             self.explorer.sort_direction,
             &self.explorer.collapsed_groups,
         );
         self.projected_rows = rows;
+        self.tree_rollups = rollups;
         self.counts = counts;
         self.needs_projection = false;
 
@@ -1364,6 +1508,13 @@ impl ProcessLensApp {
             TopBarAction::None => unreachable!(),
             TopBarAction::NavigateExplorer => {
                 self.active_view = ActiveView::Explorer;
+            }
+            TopBarAction::NavigateCompare => {
+                self.active_view = ActiveView::Compare;
+                self.compare.ensure_valid_selection(&self.snapshot_store);
+            }
+            TopBarAction::NavigateHistory => {
+                self.active_view = ActiveView::History;
             }
             TopBarAction::NavigateRoadmap => {
                 self.active_view = ActiveView::Roadmap;
@@ -1584,6 +1735,171 @@ impl ProcessLensApp {
                     ));
                 }
                 self.announcer.announce(msg);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_compare_action(&mut self, ctx: &egui::Context, action: CompareAction) {
+        if action == CompareAction::None {
+            return;
+        }
+        match action {
+            CompareAction::None => unreachable!(),
+            CompareAction::CaptureSnapshot => {
+                let records: Vec<ProcessRecord> = self.records_by_id.values().cloned().collect();
+                let count = records.len();
+                let source = if self.paused {
+                    SnapshotSource::Paused
+                } else {
+                    SnapshotSource::Live
+                };
+                let label = format!("Snapshot #{}", self.next_snapshot_num);
+                let captured_at_ms = self.sampled_at_ms.unwrap_or(self.monitoring_started_at_ms);
+                let pinned_b = match self.compare.target {
+                    Some(CompareTarget::Snapshot(id)) => Some(id),
+                    _ => None,
+                };
+                match self.snapshot_store.capture(
+                    label.clone(),
+                    captured_at_ms,
+                    source,
+                    records,
+                    self.compare.baseline_id,
+                    pinned_b,
+                ) {
+                    Ok((id, evicted)) => {
+                        self.next_snapshot_num += 1;
+                        self.compare.last_error = None;
+                        if self.compare.baseline_id.is_none() {
+                            self.compare.baseline_id = Some(id);
+                            self.compare.target = Some(CompareTarget::Live);
+                        } else {
+                            self.compare.target = Some(CompareTarget::Snapshot(id));
+                        }
+                        if evicted.is_empty() {
+                            self.announcer
+                                .announce(format!("Captured {label} ({count} processes)."));
+                        } else {
+                            self.announcer.announce(format!(
+                                "Captured {label} ({count} processes); evicted {} older snapshot(s).",
+                                evicted.len()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.compare.last_error = Some(msg.clone());
+                        self.announcer.announce(msg);
+                    }
+                }
+            }
+            CompareAction::RenameSnapshot(id, new_label) => {
+                match self.snapshot_store.rename(id, new_label) {
+                    Ok(true) => {
+                        self.compare.last_error = None;
+                        self.compare.cancel_rename();
+                        self.announcer.announce("Renamed snapshot.");
+                    }
+                    Ok(false) => {
+                        self.compare.cancel_rename();
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.compare.last_error = Some(msg.clone());
+                        self.announcer.announce(msg);
+                    }
+                }
+            }
+            CompareAction::DeleteSnapshot(id) => {
+                if self.snapshot_store.delete(id) {
+                    if self.compare.renaming_id == Some(id) {
+                        self.compare.cancel_rename();
+                    }
+                    self.compare.last_error = None;
+                    self.compare.selected_row_id = None;
+                    self.compare.ensure_valid_selection(&self.snapshot_store);
+                    self.announcer.announce("Deleted snapshot.");
+                }
+            }
+            CompareAction::ClearUnpinned => {
+                let pinned_b = match self.compare.target {
+                    Some(CompareTarget::Snapshot(id)) => Some(id),
+                    _ => None,
+                };
+                let removed = self
+                    .snapshot_store
+                    .clear_unpinned(self.compare.baseline_id, pinned_b);
+                self.compare.last_error = None;
+                self.announcer
+                    .announce(format!("Cleared {removed} unpinned snapshot(s)."));
+            }
+            CompareAction::OpenRoadmap(record) => {
+                let key = record.key;
+                let name = record.name.clone();
+                if self.selection.selected_key != Some(key) {
+                    self.select_record(record);
+                }
+                self.active_view = ActiveView::Roadmap;
+                if self.process_graph.model.is_some() && self.process_graph.focus_key == Some(key) {
+                    self.reconcile_process_graph(ctx, None);
+                    self.process_graph.sync_mode(self.paused);
+                } else {
+                    self.open_roadmap_for(key, name, false, ctx);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_history_action(&mut self, ctx: &egui::Context, action: HistoryAction) {
+        if action == HistoryAction::None {
+            return;
+        }
+        match action {
+            HistoryAction::None => unreachable!(),
+            HistoryAction::ClearHistory => {
+                self.history_log.clear(self.sampled_at_ms);
+                self.history.clear_frozen();
+                self.history.selected_seq = None;
+                self.announcer.announce("Cleared process history.");
+            }
+            HistoryAction::OpenRoadmap(record) => {
+                let key = record.key;
+                let name = record.name.clone();
+                if self.selection.selected_key != Some(key) {
+                    self.select_record(record);
+                }
+                self.active_view = ActiveView::Roadmap;
+                if self.process_graph.model.is_some() && self.process_graph.focus_key == Some(key) {
+                    self.reconcile_process_graph(ctx, None);
+                    self.process_graph.sync_mode(self.paused);
+                } else {
+                    self.open_roadmap_for(key, name, false, ctx);
+                }
+            }
+            HistoryAction::InspectLive(record) => {
+                let id = record.key.id();
+                self.active_view = ActiveView::Explorer;
+                self.select_record(record);
+                self.explorer.scroll_to_row =
+                    self.projected_rows.iter().position(|row| match row {
+                        TableDisplayRow::Process { id: row_id, .. } => row_id == &id,
+                        TableDisplayRow::Group { .. } => false,
+                    });
+            }
+            HistoryAction::InspectExited(record, exited_at_ms) => {
+                let key = record.key;
+                self.active_view = ActiveView::Explorer;
+                self.explorer.selected_key = Some(key);
+                self.explorer.active_row_id = Some(key.id());
+                // Bump detail_gen so any previously queued live detail response is ignored.
+                self.selection.detail_gen = self.selection.detail_gen.wrapping_add(1);
+                self.selection.select_exited(record, exited_at_ms);
+                self.announcer.announce(format!(
+                    "Showing last observed snapshot for exited PID {}.",
+                    key.pid
+                ));
             }
         }
         ctx.request_repaint();
@@ -3696,6 +4012,980 @@ mod tests {
             app.tick_bench_exit(ctx);
         });
         assert!(app.exit_diagnostics_printed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_end_to_end_capture_rename_swap_immutability_capacity_and_open_graph() {
+        use processlens_core::{
+            AccessStatus, Capabilities, EndpointList, Field, ModuleList, QuickDetail, ServiceList,
+            SignatureInfo, UnavailableReason,
+        };
+        use std::sync::Mutex;
+
+        struct MutableInspector {
+            rows: Arc<Mutex<Vec<ProcessRecord>>>,
+        }
+
+        impl SystemInspector for MutableInspector {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            fn sample_processes(&self) -> Result<Vec<ProcessRecord>, String> {
+                Ok(self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            fn quick_detail(&self, key: &ProcessKey) -> QuickDetail {
+                QuickDetail {
+                    key: *key,
+                    observed_at_ms: 1_000,
+                    image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+                    command_line: Field::Unavailable(UnavailableReason::AccessDenied),
+                    user: Field::Unavailable(UnavailableReason::AccessDenied),
+                    session_id: Field::Unavailable(UnavailableReason::AccessDenied),
+                    elevation: Field::Available(processlens_core::ElevationLevel::Standard),
+                    parent_link: None,
+                    signature: Some(Field::Unavailable(UnavailableReason::ChainNotCached)),
+                    file_metadata: Field::Unavailable(UnavailableReason::AccessDenied),
+                    working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    commit_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                }
+            }
+            fn modules(&self, _key: &ProcessKey, _refresh: bool) -> Field<ModuleList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn network_endpoints(&self, _key: &ProcessKey, _refresh: bool) -> Field<EndpointList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn services(&self, _key: &ProcessKey, _refresh: bool) -> Field<ServiceList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn verify_signature(&self, _key: &ProcessKey) -> Field<SignatureInfo> {
+                Field::Unavailable(UnavailableReason::ChainNotCached)
+            }
+        }
+
+        let make = |pid: u32, start_ms: i64, name: &str, cpu: f32, pws_mb: u64| ProcessRecord {
+            key: ProcessKey {
+                pid,
+                creation_time_ms: Some(start_ms),
+            },
+            ppid: 4,
+            name: name.to_string(),
+            image_path: Field::Available(format!(r"C:\Apps\{name}")),
+            private_working_set_bytes: Field::Available(pws_mb * 1_048_576),
+            working_set_bytes: Field::Available((pws_mb + 10) * 1_048_576),
+            cpu_percent: Field::Available(cpu),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 4,
+        };
+
+        let shared_rows = Arc::new(Mutex::new(vec![
+            make(100, 1_000, "alpha.exe", 1.0, 50),
+            make(200, 1_000, "beta.exe", 0.5, 20),
+        ]));
+        let inspector = Arc::new(MutableInspector {
+            rows: Arc::clone(&shared_rows),
+        });
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_compare_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            inspector,
+            false,
+            None,
+            Instant::now(),
+            settings,
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        // 1. Launch baseline auto-captured on startup.
+        assert_eq!(app.snapshot_store.len(), 1);
+        let launch_id = app.compare.baseline_id.expect("launch baseline id");
+        assert_eq!(app.snapshot_store.get(launch_id).unwrap().label, "Launch");
+        assert_eq!(app.compare.target, Some(CompareTarget::Live));
+        let original_alpha_pws = app.snapshot_store.get(launch_id).unwrap().records[0]
+            .private_working_set_bytes
+            .clone();
+
+        // 2. Mutate live rows (alpha shrinks, beta exits, gamma starts) and refresh.
+        *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            make(100, 1_000, "alpha.exe", 4.0, 30),
+            make(300, 2_000, "gamma.exe", 2.0, 40),
+        ];
+        let prev_ticks = app.backend.diagnostics().tick_count.load(Ordering::Acquire);
+        app.backend.trigger_manual_sample();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.backend.diagnostics().tick_count.load(Ordering::Acquire) <= prev_ticks {
+            assert!(Instant::now() < deadline, "manual sample timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.consume_pending_snapshot(&ctx);
+
+        // Launch snapshot MUST remain immutable!
+        let frozen_launch = app.snapshot_store.get(launch_id).unwrap();
+        assert_eq!(frozen_launch.record_count(), 2);
+        assert_eq!(
+            frozen_launch.records[0].private_working_set_bytes,
+            original_alpha_pws
+        );
+        let cmp_live = crate::views::compare::build_active_comparison(
+            &app.snapshot_store,
+            &app.compare,
+            &app.records_by_id,
+            2_000,
+            false,
+        )
+        .expect("compare vs live");
+        assert_eq!(cmp_live.summary.added_count, 1);
+        assert_eq!(cmp_live.summary.removed_count, 1);
+        assert_eq!(cmp_live.summary.metrics_changed_count, 1);
+        assert_eq!(cmp_live.summary.private_ws.net_delta_bytes, -20 * 1_048_576);
+
+        // 3. Capture Snapshot #1 -> target switches to Snapshot #1.
+        app.handle_compare_action(&ctx, CompareAction::CaptureSnapshot);
+        assert_eq!(app.snapshot_store.len(), 2);
+        let Some(CompareTarget::Snapshot(snap1_id)) = app.compare.target else {
+            panic!("expected target switched to Snapshot #1");
+        };
+        assert_eq!(
+            app.snapshot_store.get(snap1_id).unwrap().label,
+            "Snapshot #1"
+        );
+
+        // 4. Rename: reject empty label, then rename Launch -> "Before Build".
+        app.handle_compare_action(&ctx, CompareAction::RenameSnapshot(launch_id, "   ".into()));
+        assert!(app.compare.last_error.is_some());
+        assert_eq!(app.snapshot_store.get(launch_id).unwrap().label, "Launch");
+
+        app.handle_compare_action(
+            &ctx,
+            CompareAction::RenameSnapshot(launch_id, "  Before Build  ".into()),
+        );
+        assert!(app.compare.last_error.is_none());
+        assert_eq!(
+            app.snapshot_store.get(launch_id).unwrap().label,
+            "Before Build"
+        );
+
+        // 5. Swap A <-> B.
+        app.compare.swap_ab();
+        assert_eq!(app.compare.baseline_id, Some(snap1_id));
+        assert_eq!(app.compare.target, Some(CompareTarget::Snapshot(launch_id)));
+
+        // 6. Capacity pinning error surfaces cleanly without mutating pinned snapshots.
+        let big = (0..1_800)
+            .map(|i| make(5_000 + i, 3_000, "big.exe", 0.1, 1))
+            .collect::<Vec<_>>();
+        let err = app
+            .snapshot_store
+            .capture(
+                "Big1".into(),
+                3_000,
+                SnapshotSource::Live,
+                big.clone(),
+                Some(snap1_id),
+                Some(launch_id),
+            )
+            .expect("big1 fits");
+        assert_eq!(err.1.len(), 0);
+        // Second 1,800-row snapshot fits (total = 3,604), third fails unless unpinned.
+        let _ = app
+            .snapshot_store
+            .capture(
+                "Big2".into(),
+                4_000,
+                SnapshotSource::Live,
+                big.clone(),
+                Some(snap1_id),
+                Some(launch_id),
+            )
+            .expect("big2 fits");
+        // Verify pinned snapshots survived eviction when Big3 hits cap.
+        let big3_err = app.snapshot_store.capture(
+            "Big3".into(),
+            5_000,
+            SnapshotSource::Live,
+            vec![make(9_999, 5_000, "tiny.exe", 0.1, 1); 1_000],
+            Some(err.0),
+            Some(launch_id),
+        );
+        assert!(big3_err.is_ok(), "evicts unpinned Big2 and snap1");
+        assert!(app.snapshot_store.get(launch_id).is_some());
+        assert!(app.snapshot_store.get(err.0).is_some());
+
+        // 7. Delete snapshot clears state and recovers valid selection.
+        app.handle_compare_action(&ctx, CompareAction::DeleteSnapshot(err.0));
+        assert!(app.snapshot_store.get(err.0).is_none());
+
+        // 8. Compare -> Open Process Graph switches view and focuses selected process.
+        let gamma = make(300, 2_000, "gamma.exe", 2.0, 40);
+        let gamma_key = gamma.key;
+        app.handle_compare_action(&ctx, CompareAction::OpenRoadmap(gamma));
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        assert_eq!(app.process_graph.focus_key, Some(gamma_key));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_end_to_end_paused_feed_paused_monitoring_clear_open_graph_and_inspect_exited() {
+        use std::sync::Mutex;
+
+        use processlens_core::{
+            AccessStatus, EndpointList, Field, ModuleList, QuickDetail, ServiceList, SignatureInfo,
+            UnavailableReason,
+        };
+
+        struct MutableInspector {
+            rows: Arc<Mutex<Vec<ProcessRecord>>>,
+        }
+        impl SystemInspector for MutableInspector {
+            fn capabilities(&self) -> processlens_core::Capabilities {
+                processlens_core::Capabilities::default()
+            }
+            fn sample_processes(&self) -> Result<Vec<ProcessRecord>, String> {
+                Ok(self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            fn quick_detail(&self, key: &ProcessKey) -> QuickDetail {
+                QuickDetail {
+                    key: *key,
+                    observed_at_ms: 1_000,
+                    image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+                    command_line: Field::Unavailable(UnavailableReason::AccessDenied),
+                    user: Field::Unavailable(UnavailableReason::AccessDenied),
+                    session_id: Field::Unavailable(UnavailableReason::AccessDenied),
+                    elevation: Field::Available(processlens_core::ElevationLevel::Standard),
+                    parent_link: None,
+                    signature: Some(Field::Unavailable(UnavailableReason::ChainNotCached)),
+                    file_metadata: Field::Unavailable(UnavailableReason::AccessDenied),
+                    working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    commit_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                }
+            }
+            fn modules(&self, _key: &ProcessKey, _refresh: bool) -> Field<ModuleList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn network_endpoints(&self, _key: &ProcessKey, _refresh: bool) -> Field<EndpointList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn services(&self, _key: &ProcessKey, _refresh: bool) -> Field<ServiceList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn verify_signature(&self, _key: &ProcessKey) -> Field<SignatureInfo> {
+                Field::Unavailable(UnavailableReason::ChainNotCached)
+            }
+        }
+
+        let make = |pid: u32, start_ms: i64, ppid: u32, name: &str, pws_mb: u64| ProcessRecord {
+            key: ProcessKey {
+                pid,
+                creation_time_ms: Some(start_ms),
+            },
+            ppid,
+            name: name.to_string(),
+            image_path: Field::Available(format!(r"C:\Apps\{name}")),
+            private_working_set_bytes: Field::Available(pws_mb * 1_048_576),
+            working_set_bytes: Field::Available((pws_mb + 12) * 1_048_576),
+            cpu_percent: Field::Available(1.5),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 5,
+        };
+
+        let shared_rows = Arc::new(Mutex::new(vec![
+            make(100, 1_000, 4, "alpha.exe", 50),
+            make(200, 1_000, 4, "beta.exe", 25),
+        ]));
+        let inspector = Arc::new(MutableInspector {
+            rows: Arc::clone(&shared_rows),
+        });
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_history_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            inspector,
+            false,
+            None,
+            Instant::now(),
+            settings,
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let wait_manual_tick = |app: &mut ProcessLensApp| {
+            let prev_ticks = app.backend.diagnostics().tick_count.load(Ordering::Acquire);
+            app.backend.trigger_manual_sample();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.backend.diagnostics().tick_count.load(Ordering::Acquire) <= prev_ticks {
+                assert!(Instant::now() < deadline, "manual sample timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.consume_pending_snapshot(&ctx);
+        };
+
+        // 1. Startup baseline produces ZERO history events.
+        assert!(app.history_log.is_baseline_initialized());
+        assert!(app.history_log.is_empty());
+
+        // 2. Monitoring paused while idle records ZERO events.
+        assert!(app.paused);
+        std::thread::sleep(Duration::from_millis(30));
+        app.consume_pending_snapshot(&ctx);
+        assert!(app.history_log.is_empty());
+
+        // 3. Manual refresh records appeared, exited (with preserved PWS/WS), and topology change.
+        *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            make(100, 1_000, 40, "alpha.exe", 50),
+            make(300, 2_000, 100, "gamma.exe", 33),
+        ];
+        wait_manual_tick(&mut app);
+        assert_eq!(app.history_log.len(), 3);
+        let beta_exit = app
+            .history_log
+            .events()
+            .iter()
+            .find(|e| e.name == "beta.exe" && e.flags.exited)
+            .cloned()
+            .expect("beta exit recorded with last-observed metrics");
+        assert_eq!(
+            beta_exit.last_record.private_working_set_bytes,
+            Field::Available(25 * 1_048_576)
+        );
+        assert_eq!(
+            beta_exit.last_record.working_set_bytes,
+            Field::Available(37 * 1_048_576)
+        );
+
+        // 4. Pause DISPLAYED feed while background recording stays active!
+        app.history.pause_feed(&app.history_log);
+        assert!(app.history.feed_paused);
+        assert_eq!(app.history.frozen_events.as_ref().unwrap().len(), 3);
+
+        *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            make(100, 1_000, 40, "alpha.exe", 50),
+            make(300, 2_000, 100, "gamma.exe", 33),
+            make(400, 3_000, 100, "delta.exe", 12),
+        ];
+        wait_manual_tick(&mut app);
+
+        assert_eq!(
+            app.history_log.len(),
+            4,
+            "background log must keep recording"
+        );
+        assert_eq!(app.history_log.total_recorded(), 4);
+        assert_eq!(
+            app.history.frozen_events.as_ref().unwrap().len(),
+            3,
+            "frozen displayed feed must stay unchanged"
+        );
+        assert_eq!(app.history.pending_while_paused(&app.history_log), 1);
+
+        // Resuming feed exposes all recorded events.
+        app.history.resume_feed();
+        assert!(!app.history.feed_paused);
+        assert!(app.history.frozen_events.is_none());
+        assert_eq!(app.history_log.len(), 4);
+
+        // 5. InspectExited switches to Explorer and pins exited process cleanly without live loading.
+        app.active_view = ActiveView::History;
+        app.handle_history_action(
+            &ctx,
+            HistoryAction::InspectExited(beta_exit.last_record.clone(), beta_exit.observed_at_ms),
+        );
+        assert_eq!(app.active_view, ActiveView::Explorer);
+        assert_eq!(app.selection.selected_key, Some(beta_exit.key));
+        assert_eq!(app.selection.exited_at_ms, Some(beta_exit.observed_at_ms));
+        assert_eq!(app.selection.pinned_record, Some(beta_exit.last_record));
+        assert!(!app.selection.detail_loading);
+
+        // 6. OpenRoadmap for live process focuses Process Graph on it.
+        let gamma = make(300, 2_000, 100, "gamma.exe", 33);
+        let gamma_key = gamma.key;
+        app.handle_history_action(&ctx, HistoryAction::OpenRoadmap(gamma));
+        assert_eq!(app.active_view, ActiveView::Roadmap);
+        assert_eq!(app.process_graph.focus_key, Some(gamma_key));
+
+        // 7. ClearHistory clears buffered events without re-flooding live processes on next tick.
+        app.handle_history_action(&ctx, HistoryAction::ClearHistory);
+        assert!(app.history_log.is_empty());
+        assert_eq!(app.history_log.total_recorded(), 0);
+        wait_manual_tick(&mut app);
+        assert!(
+            app.history_log.is_empty(),
+            "unchanged tick after clear must not re-flood live processes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparklines_end_to_end_paused_monitoring_interval_change_and_exited_retention() {
+        use std::sync::Mutex;
+
+        use processlens_core::{
+            AccessStatus, EndpointList, Field, ModuleList, QuickDetail, ServiceList, SignatureInfo,
+            UnavailableReason,
+        };
+
+        struct MutableInspector {
+            rows: Arc<Mutex<Vec<ProcessRecord>>>,
+            sample_calls: Arc<AtomicU64>,
+        }
+        impl SystemInspector for MutableInspector {
+            fn capabilities(&self) -> processlens_core::Capabilities {
+                processlens_core::Capabilities::default()
+            }
+            fn sample_processes(&self) -> Result<Vec<ProcessRecord>, String> {
+                self.sample_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            fn quick_detail(&self, key: &ProcessKey) -> QuickDetail {
+                QuickDetail {
+                    key: *key,
+                    observed_at_ms: 1_000,
+                    image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+                    command_line: Field::Unavailable(UnavailableReason::AccessDenied),
+                    user: Field::Unavailable(UnavailableReason::AccessDenied),
+                    session_id: Field::Unavailable(UnavailableReason::AccessDenied),
+                    elevation: Field::Available(processlens_core::ElevationLevel::Standard),
+                    parent_link: None,
+                    signature: Some(Field::Unavailable(UnavailableReason::ChainNotCached)),
+                    file_metadata: Field::Unavailable(UnavailableReason::AccessDenied),
+                    working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    commit_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                }
+            }
+            fn modules(&self, _key: &ProcessKey, _refresh: bool) -> Field<ModuleList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn network_endpoints(&self, _key: &ProcessKey, _refresh: bool) -> Field<EndpointList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn services(&self, _key: &ProcessKey, _refresh: bool) -> Field<ServiceList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn verify_signature(&self, _key: &ProcessKey) -> Field<SignatureInfo> {
+                Field::Unavailable(UnavailableReason::ChainNotCached)
+            }
+        }
+
+        let make = |pid: u32, start_ms: i64, name: &str, cpu: f32, pws_mb: u64| ProcessRecord {
+            key: ProcessKey {
+                pid,
+                creation_time_ms: Some(start_ms),
+            },
+            ppid: 4,
+            name: name.to_string(),
+            image_path: Field::Available(format!(r"C:\Apps\{name}")),
+            private_working_set_bytes: Field::Available(pws_mb * 1_048_576),
+            working_set_bytes: Field::Available((pws_mb + 12) * 1_048_576),
+            cpu_percent: Field::Available(cpu),
+            access: AccessStatus::Accessible,
+            identity_verified: true,
+            thread_count: 5,
+        };
+
+        let alpha = make(100, 1_000, "alpha.exe", 2.0, 40);
+        let alpha_id = alpha.key.id();
+        let beta = make(200, 1_000, "beta.exe", 1.0, 25);
+        let shared_rows = Arc::new(Mutex::new(vec![alpha.clone(), beta.clone()]));
+        let sample_calls = Arc::new(AtomicU64::new(0));
+        let inspector = Arc::new(MutableInspector {
+            rows: Arc::clone(&shared_rows),
+            sample_calls: Arc::clone(&sample_calls),
+        });
+
+        let repaints = Arc::new(AtomicU64::new(0));
+        let repaints_wake = Arc::clone(&repaints);
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_sparkline_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            inspector,
+            false,
+            None,
+            Instant::now(),
+            settings,
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(move || {
+                repaints_wake.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+
+        let wait_manual_tick = |app: &mut ProcessLensApp| {
+            let prev_ticks = app.backend.diagnostics().tick_count.load(Ordering::Acquire);
+            app.backend.trigger_manual_sample();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.backend.diagnostics().tick_count.load(Ordering::Acquire) <= prev_ticks {
+                assert!(Instant::now() < deadline, "manual sample timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.consume_pending_snapshot(&ctx);
+        };
+
+        // 1. Baseline snapshot records sample #1 -> still Collecting…
+        assert_eq!(app.metric_series.live_len(), 2);
+        assert!(app.metric_series.get(&alpha_id).unwrap().is_collecting());
+        assert_eq!(app.metric_series.get(&alpha_id).unwrap().sample_count(), 1);
+
+        // 2. While paused idle (after the initial async detail lookup settles), zero extra
+        //    samples and zero extra wake repaints fire.
+        let settle_deadline = Instant::now() + Duration::from_secs(1);
+        while app.selection.detail_loading && Instant::now() < settle_deadline {
+            app.consume_worker_responses(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let calls_before = sample_calls.load(Ordering::Acquire);
+        let wakes_before = repaints.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(40));
+        app.consume_pending_snapshot(&ctx);
+        assert_eq!(sample_calls.load(Ordering::Acquire), calls_before);
+        assert_eq!(repaints.load(Ordering::Acquire), wakes_before);
+        assert_eq!(app.metric_series.get(&alpha_id).unwrap().sample_count(), 1);
+
+        // 3. Manual refresh with UNCHANGED metrics records sample #2 -> no longer Collecting…
+        wait_manual_tick(&mut app);
+        let s2 = app.metric_series.get(&alpha_id).unwrap();
+        assert_eq!(s2.sample_count(), 2);
+        assert!(!s2.is_collecting());
+
+        // 4. Select alpha, resume monitoring at 2_000ms, then change interval to 5_000ms:
+        //    existing samples stay intact and changing between active intervals forces no extra sample.
+        app.select_record(alpha.clone());
+        app.handle_explorer_action(&ctx, ExplorerAction::SetInterval(Some(2_000)));
+        wait_manual_tick(&mut app);
+        let samples_before_change = app.metric_series.get(&alpha_id).unwrap().sample_count();
+        let calls_before_change = sample_calls.load(Ordering::Acquire);
+        app.handle_explorer_action(&ctx, ExplorerAction::SetInterval(Some(5_000)));
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            sample_calls.load(Ordering::Acquire),
+            calls_before_change,
+            "switching active intervals must not force an extra sample"
+        );
+        assert_eq!(
+            app.metric_series.get(&alpha_id).unwrap().sample_count(),
+            samples_before_change
+        );
+
+        // 5. Remove selected alpha -> series moves to exited and remains protected & retained.
+        *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) = vec![beta];
+        wait_manual_tick(&mut app);
+        let exited = app
+            .metric_series
+            .get_exited(&alpha_id)
+            .expect("selected exited process series must be retained");
+        assert!(exited.exited_at_ms.is_some());
+        assert_eq!(exited.sample_count(), samples_before_change);
+        assert!(app.metric_series.get(&alpha_id).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_totals_computed_on_projection_not_repeated_during_render() {
+        use processlens_core::{
+            AccessStatus, EndpointList, Field, ModuleList, QuickDetail, ServiceList, SignatureInfo,
+            UnavailableReason,
+        };
+
+        struct TreeInspector {
+            rows: Vec<ProcessRecord>,
+        }
+        impl SystemInspector for TreeInspector {
+            fn capabilities(&self) -> processlens_core::Capabilities {
+                processlens_core::Capabilities::default()
+            }
+            fn sample_processes(&self) -> Result<Vec<ProcessRecord>, String> {
+                Ok(self.rows.clone())
+            }
+            fn quick_detail(&self, key: &ProcessKey) -> QuickDetail {
+                QuickDetail {
+                    key: *key,
+                    observed_at_ms: 1_000,
+                    image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+                    command_line: Field::Unavailable(UnavailableReason::AccessDenied),
+                    user: Field::Unavailable(UnavailableReason::AccessDenied),
+                    session_id: Field::Unavailable(UnavailableReason::AccessDenied),
+                    elevation: Field::Available(processlens_core::ElevationLevel::Standard),
+                    parent_link: None,
+                    signature: Some(Field::Unavailable(UnavailableReason::ChainNotCached)),
+                    file_metadata: Field::Unavailable(UnavailableReason::AccessDenied),
+                    working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    commit_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                }
+            }
+            fn modules(&self, _key: &ProcessKey, _refresh: bool) -> Field<ModuleList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn network_endpoints(&self, _key: &ProcessKey, _refresh: bool) -> Field<EndpointList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn services(&self, _key: &ProcessKey, _refresh: bool) -> Field<ServiceList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn verify_signature(&self, _key: &ProcessKey) -> Field<SignatureInfo> {
+                Field::Unavailable(UnavailableReason::ChainNotCached)
+            }
+        }
+
+        let make =
+            |pid: u32, ppid: u32, start_ms: i64, name: &str, cpu: f32, pws_mb: u64| ProcessRecord {
+                key: ProcessKey {
+                    pid,
+                    creation_time_ms: Some(start_ms),
+                },
+                ppid,
+                name: name.to_string(),
+                image_path: Field::Available(format!(r"C:\Apps\{name}")),
+                private_working_set_bytes: Field::Available(pws_mb * 1_048_576),
+                working_set_bytes: Field::Available((pws_mb + 10) * 1_048_576),
+                cpu_percent: Field::Available(cpu),
+                access: AccessStatus::Accessible,
+                identity_verified: true,
+                thread_count: 4,
+            };
+
+        let inspector = Arc::new(TreeInspector {
+            rows: vec![
+                make(100, 0, 1_000, "alpha_root.exe", 1.0, 20),
+                make(101, 100, 2_000, "alpha_child.exe", 2.5, 35),
+                make(102, 100, 2_000, "beta_child.exe", 3.0, 45),
+            ],
+        });
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_treetotals_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            inspector,
+            false,
+            None,
+            Instant::now(),
+            settings,
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        // 1. Flat mode leaves cached rollups empty.
+        assert!(!app.explorer.tree_mode);
+        assert!(app.tree_rollups.is_empty());
+
+        // 2. Enabling Tree mode computes rollups once on projection.
+        app.explorer.tree_mode = true;
+        app.needs_projection = true;
+        app.reproject_rows();
+        assert!(!app.needs_projection);
+        assert!(!app.tree_rollups.is_empty());
+        let root_r = app.tree_rollups.get("100:1000").expect("root rollup");
+        assert_eq!(root_r.member_count, 3);
+        assert!((root_r.cpu_sum - 6.5).abs() < 1e-6);
+        assert_eq!(root_r.private_ws_sum_bytes, 100 * 1_048_576);
+        assert_eq!(root_r.working_set_sum_bytes, 130 * 1_048_576);
+
+        // 3. Repeated render frames reuse cached rollups without triggering reprojection.
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::Vec2::new(1360.0, 880.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_ui(ui);
+                },
+            );
+            out.textures_delta.clear();
+            assert!(!app.needs_projection);
+        }
+
+        // 4. Search filter marks visible-family subtotal on reprojection.
+        app.explorer.search_query = "alpha".to_string();
+        app.reproject_rows();
+        assert!(app.tree_rollups.is_filtered_subtotal);
+        assert_eq!(app.tree_rollups.get("100:1000").unwrap().member_count, 2);
+
+        // 5. Turning Tree totals off clears cached rollups cleanly.
+        app.explorer.show_tree_totals = false;
+        app.reproject_rows();
+        assert!(app.tree_rollups.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v020_cross_feature_integration_and_bounded_churn_soak() {
+        use std::sync::Mutex;
+
+        use processlens_core::{
+            AccessStatus, EndpointList, Field, MAX_EXITED_SERIES, MAX_HISTORY_EVENTS,
+            MAX_LIVE_SERIES, MAX_SNAPSHOTS, MAX_TOTAL_SNAPSHOT_RECORDS, ModuleList, QuickDetail,
+            QuickFilter, SPARKLINE_WINDOW, ServiceList, SignatureInfo, UnavailableReason,
+        };
+
+        struct SoakInspector {
+            rows: Arc<Mutex<Vec<ProcessRecord>>>,
+        }
+        impl SystemInspector for SoakInspector {
+            fn capabilities(&self) -> processlens_core::Capabilities {
+                processlens_core::Capabilities::default()
+            }
+            fn sample_processes(&self) -> Result<Vec<ProcessRecord>, String> {
+                Ok(self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            fn quick_detail(&self, key: &ProcessKey) -> QuickDetail {
+                QuickDetail {
+                    key: *key,
+                    observed_at_ms: 1_000,
+                    image_path: Field::Unavailable(UnavailableReason::AccessDenied),
+                    command_line: Field::Unavailable(UnavailableReason::AccessDenied),
+                    user: Field::Unavailable(UnavailableReason::AccessDenied),
+                    session_id: Field::Unavailable(UnavailableReason::AccessDenied),
+                    elevation: Field::Available(processlens_core::ElevationLevel::Standard),
+                    parent_link: None,
+                    signature: Some(Field::Unavailable(UnavailableReason::ChainNotCached)),
+                    file_metadata: Field::Unavailable(UnavailableReason::AccessDenied),
+                    working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    private_working_set_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                    commit_bytes: Field::Unavailable(UnavailableReason::AccessDenied),
+                }
+            }
+            fn modules(&self, _key: &ProcessKey, _refresh: bool) -> Field<ModuleList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn network_endpoints(&self, _key: &ProcessKey, _refresh: bool) -> Field<EndpointList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn services(&self, _key: &ProcessKey, _refresh: bool) -> Field<ServiceList> {
+                Field::Unavailable(UnavailableReason::AccessDenied)
+            }
+            fn verify_signature(&self, _key: &ProcessKey) -> Field<SignatureInfo> {
+                Field::Unavailable(UnavailableReason::ChainNotCached)
+            }
+        }
+
+        let make =
+            |pid: u32, ppid: u32, start_ms: i64, name: &str, cpu: f32, pws_mb: u64| ProcessRecord {
+                key: ProcessKey {
+                    pid,
+                    creation_time_ms: Some(start_ms),
+                },
+                ppid,
+                name: name.to_string(),
+                image_path: Field::Available(format!(r"C:\Apps\{name}")),
+                private_working_set_bytes: Field::Available(pws_mb * 1_048_576),
+                working_set_bytes: Field::Available((pws_mb + 8) * 1_048_576),
+                cpu_percent: Field::Available(cpu),
+                access: AccessStatus::Accessible,
+                identity_verified: true,
+                thread_count: 4,
+            };
+
+        let root = make(100, 0, 1_000, "alpha_root.exe", 1.5, 40);
+        let child = make(101, 100, 2_000, "alpha_worker.exe", 2.5, 30);
+        let early_exit = make(102, 100, 2_000, "short_lived.exe", 0.5, 10);
+        let early_exit_id = early_exit.key.id();
+
+        let shared_rows = Arc::new(Mutex::new(vec![
+            root.clone(),
+            child.clone(),
+            early_exit.clone(),
+        ]));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let dir =
+            std::env::temp_dir().join(format!("processlens_v020_soak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let settings = AppSettings {
+            start_paused: true,
+            ..AppSettings::default()
+        };
+        let mut app = ProcessLensApp::new_with_wake(
+            Arc::new(SoakInspector {
+                rows: Arc::clone(&shared_rows),
+            }),
+            false,
+            None,
+            Instant::now(),
+            settings,
+            dir.join("settings.json"),
+            CliArgs::default(),
+            ctx.clone(),
+            Arc::new(|| {}),
+        );
+
+        let wait_manual_tick = |app: &mut ProcessLensApp| {
+            let prev = app.backend.diagnostics().tick_count.load(Ordering::Acquire);
+            app.backend.trigger_manual_sample();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.backend.diagnostics().tick_count.load(Ordering::Acquire) <= prev {
+                assert!(Instant::now() < deadline, "manual sample timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.consume_pending_snapshot(&ctx);
+        };
+
+        // 1. Baseline invariants across all stores.
+        assert_eq!(app.snapshot_store.len(), 1);
+        assert!(app.history_log.is_empty());
+        assert!(
+            app.metric_series
+                .get(&root.key.id())
+                .unwrap()
+                .is_collecting()
+        );
+        assert!(app.tree_rollups.is_empty());
+
+        // 2. Tree Totals vs QuickFilter vs search filter.
+        app.explorer.tree_mode = true;
+        app.explorer.show_tree_totals = true;
+        app.reproject_rows();
+        assert_eq!(
+            app.tree_rollups.get(&root.key.id()).unwrap().member_count,
+            3
+        );
+        app.explorer.quick_filter = QuickFilter::ActiveCpu;
+        app.reproject_rows();
+        assert!(app.tree_rollups.is_empty());
+        app.explorer.quick_filter = QuickFilter::All;
+        app.explorer.search_query = "alpha".to_string();
+        app.reproject_rows();
+        assert!(app.tree_rollups.is_filtered_subtotal);
+        assert_eq!(
+            app.tree_rollups.get(&root.key.id()).unwrap().member_count,
+            2
+        );
+        app.explorer.search_query.clear();
+        app.reproject_rows();
+        assert!(!app.tree_rollups.is_filtered_subtotal);
+        assert_eq!(
+            app.tree_rollups.get(&root.key.id()).unwrap().member_count,
+            3
+        );
+
+        // 3. Remove early_exit and inspect it from History (pinning it in Explorer).
+        *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) = vec![root.clone(), child.clone()];
+        wait_manual_tick(&mut app);
+        let exited_ev = app
+            .history_log
+            .events()
+            .iter()
+            .find(|e| e.key == early_exit.key && e.flags.exited)
+            .cloned()
+            .expect("early exit event");
+        app.handle_history_action(
+            &ctx,
+            HistoryAction::InspectExited(exited_ev.last_record, exited_ev.observed_at_ms),
+        );
+        assert_eq!(
+            app.selection.selected_id.as_deref(),
+            Some(early_exit_id.as_str())
+        );
+        assert!(app.selection.exited_at_ms.is_some());
+
+        // 4. High churn soak: 1,400+ short-lived processes across waves + repeated snapshot captures.
+        //    All bounded stores must stay strictly within hard caps while preserving the pinned exited series.
+        let mut next_pid = 20_000_u32;
+        for wave in 0..7_u32 {
+            let mut wave_rows = vec![root.clone(), child.clone()];
+            for _ in 0..200_u32 {
+                let p = next_pid;
+                next_pid += 1;
+                wave_rows.push(make(p, 100, 10_000 + i64::from(p), "churn.exe", 0.1, 2));
+            }
+            *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) = wave_rows;
+            wait_manual_tick(&mut app);
+            if wave % 2 == 0 {
+                app.handle_compare_action(&ctx, CompareAction::CaptureSnapshot);
+            }
+            *shared_rows.lock().unwrap_or_else(|e| e.into_inner()) =
+                vec![root.clone(), child.clone()];
+            wait_manual_tick(&mut app);
+        }
+
+        assert_eq!(app.history_log.len(), MAX_HISTORY_EVENTS);
+        assert!(app.history_log.dropped_count() > 0);
+        assert!(app.metric_series.live_len() <= MAX_LIVE_SERIES);
+        assert!(app.metric_series.exited_len() <= MAX_EXITED_SERIES);
+        assert!(
+            app.metric_series
+                .get(&root.key.id())
+                .unwrap()
+                .sample_count()
+                <= SPARKLINE_WINDOW
+        );
+        assert!(
+            app.metric_series.get_exited(&early_exit_id).is_some(),
+            "inspected exited series must survive high-churn eviction"
+        );
+        assert!(app.snapshot_store.len() <= MAX_SNAPSHOTS);
+        assert!(app.snapshot_store.total_records() <= MAX_TOTAL_SNAPSHOT_RECORDS);
+
+        // 5. Render all primary tabs at both normal (1360x880) and minimum (960x520) sizes.
+        for view in [
+            ActiveView::Explorer,
+            ActiveView::Compare,
+            ActiveView::History,
+        ] {
+            app.active_view = view;
+            for (w, h) in [(1360.0_f32, 880.0_f32), (960.0_f32, 520.0_f32)] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::Vec2::new(w, h),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.render_ui(ui);
+                    },
+                );
+                out.textures_delta.clear();
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

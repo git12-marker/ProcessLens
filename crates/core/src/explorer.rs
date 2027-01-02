@@ -83,6 +83,141 @@ pub struct ExplorerCounts {
     pub restricted_count: usize,
 }
 
+/// Iterative, cycle-safe process-family rollup metrics for one parent subtree.
+///
+/// Private Working Set and Working Set sums are tracked strictly separately and
+/// never mixed. Unavailable or non-finite values increment `*_unavailable_count`
+/// instead of being silently treated as zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FamilyRollup {
+    /// Total processes in this subtree (`1` for self + `descendant_count`).
+    pub member_count: usize,
+    /// Descendant processes counted beneath this node.
+    pub descendant_count: usize,
+    /// Sum of finite `Field::Available` CPU percentages across the subtree.
+    pub cpu_sum: f64,
+    pub cpu_available_count: usize,
+    pub cpu_unavailable_count: usize,
+    /// Sum of `Field::Available` Private Working Set bytes only.
+    pub private_ws_sum_bytes: u64,
+    pub private_ws_available_count: usize,
+    pub private_ws_unavailable_count: usize,
+    /// Sum of `Field::Available` Working Set bytes only.
+    pub working_set_sum_bytes: u64,
+    pub working_set_available_count: usize,
+    pub working_set_unavailable_count: usize,
+    /// `true` when computed under a non-empty search filter (visible-family subtotal).
+    pub is_filtered_subtotal: bool,
+}
+
+impl FamilyRollup {
+    fn from_record(record: &ProcessRecord, is_filtered_subtotal: bool) -> Self {
+        let mut r = Self {
+            member_count: 1,
+            descendant_count: 0,
+            is_filtered_subtotal,
+            ..Default::default()
+        };
+        match record.cpu_percent {
+            Field::Available(v) if v.is_finite() => {
+                r.cpu_sum = f64::from(v);
+                r.cpu_available_count = 1;
+            }
+            _ => {
+                r.cpu_unavailable_count = 1;
+            }
+        }
+        match record.private_working_set_bytes {
+            Field::Available(v) => {
+                r.private_ws_sum_bytes = v;
+                r.private_ws_available_count = 1;
+            }
+            Field::Unavailable(_) => {
+                r.private_ws_unavailable_count = 1;
+            }
+        }
+        match record.working_set_bytes {
+            Field::Available(v) => {
+                r.working_set_sum_bytes = v;
+                r.working_set_available_count = 1;
+            }
+            Field::Unavailable(_) => {
+                r.working_set_unavailable_count = 1;
+            }
+        }
+        r
+    }
+
+    fn absorb(&mut self, child: &FamilyRollup) {
+        self.member_count = self.member_count.saturating_add(child.member_count);
+        self.descendant_count = self.descendant_count.saturating_add(child.member_count);
+        self.cpu_sum += child.cpu_sum;
+        self.cpu_available_count = self
+            .cpu_available_count
+            .saturating_add(child.cpu_available_count);
+        self.cpu_unavailable_count = self
+            .cpu_unavailable_count
+            .saturating_add(child.cpu_unavailable_count);
+        self.private_ws_sum_bytes = self
+            .private_ws_sum_bytes
+            .saturating_add(child.private_ws_sum_bytes);
+        self.private_ws_available_count = self
+            .private_ws_available_count
+            .saturating_add(child.private_ws_available_count);
+        self.private_ws_unavailable_count = self
+            .private_ws_unavailable_count
+            .saturating_add(child.private_ws_unavailable_count);
+        self.working_set_sum_bytes = self
+            .working_set_sum_bytes
+            .saturating_add(child.working_set_sum_bytes);
+        self.working_set_available_count = self
+            .working_set_available_count
+            .saturating_add(child.working_set_available_count);
+        self.working_set_unavailable_count = self
+            .working_set_unavailable_count
+            .saturating_add(child.working_set_unavailable_count);
+    }
+
+    pub fn has_descendants(&self) -> bool {
+        self.descendant_count > 0
+    }
+
+    pub fn cpu_incomplete(&self) -> bool {
+        self.cpu_unavailable_count > 0
+    }
+
+    pub fn private_ws_incomplete(&self) -> bool {
+        self.private_ws_unavailable_count > 0
+    }
+
+    pub fn working_set_incomplete(&self) -> bool {
+        self.working_set_unavailable_count > 0
+    }
+
+    pub fn any_incomplete(&self) -> bool {
+        self.cpu_incomplete() || self.private_ws_incomplete() || self.working_set_incomplete()
+    }
+}
+
+/// Cached family rollups indexed by [`ProcessKey::id()`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeRollupMap {
+    pub by_id: HashMap<String, FamilyRollup>,
+    /// `true` when rollups represent visible-family subtotals under a search filter.
+    pub is_filtered_subtotal: bool,
+}
+
+impl TreeRollupMap {
+    pub fn get(&self, id: &str) -> Option<&FamilyRollup> {
+        self.by_id.get(id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
 /// Returns the default initial sort direction when switching to `col`.
 pub fn default_sort_direction(col: SortColumn) -> SortDirection {
     match col {
@@ -144,6 +279,53 @@ pub fn project_explorer_rows(
     sort_direction: SortDirection,
     collapsed_groups: &BTreeSet<String>,
 ) -> (Vec<TableDisplayRow>, ExplorerCounts) {
+    let (rows, counts, _) = project_explorer_with_rollups(
+        by_id,
+        search_query,
+        quick_filter,
+        tree_mode,
+        false,
+        sort_column,
+        sort_direction,
+        collapsed_groups,
+    );
+    (rows, counts)
+}
+
+/// Computes iterative, cycle-safe process-family rollups for `by_id`.
+pub fn compute_tree_rollups(
+    by_id: &BTreeMap<String, ProcessRecord>,
+    search_query: &str,
+) -> TreeRollupMap {
+    let (_, _, rollups) = project_explorer_with_rollups(
+        by_id,
+        search_query,
+        QuickFilter::All,
+        true,
+        true,
+        SortColumn::StartTime,
+        SortDirection::Asc,
+        &BTreeSet::new(),
+    );
+    rollups
+}
+
+/// Projects `by_id` into Explorer rows, summary counts, and optional cached [`TreeRollupMap`].
+///
+/// Rollups are computed in one iterative `O(N)` post-order pass reusing the same
+/// cycle-swept forest built for tree display, and ignore `collapsed_groups` so collapsed
+/// parents always summarize their full subtree (or full visible subtree when searching).
+#[allow(clippy::too_many_arguments)]
+pub fn project_explorer_with_rollups(
+    by_id: &BTreeMap<String, ProcessRecord>,
+    search_query: &str,
+    quick_filter: QuickFilter,
+    tree_mode: bool,
+    include_tree_totals: bool,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
+    collapsed_groups: &BTreeSet<String>,
+) -> (Vec<TableDisplayRow>, ExplorerCounts, TreeRollupMap) {
     let query_lower = search_query.trim().to_lowercase();
     let has_search = !query_lower.is_empty();
 
@@ -180,7 +362,7 @@ pub fn project_explorer_rows(
                 record,
             })
             .collect();
-        return (rows, counts);
+        return (rows, counts, TreeRollupMap::default());
     }
 
     let all_records: Vec<ProcessRecord> = by_id.values().cloned().collect();
@@ -262,6 +444,12 @@ pub fn project_explorer_rows(
     }
 
     roots.sort_by(|a, b| compare_records(a, b, sort_column, sort_direction));
+    let rollups = if include_tree_totals {
+        compute_spanning_rollups(pool, &roots, &orphans, &children_map, has_search)
+    } else {
+        TreeRollupMap::default()
+    };
+
     let mut ctx = TreeVisitContext {
         children_map: &mut children_map,
         collapsed_groups,
@@ -291,7 +479,77 @@ pub fn project_explorer_rows(
         }
     }
 
-    (rows, counts)
+    (rows, counts, rollups)
+}
+
+/// Computes iterative `O(N)` post-order spanning-forest rollups without recursion.
+///
+/// Seeds `roots` first, then sweeps remaining `orphans` (which include disconnected cycles)
+/// so every node enters the spanning forest at most once with zero double-counting.
+fn compute_spanning_rollups(
+    pool: &[ProcessRecord],
+    roots: &[ProcessRecord],
+    orphans: &[ProcessRecord],
+    children_map: &HashMap<String, Vec<ProcessRecord>>,
+    is_filtered_subtotal: bool,
+) -> TreeRollupMap {
+    let mut record_by_id: HashMap<String, &ProcessRecord> = HashMap::with_capacity(pool.len());
+    for rec in pool {
+        record_by_id.entry(rec.key.id()).or_insert(rec);
+    }
+
+    let mut visited: HashSet<String> = HashSet::with_capacity(pool.len());
+    let mut span_children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut post_order: Vec<String> = Vec::with_capacity(pool.len());
+    let mut stack: Vec<(String, bool)> = Vec::new();
+
+    for seed in roots.iter().chain(orphans.iter()) {
+        let seed_id = seed.key.id();
+        if !visited.insert(seed_id.clone()) {
+            continue;
+        }
+        stack.push((seed_id, false));
+        while let Some((id, ready)) = stack.pop() {
+            if ready {
+                post_order.push(id);
+                continue;
+            }
+            stack.push((id.clone(), true));
+            if let Some(kids) = children_map.get(&id) {
+                for kid in kids {
+                    let kid_id = kid.key.id();
+                    if visited.insert(kid_id.clone()) {
+                        span_children
+                            .entry(id.clone())
+                            .or_default()
+                            .push(kid_id.clone());
+                        stack.push((kid_id, false));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut by_id: HashMap<String, FamilyRollup> = HashMap::with_capacity(post_order.len());
+    for id in post_order {
+        let Some(&rec) = record_by_id.get(&id) else {
+            continue;
+        };
+        let mut rollup = FamilyRollup::from_record(rec, is_filtered_subtotal);
+        if let Some(kids) = span_children.get(&id) {
+            for kid_id in kids {
+                if let Some(kid_rollup) = by_id.get(kid_id) {
+                    rollup.absorb(kid_rollup);
+                }
+            }
+        }
+        by_id.insert(id, rollup);
+    }
+
+    TreeRollupMap {
+        by_id,
+        is_filtered_subtotal,
+    }
 }
 
 /// Picks the initial process selection from projected Explorer rows:

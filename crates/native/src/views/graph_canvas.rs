@@ -53,10 +53,53 @@ pub const EDGE_HIT_SCREEN_RADIUS: f32 = 8.0;
 pub const TOOLBAR_FLIP_TOP_PX: f32 = 42.0;
 /// Gap between the selected node card and its floating toolbar.
 pub const TOOLBAR_GAP_PX: f32 = 10.0;
+/// Zoom level below which cards switch from `Full` to `Compact` LOD.
+/// Visually validated across DX12 captures at `100%`, `72%`, `61%`, and `58%`.
+pub const COMPACT_ZOOM_THRESHOLD: f32 = 0.72;
+/// Zoom level below which cards switch from `Compact` to `Overview` LOD.
+/// Visually validated across DX12 captures at `44%` and `37%` (raising from
+/// provisional `0.42` avoids cramped two-line truncation on hubs/ghosts at `44%`).
+pub const OVERVIEW_ZOOM_THRESHOLD: f32 = 0.46;
+/// Minimum screen-space height (px) required to paint an `Overview` label.
+pub const OVERVIEW_LABEL_MIN_HEIGHT_PX: f32 = 18.0;
+/// Minimum screen-space width (px) required to paint an `Overview` label.
+pub const OVERVIEW_LABEL_MIN_WIDTH_PX: f32 = 36.0;
 /// Minimap width in screen pixels.
 pub const MINI_W: f32 = 178.0;
 /// Minimap height in screen pixels.
 pub const MINI_H: f32 = 112.0;
+
+/// Progressive card rendering level selected purely from viewport zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardLod {
+    Full,
+    Compact,
+    Overview,
+}
+
+/// Returns the [`CardLod`] band for `zoom`.
+pub fn card_lod(zoom: f32) -> CardLod {
+    if zoom >= COMPACT_ZOOM_THRESHOLD {
+        CardLod::Full
+    } else if zoom >= OVERVIEW_ZOOM_THRESHOLD {
+        CardLod::Compact
+    } else {
+        CardLod::Overview
+    }
+}
+
+/// Shortens a process or module filename for `Overview` labels by stripping a
+/// trailing `.exe` or `.dll` suffix (case-insensitively) when the stem is non-empty.
+pub fn short_overview_label(label: &str) -> &str {
+    for suffix in [".exe", ".dll"] {
+        if label.len() > suffix.len()
+            && label[label.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &label[..label.len() - suffix.len()];
+        }
+    }
+    label
+}
 const MINI_PAD: f64 = 48.0;
 const OVERLAY_INSET: f32 = 15.0;
 const CTRL_BTN_SIZE: f32 = 28.0;
@@ -1689,26 +1732,43 @@ pub fn render_graph_canvas(
         );
     }
 
-    // Hover tooltip for expanded HubItem cards (unscaled, clamped inside viewport, sensitivity-masked).
+    // Unscaled hover tooltips: always shown for `HubItem` cards and also for
+    // process/hub/ghost/overflow cards when rendered in `Compact` or `Overview` LOD.
     if !over_any_overlay
         && !state.is_panning
         && !state.mini_dragging
         && state.context_menu.is_none()
         && let Some(hovered_id) = state.hovered_node_id.as_deref()
         && let Some(node) = node_by_id.get(hovered_id).copied()
-        && let Some((primary, secondary)) =
-            hub_item_tooltip_text(params.model, node, params.hide_sensitive)
     {
-        let sr = world_rect_to_screen(vp_rect.min, state.pan, state.zoom, node_world_rect(node));
-        draw_hub_item_tooltip(
-            ui.painter(),
-            tokens,
-            &palette,
-            vp_rect,
-            sr,
-            &primary,
-            &secondary,
-        );
+        let full_node = roadmap_node_by_id(params.model, &node.id);
+        let live_proc = match node.kind {
+            LayoutNodeKind::Focus | LayoutNodeKind::Ancestor | LayoutNodeKind::Child => {
+                params.records_by_id.get(&node.id)
+            }
+            _ => None,
+        };
+        if let Some((primary, secondary)) = node_tooltip_text(
+            params.model,
+            node,
+            full_node,
+            live_proc,
+            card_lod(state.zoom),
+            params.hide_sensitive,
+            &format_time,
+        ) {
+            let sr =
+                world_rect_to_screen(vp_rect.min, state.pan, state.zoom, node_world_rect(node));
+            draw_node_tooltip(
+                ui.painter(),
+                tokens,
+                &palette,
+                vp_rect,
+                sr,
+                &primary,
+                &secondary,
+            );
+        }
     }
 
     // Floating unscaled selected-card toolbar.
@@ -1834,6 +1894,9 @@ fn micro_button_at(
     zoom: f32,
     pointer_pos: Pos2,
 ) -> Option<MicroButtonHit> {
+    if card_lod(zoom) != CardLod::Full {
+        return None;
+    }
     let sr = world_rect_to_screen(vp_origin, pan, zoom, node_world_rect(node));
     match node.kind {
         LayoutNodeKind::Focus => {
@@ -2081,12 +2144,48 @@ fn draw_node_card(
     }
 
     let card_painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    let pad_x = (12.0 * zoom).clamp(4.0, 14.0);
-    let hdr_h = (34.0 * zoom).min(rect.height() * 0.45);
     let line_col = fade(palette.card_line, opacity);
     let ink = fade(tokens.ink, opacity);
     let ink_2 = fade(tokens.ink_2, opacity);
     let ink_3 = fade(tokens.ink_3, opacity);
+
+    match card_lod(zoom) {
+        CardLod::Compact => {
+            draw_node_card_compact(
+                &card_painter,
+                tokens,
+                model,
+                node,
+                full_node,
+                live_proc,
+                rect,
+                opacity,
+                line_col,
+                ink,
+                ink_2,
+                ink_3,
+                format_time,
+            );
+            return;
+        }
+        CardLod::Overview => {
+            draw_node_card_overview(
+                &card_painter,
+                tokens,
+                model,
+                node,
+                rect,
+                opacity,
+                ink,
+                ink_2,
+            );
+            return;
+        }
+        CardLod::Full => {}
+    }
+
+    let pad_x = (12.0 * zoom).clamp(4.0, 14.0);
+    let hdr_h = (34.0 * zoom).min(rect.height() * 0.45);
 
     match node.kind {
         LayoutNodeKind::Focus => {
@@ -2734,7 +2833,375 @@ fn draw_edge_label_pill(
     );
 }
 
-fn draw_hub_item_tooltip(
+/// Returns unscaled `(primary, secondary)` hover tooltip text for a graph node.
+///
+/// `HubItem` nodes always provide tooltips regardless of zoom level. All other
+/// node kinds provide tooltips only in [`CardLod::Compact`] and [`CardLod::Overview`]
+/// where full card details are condensed or hidden.
+pub fn node_tooltip_text(
+    model: &RoadmapModel,
+    node: &LayoutNode,
+    full_node: Option<&RoadmapNode>,
+    live_proc: Option<&ProcessRecord>,
+    lod: CardLod,
+    hide_sensitive: bool,
+    format_time: &dyn Fn(TimestampMs) -> String,
+) -> Option<(String, String)> {
+    if node.kind == LayoutNodeKind::HubItem {
+        return hub_item_tooltip_text(model, node, hide_sensitive);
+    }
+    if lod == CardLod::Full {
+        return None;
+    }
+
+    match node.kind {
+        LayoutNodeKind::Focus | LayoutNodeKind::Ancestor | LayoutNodeKind::Child => {
+            let primary = match full_node.and_then(|n| n.pid) {
+                Some(pid) => format!("{} (PID {pid})", node.label),
+                None => node.label.clone(),
+            };
+            let secondary = if let Some(exited_at) = full_node.and_then(|n| n.exited_at_ms) {
+                format!("Exited {}", format_time(exited_at))
+            } else {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(proc_rec) = live_proc {
+                    if let Field::Available(cpu) = proc_rec.cpu_percent {
+                        parts.push(format!("CPU {}", format_cpu(Some(cpu))));
+                    }
+                    match proc_rec.private_working_set_bytes {
+                        Field::Available(pws) => {
+                            parts.push(format!("PWS {}", format_bytes(Some(pws))));
+                        }
+                        Field::Unavailable(_) => {
+                            if let Field::Available(ws) = proc_rec.working_set_bytes {
+                                parts.push(format!("WS {}", format_bytes(Some(ws))));
+                            }
+                        }
+                    }
+                }
+                if node.kind == LayoutNodeKind::Ancestor
+                    && let Some(fn_node) = full_node
+                {
+                    parts.push(
+                        if fn_node.state == RelationState::ReportedByWindows {
+                            "Reported"
+                        } else {
+                            "Inferred"
+                        }
+                        .to_string(),
+                    );
+                }
+                if node.kind == LayoutNodeKind::Focus && model.mode == RoadmapMode::Historical {
+                    parts.push("Exited".to_string());
+                }
+                if parts.is_empty() {
+                    node.subtitle.clone()
+                } else {
+                    parts.join(" · ")
+                }
+            };
+            Some((primary, secondary))
+        }
+        LayoutNodeKind::Hub => {
+            let (_, label, count, hstate, _) = hub_meta_for(model, &node.id)?;
+            let primary = format!("{label} ({count})");
+            let secondary = if hstate == HubState::NotVisible {
+                "Not visible".to_string()
+            } else {
+                hub_card_subtitle(hstate, count, node.is_expanded.unwrap_or(false))
+            };
+            Some((primary, secondary))
+        }
+        LayoutNodeKind::Ghost => Some((
+            node.label.clone(),
+            if node.subtitle.is_empty() {
+                "Not in snapshot".to_string()
+            } else {
+                node.subtitle.clone()
+            },
+        )),
+        LayoutNodeKind::Overflow => Some((node.label.clone(), node.subtitle.clone())),
+        LayoutNodeKind::HubItem => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_node_card_compact(
+    card_painter: &egui::Painter,
+    tokens: &ThemeTokens,
+    model: &RoadmapModel,
+    node: &LayoutNode,
+    full_node: Option<&RoadmapNode>,
+    live_proc: Option<&ProcessRecord>,
+    rect: Rect,
+    opacity: f32,
+    line_col: Color32,
+    ink: Color32,
+    ink_2: Color32,
+    ink_3: Color32,
+    format_time: &dyn Fn(TimestampMs) -> String,
+) {
+    let pad_x = 6.0_f32.min((rect.width() * 0.12).max(2.0));
+    let max_w = (rect.width() - pad_x * 2.0).max(8.0);
+    let show_sub = rect.height() >= 30.0;
+
+    match node.kind {
+        LayoutNodeKind::Focus => {
+            let split_y = rect.top() + rect.height() * 0.52;
+            card_painter.hline(rect.x_range(), split_y, Stroke::new(1.0, line_col));
+            let title_g =
+                layout_truncated_text(card_painter, &node.label, semibold_font(11.5), ink, max_w);
+            card_painter.galley(
+                pos2(
+                    rect.left() + pad_x,
+                    rect.top() + (split_y - rect.top()) * 0.5 - title_g.size().y * 0.5,
+                ),
+                title_g,
+                ink,
+            );
+            let cpu_text = format_cpu(live_proc.and_then(|r| match r.cpu_percent {
+                Field::Available(v) => Some(v),
+                Field::Unavailable(_) => None,
+            }));
+            let mem_text =
+                format_bytes(live_proc.and_then(|r| match r.private_working_set_bytes {
+                    Field::Available(v) => Some(v),
+                    Field::Unavailable(_) => match r.working_set_bytes {
+                        Field::Available(v) => Some(v),
+                        Field::Unavailable(_) => None,
+                    },
+                }));
+            let mut sub = format!("{cpu_text} · {mem_text}");
+            if model.mode == RoadmapMode::Historical {
+                sub.push_str(" · EXITED");
+            }
+            let sg =
+                layout_truncated_text(card_painter, &sub, FontId::monospace(9.5), ink_2, max_w);
+            card_painter.galley(
+                pos2(
+                    rect.left() + pad_x,
+                    split_y + (rect.bottom() - split_y) * 0.5 - sg.size().y * 0.5,
+                ),
+                sg,
+                ink_2,
+            );
+        }
+        LayoutNodeKind::Ancestor | LayoutNodeKind::Child => {
+            let title_g =
+                layout_truncated_text(card_painter, &node.label, semibold_font(10.5), ink, max_w);
+            if show_sub {
+                let row1_y = rect.top() + rect.height() * 0.34;
+                let row2_y = rect.top() + rect.height() * 0.72;
+                card_painter.galley(
+                    pos2(rect.left() + pad_x, row1_y - title_g.size().y * 0.5),
+                    title_g,
+                    ink,
+                );
+                let sub = if let Some(exited_at) = full_node.and_then(|n| n.exited_at_ms) {
+                    format!("Exited {}", format_time(exited_at))
+                } else {
+                    let mut text = match full_node.and_then(|n| n.pid) {
+                        Some(pid) => format!("PID {pid}"),
+                        None => "PID —".to_string(),
+                    };
+                    if let Some(Field::Available(cpu)) = live_proc.map(|r| &r.cpu_percent) {
+                        text.push_str(&format!(" · {}", format_cpu(Some(*cpu))));
+                    }
+                    text
+                };
+                let sg =
+                    layout_truncated_text(card_painter, &sub, FontId::monospace(9.0), ink_3, max_w);
+                card_painter.galley(
+                    pos2(rect.left() + pad_x, row2_y - sg.size().y * 0.5),
+                    sg,
+                    ink_3,
+                );
+            } else {
+                card_painter.galley(
+                    pos2(
+                        rect.left() + pad_x,
+                        rect.center().y - title_g.size().y * 0.5,
+                    ),
+                    title_g,
+                    ink,
+                );
+            }
+        }
+        LayoutNodeKind::Ghost => {
+            let title_g =
+                layout_truncated_text(card_painter, &node.label, semibold_font(10.0), ink_2, max_w);
+            if show_sub {
+                let row1_y = rect.top() + rect.height() * 0.34;
+                let row2_y = rect.top() + rect.height() * 0.72;
+                card_painter.galley(
+                    pos2(rect.left() + pad_x, row1_y - title_g.size().y * 0.5),
+                    title_g,
+                    ink_2,
+                );
+                let sub = "Not in snapshot";
+                let sg =
+                    layout_truncated_text(card_painter, sub, FontId::monospace(9.0), ink_3, max_w);
+                card_painter.galley(
+                    pos2(rect.left() + pad_x, row2_y - sg.size().y * 0.5),
+                    sg,
+                    ink_3,
+                );
+            } else {
+                card_painter.galley(
+                    pos2(
+                        rect.left() + pad_x,
+                        rect.center().y - title_g.size().y * 0.5,
+                    ),
+                    title_g,
+                    ink_2,
+                );
+            }
+        }
+        LayoutNodeKind::Overflow => {
+            let sig = fade(tokens.signal, opacity);
+            let tg =
+                layout_truncated_text(card_painter, &node.label, semibold_font(10.0), sig, max_w);
+            let sz = tg.size();
+            card_painter.galley(
+                pos2(rect.center().x - sz.x * 0.5, rect.center().y - sz.y * 0.5),
+                tg,
+                sig,
+            );
+        }
+        LayoutNodeKind::Hub => {
+            if let Some((_, label, count, hstate, _)) = hub_meta_for(model, &node.id) {
+                let dot_r = 3.0;
+                let dot_x = rect.left() + pad_x + dot_r;
+                let dot_col = if hstate == HubState::NotVisible {
+                    fade(tokens.unavailable, opacity)
+                } else {
+                    fade(tokens.signal, opacity)
+                };
+                let text_left = dot_x + dot_r + 5.0;
+                let hub_max_w = (rect.right() - pad_x - text_left).max(8.0);
+                let title = format!("{label} ({count})");
+                let tg = layout_truncated_text(
+                    card_painter,
+                    &title,
+                    semibold_font(10.5),
+                    ink,
+                    hub_max_w,
+                );
+                if show_sub {
+                    let row1_y = rect.top() + rect.height() * 0.34;
+                    let row2_y = rect.top() + rect.height() * 0.72;
+                    card_painter.circle_filled(pos2(dot_x, row1_y), dot_r, dot_col);
+                    card_painter.galley(pos2(text_left, row1_y - tg.size().y * 0.5), tg, ink);
+                    let sub_text = if hstate == HubState::NotVisible {
+                        "Not visible".to_string()
+                    } else {
+                        hub_card_subtitle(hstate, count, node.is_expanded.unwrap_or(false))
+                    };
+                    let sg = layout_truncated_text(
+                        card_painter,
+                        &sub_text,
+                        FontId::monospace(9.0),
+                        ink_3,
+                        hub_max_w,
+                    );
+                    card_painter.galley(pos2(text_left, row2_y - sg.size().y * 0.5), sg, ink_3);
+                } else {
+                    card_painter.circle_filled(pos2(dot_x, rect.center().y), dot_r, dot_col);
+                    card_painter.galley(
+                        pos2(text_left, rect.center().y - tg.size().y * 0.5),
+                        tg,
+                        ink,
+                    );
+                }
+            }
+        }
+        LayoutNodeKind::HubItem => {
+            let tg = layout_truncated_text(
+                card_painter,
+                &node.label,
+                FontId::monospace(9.5),
+                ink,
+                max_w,
+            );
+            card_painter.galley(
+                pos2(rect.left() + pad_x, rect.center().y - tg.size().y * 0.5),
+                tg,
+                ink,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_node_card_overview(
+    card_painter: &egui::Painter,
+    tokens: &ThemeTokens,
+    model: &RoadmapModel,
+    node: &LayoutNode,
+    rect: Rect,
+    opacity: f32,
+    ink: Color32,
+    ink_2: Color32,
+) {
+    let strip_col = match node.kind {
+        LayoutNodeKind::Focus | LayoutNodeKind::Overflow => Some(fade(tokens.signal, opacity)),
+        LayoutNodeKind::Hub => hub_meta_for(model, &node.id).map(|(_, _, _, hstate, _)| {
+            if hstate == HubState::NotVisible {
+                fade(tokens.unavailable, opacity)
+            } else {
+                fade(tokens.signal_border, opacity)
+            }
+        }),
+        _ => None,
+    };
+    if let Some(col) = strip_col {
+        let strip = Rect::from_min_size(rect.min, vec2(3.0_f32.min(rect.width()), rect.height()));
+        card_painter.rect_filled(strip, CornerRadius::ZERO, col);
+    }
+
+    if rect.height() < OVERVIEW_LABEL_MIN_HEIGHT_PX || rect.width() < OVERVIEW_LABEL_MIN_WIDTH_PX {
+        return;
+    }
+
+    let (text, font, col) = match node.kind {
+        LayoutNodeKind::Focus => (
+            short_overview_label(&node.label).to_string(),
+            semibold_font(10.0),
+            ink,
+        ),
+        LayoutNodeKind::Hub => {
+            let txt = hub_meta_for(model, &node.id)
+                .map(|(_, label, count, _, _)| format!("{label} ({count})"))
+                .unwrap_or_else(|| node.label.clone());
+            (txt, semibold_font(9.5), ink)
+        }
+        LayoutNodeKind::Overflow => (
+            node.label.clone(),
+            semibold_font(9.5),
+            fade(tokens.signal, opacity),
+        ),
+        LayoutNodeKind::Ghost => (
+            short_overview_label(&node.label).to_string(),
+            semibold_font(9.5),
+            ink_2,
+        ),
+        _ => (
+            short_overview_label(&node.label).to_string(),
+            semibold_font(9.5),
+            ink,
+        ),
+    };
+    let max_w = (rect.width() - 10.0).max(8.0);
+    let g = layout_truncated_text(card_painter, &text, font, col, max_w);
+    let sz = g.size();
+    card_painter.galley(
+        pos2(rect.center().x - sz.x * 0.5, rect.center().y - sz.y * 0.5),
+        g,
+        col,
+    );
+}
+
+fn draw_node_tooltip(
     painter: &egui::Painter,
     tokens: &ThemeTokens,
     palette: &CanvasPalette,
@@ -5991,5 +6458,371 @@ mod tests {
         assert!((f64::from(vr.height()) - expected_vh).abs() < 1e-2);
         assert!((f64::from(vr.left()) - expected_vx).abs() < 1e-2);
         assert!((f64::from(vr.top()) - expected_vy).abs() < 1e-2);
+    }
+
+    #[test]
+    fn card_lod_transitions_and_short_overview_label() {
+        assert_eq!(card_lod(1.0), CardLod::Full);
+        assert_eq!(card_lod(COMPACT_ZOOM_THRESHOLD), CardLod::Full);
+        assert_eq!(card_lod(0.719), CardLod::Compact);
+        assert_eq!(card_lod(0.58), CardLod::Compact);
+        assert_eq!(card_lod(OVERVIEW_ZOOM_THRESHOLD), CardLod::Compact);
+        assert_eq!(card_lod(0.459), CardLod::Overview);
+        assert_eq!(card_lod(0.44), CardLod::Overview);
+        assert_eq!(card_lod(0.14), CardLod::Overview);
+
+        assert_eq!(short_overview_label("chrome.exe"), "chrome");
+        assert_eq!(short_overview_label("KERNEL32.DLL"), "KERNEL32");
+        assert_eq!(short_overview_label("System"), "System");
+        assert_eq!(short_overview_label(".exe"), ".exe");
+        assert_eq!(short_overview_label("Modules"), "Modules");
+    }
+
+    #[test]
+    fn compact_mode_at_58_percent_enlarges_titles_and_clips_inside_cards() {
+        let mut model = sample_model_with_empty_and_filled_hubs(10);
+        let mut opts = LayoutOptions::default();
+        opts.expanded_hubs.insert(model.modules_hub.id.clone());
+        let layout_before = layout_roadmap(&model, &opts);
+        let layout_after = layout_roadmap(&model, &opts);
+        assert_eq!(
+            layout_before, layout_after,
+            "LOD must never alter layout geometry"
+        );
+
+        model.mode = RoadmapMode::Live;
+        let records: BTreeMap<String, ProcessRecord> = BTreeMap::new();
+        let tokens = crate::theme::tokens_for(true);
+        let palette = CanvasPalette::from_tokens(&tokens);
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let zoom = 0.58_f32;
+        let (_, pan) = compute_fit_view(layout_before.bounds.clone(), vp_rect.size());
+
+        let mut focus_title_px = 0.0_f32;
+        let mut other_title_min_px = f32::INFINITY;
+        let mut saw_text = false;
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            },
+            |ui| {
+                for node in &layout_before.nodes {
+                    let sr = world_rect_to_screen(vp_rect.min, pan, zoom, node_world_rect(node));
+                    let start_idx = ui.painter().clip_rect();
+                    let _ = start_idx;
+                    draw_node_card(
+                        ui.painter(),
+                        &tokens,
+                        &palette,
+                        &model,
+                        node,
+                        roadmap_node_by_id(&model, &node.id),
+                        records.get(&node.id),
+                        sr,
+                        zoom,
+                        NodeVisualFlags {
+                            is_selected: false,
+                            is_hovered: false,
+                            is_search_match: false,
+                            is_dimmed: false,
+                            hide_sensitive: false,
+                        },
+                        &|_| "09:00".to_string(),
+                    );
+                    let _ = sr;
+                }
+            },
+        );
+        out.textures_delta.clear();
+
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape
+                && !t.galley.job.text.is_empty()
+            {
+                saw_text = true;
+                let text = t.galley.job.text.as_str();
+                let font_px = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map_or(0.0, |sec| sec.format.font_id.size);
+                if text == model.focus.label {
+                    focus_title_px = focus_title_px.max(font_px);
+                } else if font_px >= 9.5 {
+                    other_title_min_px = other_title_min_px.min(font_px);
+                }
+                let vis = t.visual_bounding_rect().intersect(s.clip_rect);
+                if vis.is_positive() {
+                    assert!(
+                        vis.left() >= s.clip_rect.left() - 1.0
+                            && vis.top() >= s.clip_rect.top() - 1.0
+                            && vis.right() <= s.clip_rect.right() + 1.0
+                            && vis.bottom() <= s.clip_rect.bottom() + 1.0,
+                        "compact text '{text}' escaped card clip rect: vis={vis:?} clip={:?}",
+                        s.clip_rect
+                    );
+                }
+            }
+        }
+        assert!(saw_text);
+        assert!(
+            focus_title_px >= 11.0,
+            "expected Focus title >= 11 px at 58% zoom, got {focus_title_px}"
+        );
+        assert!(
+            other_title_min_px >= 9.5,
+            "expected non-focus card titles >= 9.5 px at 58% zoom, got {other_title_min_px}"
+        );
+    }
+
+    #[test]
+    fn overview_mode_and_extreme_fit_suppress_tiny_text_and_stay_within_bounds() {
+        let model = sample_model_with_empty_and_filled_hubs(10);
+        let mut opts = LayoutOptions::default();
+        opts.expanded_hubs.insert(model.modules_hub.id.clone());
+        let layout = layout_roadmap(&model, &opts);
+        let records: BTreeMap<String, ProcessRecord> = BTreeMap::new();
+        let tokens = crate::theme::tokens_for(true);
+        let palette = CanvasPalette::from_tokens(&tokens);
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        // At 0.36 zoom: cards >= 18x36 px show short labels clipped strictly to their card rects.
+        let mut out_36 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            },
+            |ui| {
+                for node in &layout.nodes {
+                    let sr = world_rect_to_screen(
+                        vp_rect.min,
+                        vec2(600.0, 400.0),
+                        0.36,
+                        node_world_rect(node),
+                    );
+                    draw_node_card(
+                        ui.painter(),
+                        &tokens,
+                        &palette,
+                        &model,
+                        node,
+                        roadmap_node_by_id(&model, &node.id),
+                        records.get(&node.id),
+                        sr,
+                        0.36,
+                        NodeVisualFlags {
+                            is_selected: false,
+                            is_hovered: false,
+                            is_search_match: false,
+                            is_dimmed: false,
+                            hide_sensitive: false,
+                        },
+                        &|_| "09:00".to_string(),
+                    );
+                }
+            },
+        );
+        out_36.textures_delta.clear();
+        let mut saw_overview_label = false;
+        for s in &out_36.shapes {
+            if let egui::Shape::Text(t) = &s.shape
+                && !t.galley.job.text.is_empty()
+            {
+                saw_overview_label = true;
+                let vis = t.visual_bounding_rect().intersect(s.clip_rect);
+                if vis.is_positive() {
+                    assert!(
+                        vis.left() >= s.clip_rect.left() - 1.0
+                            && vis.top() >= s.clip_rect.top() - 1.0
+                            && vis.right() <= s.clip_rect.right() + 1.0
+                            && vis.bottom() <= s.clip_rect.bottom() + 1.0,
+                        "overview text '{}' escaped clip rect",
+                        t.galley.job.text
+                    );
+                }
+            }
+        }
+        assert!(saw_overview_label, "expected short labels at 0.36 zoom");
+
+        // At 0.14 extreme fit zoom: every card is < 18 px tall -> zero text shapes painted.
+        let mut out_14 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            },
+            |ui| {
+                for node in &layout.nodes {
+                    let sr = world_rect_to_screen(
+                        vp_rect.min,
+                        vec2(600.0, 400.0),
+                        0.14,
+                        node_world_rect(node),
+                    );
+                    draw_node_card(
+                        ui.painter(),
+                        &tokens,
+                        &palette,
+                        &model,
+                        node,
+                        roadmap_node_by_id(&model, &node.id),
+                        records.get(&node.id),
+                        sr,
+                        0.14,
+                        NodeVisualFlags {
+                            is_selected: false,
+                            is_hovered: false,
+                            is_search_match: false,
+                            is_dimmed: false,
+                            hide_sensitive: false,
+                        },
+                        &|_| "09:00".to_string(),
+                    );
+                }
+            },
+        );
+        out_14.textures_delta.clear();
+        let tiny_texts = out_14
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if !t.galley.job.text.is_empty()))
+            .count();
+        assert_eq!(
+            tiny_texts, 0,
+            "extreme fit zoom (0.14) must suppress unreadable sub-18px labels"
+        );
+    }
+
+    #[test]
+    fn compact_and_overview_cards_show_unscaled_clamped_hover_tooltips() {
+        let model = sample_model_with_empty_and_filled_hubs(4);
+        let mut opts = LayoutOptions::default();
+        opts.expanded_hubs.insert(model.modules_hub.id.clone());
+        let layout = layout_roadmap(&model, &opts);
+        let focus_node = layout
+            .nodes
+            .iter()
+            .find(|n| n.kind == LayoutNodeKind::Focus)
+            .expect("focus layout node");
+        let hub_item = layout
+            .nodes
+            .iter()
+            .find(|n| n.kind == LayoutNodeKind::HubItem)
+            .expect("hub item node");
+
+        // Non-HubItem returns None in Full, Some in Compact/Overview.
+        assert!(
+            node_tooltip_text(
+                &model,
+                focus_node,
+                Some(&model.focus),
+                None,
+                CardLod::Full,
+                false,
+                &|_| "09:00".to_string()
+            )
+            .is_none()
+        );
+        let compact_tip = node_tooltip_text(
+            &model,
+            focus_node,
+            Some(&model.focus),
+            None,
+            CardLod::Compact,
+            false,
+            &|_| "09:00".to_string(),
+        )
+        .expect("compact focus tooltip");
+        assert!(compact_tip.0.contains(&model.focus.label));
+        assert!(
+            node_tooltip_text(
+                &model,
+                focus_node,
+                Some(&model.focus),
+                None,
+                CardLod::Overview,
+                false,
+                &|_| "09:00".to_string()
+            )
+            .is_some()
+        );
+
+        // HubItem provides tooltip at ALL zoom levels (including Full).
+        assert!(
+            node_tooltip_text(&model, hub_item, None, None, CardLod::Full, true, &|_| {
+                "09:00".to_string()
+            })
+            .is_some()
+        );
+
+        // Rendered tooltip stays clamped strictly inside viewport bounds even near bottom-right corner.
+        let ctx = egui::Context::default();
+        let tokens = crate::theme::tokens_for(true);
+        let palette = CanvasPalette::from_tokens(&tokens);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 260.0));
+        let corner_card = Rect::from_min_size(pos2(360.0, 220.0), vec2(80.0, 40.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            },
+            |ui| {
+                draw_node_tooltip(
+                    ui.painter(),
+                    &tokens,
+                    &palette,
+                    vp_rect,
+                    corner_card,
+                    &compact_tip.0,
+                    "CPU 7.8% · PWS 420 MB · Reported",
+                );
+            },
+        );
+        out.textures_delta.clear();
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape
+                && !t.galley.job.text.is_empty()
+            {
+                let r = t.visual_bounding_rect();
+                assert!(
+                    r.left() >= vp_rect.left() - 1.0
+                        && r.top() >= vp_rect.top() - 1.0
+                        && r.right() <= vp_rect.right() + 1.0
+                        && r.bottom() <= vp_rect.bottom() + 1.0,
+                    "tooltip text '{}' rect {r:?} escaped vp {vp_rect:?}",
+                    t.galley.job.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn micro_buttons_disabled_outside_full_lod_while_card_hit_testing_preserved() {
+        let model = sample_model_with_empty_and_filled_hubs(4);
+        let layout = layout_roadmap(&model, &LayoutOptions::default());
+        let focus = layout
+            .nodes
+            .iter()
+            .find(|n| n.kind == LayoutNodeKind::Focus)
+            .expect("focus");
+
+        let pan = vec2(500.0, 350.0);
+        for zoom in [0.58_f32, 0.30_f32] {
+            let sr = world_rect_to_screen(Pos2::ZERO, pan, zoom, node_world_rect(focus));
+            let why_pos = focus_why_btn_rect(sr, zoom).center();
+            assert!(
+                micro_button_at(&model, focus, Pos2::ZERO, pan, zoom, why_pos).is_none(),
+                "micro-button must be disabled outside Full LOD at zoom {zoom}"
+            );
+            let cursor_world = screen_to_world(Pos2::ZERO, pan, zoom, sr.center());
+            assert!(
+                node_world_rect(focus).contains(cursor_world),
+                "normal card hit-testing must remain preserved at zoom {zoom}"
+            );
+        }
     }
 }
